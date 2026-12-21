@@ -371,8 +371,8 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
   21/21 backend query shapes answer. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root `main` `bd6d5df`,
-  customer `d829e05`, partner `64e9a5c`. Stock
+- **Code fixes landed (repo only until deployed):** root `main` `1f5c16c`
+  (code through `bd6d5df`), customer `d829e05`, partner `64e9a5c`. Stock
   field fail-closed/dedup, KOT prep time + reprice totals/receipt, Petpooja
   replay IST pin, legacy delivery-OTP eligibility, canonical ownership,
   refund-cancel obligation, counter-UPI settlement corrections, server-owned

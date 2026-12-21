@@ -217,8 +217,8 @@ Commands must be executed from clean working trees or isolated worktrees.
 
 ### Current HEAD state (2026-12-21 evening)
 
-- Root HEAD `bd6d5df` (release hardening), customer `d829e05`, partner `64e9a5c`. This supersedes the earlier 2026-12-21 snapshot (root `6f1b813`, customer `b2345ac8`, partner `1d3bdae`).
-- Root `npm test` at `bd6d5df`: 609 guard tests pass locally. Root CI (Functions CI, Web E2E, Root guards) was green at `35ed078`; partner CI was green at `64e9a5c`; customer iOS Build passed at `ce6f8d5` and the customer CI run for `d829e05` is the verification of the latest checkout fixes.
+- Root HEAD `1f5c16c` (docs; latest code `bd6d5df`), customer `d829e05`, partner `64e9a5c`. This supersedes the earlier 2026-12-21 snapshot (root `6f1b813`, customer `b2345ac8`, partner `1d3bdae`).
+- Root `npm test` at `bd6d5df`: 609 guard tests pass locally. Root CI (Root guards + Functions CI) was green at `1f5c16c` and Web E2E green at `bd6d5df`; partner CI was green at `64e9a5c`; customer CI and iOS Build were green at `d829e05`.
 - Partner CI and the Secret history scan succeeded on `7466ff7`; partner CI succeeded on `1d3bdae`; customer CI succeeded on `b2345ac8` (historical).
 - The commit-pinned counts below are historical gate evidence: re-run the commands at the current HEAD instead of treating them as today's totals.
 
