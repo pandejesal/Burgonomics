@@ -257,6 +257,30 @@ export async function queueRefundCorrectionInTx(tx: FirebaseFirestore.Transactio
 }
 
 /**
+ * Counter-UPI till returns move money back to the customer with NO gateway
+ * refund: they are recorded on the ORDER receipts (`refundedTotalPaise` /
+ * `refundLedger`), never in `settlementProcessedRefunds`, so the gateway helper
+ * above refuses them on channel. Settlement maths still pro-rates the counter
+ * commission base and the recovered courier fee by `refundedPaiseOf`, so a
+ * return recorded after the settlement month's statement was generated leaves
+ * the branch paying commission + GST on money it already handed back until a
+ * manual regeneration. Request the SAME closed-month correction a gateway
+ * refund does; the regeneration recomputes the month from the order receipts,
+ * so the amount is derived from truth rather than copied onto the job.
+ *
+ * Write-only (no reads), so it is safe inside the counter-return transaction.
+ * The caller must invoke it only on the forward path AFTER its replay checks:
+ * a replayed return writes nothing, so the random job id is never queued a
+ * second time for the same return. A no-op when the order has no settlement
+ * instant or the month is still open (queueMonthCorrectionInTx's guards).
+ */
+export async function queueCounterReturnCorrectionInTx(tx: FirebaseFirestore.Transaction, orderId: string,
+  order: FirebaseFirestore.DocumentData, refundId: string) {
+  if (!refundId) return;
+  await queueMonthCorrectionInTx(tx, orderId, order.branchId, order.settlementEffectiveAtMs, "refund");
+}
+
+/**
  * Requires the order lock. The statement itself is the durable publication receipt.
  *
  * `caller` is the human who asked for this regeneration (the retry route, which

@@ -13,6 +13,8 @@ import { resolve } from "node:path";
 const h = vi.hoisted(() => {
   const orders = new Map<string, any>();
   const refunds = new Map<string, any>();
+  // Every other collection (settlement markers / correction jobs), by path.
+  const docs = new Map<string, any>();
   const audits: any[] = [];
   const snapshots: any[] = [];
 
@@ -29,6 +31,7 @@ const h = vi.hoisted(() => {
     }
     return next;
   };
+  const isOrderOrRefund = (kind: string) => kind === "orders" || kind === "refunds";
 
   const tx = {
     async get(ref: any) {
@@ -39,11 +42,20 @@ const h = vi.hoisted(() => {
           .map(([id, value]) => ({ id, exists: true, data: () => value }));
         return { empty: docs.length === 0, docs, size: docs.length };
       }
+      if (!isOrderOrRefund(ref.kind)) {
+        const value = docs.get(`${ref.kind}/${ref.id}`);
+        return { exists: value !== undefined, data: () => value };
+      }
       const store = ref.kind === "orders" ? orders : refunds;
       const value = store.get(ref.id);
       return { exists: value !== undefined, data: () => value };
     },
     set(ref: any, data: any, opts?: any) {
+      if (!isOrderOrRefund(ref.kind)) {
+        const path = `${ref.kind}/${ref.id}`;
+        docs.set(path, apply(docs.get(path) || {}, data, opts?.merge === true));
+        return;
+      }
       const store = ref.kind === "orders" ? orders : refunds;
       store.set(ref.id, apply(store.get(ref.id) || {}, data, opts?.merge === true));
     },
@@ -79,7 +91,7 @@ const h = vi.hoisted(() => {
     collection,
     runTransaction: async (fn: any) => fn(tx),
   };
-  return { orders, refunds, audits, snapshots, db };
+  return { orders, refunds, docs, audits, snapshots, db };
 });
 
 vi.mock("../src/core/firebase", () => ({ db: h.db, auth: {}, messaging: {} }));
@@ -146,6 +158,7 @@ function seed(overrides: Record<string, any> = {}) {
 beforeEach(() => {
   h.orders.clear();
   h.refunds.clear();
+  h.docs.clear();
   h.audits.length = 0;
   h.snapshots.length = 0;
 });
@@ -796,6 +809,147 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(outcome.reason).toBe("already_queued");
     expect(h.refunds.get(REFUND_ID)).toEqual(before);
     expect([...h.refunds.keys()]).toEqual([REFUND_ID]);
+  });
+});
+
+/**
+ * F2: a counter-UPI till return never touches the gateway processed-refund
+ * map, yet settlement maths pro-rates the counter commission base by the
+ * order receipts it writes. When the settlement month's statement was already
+ * generated/paid, the return must request the same regeneration a gateway
+ * refund does, exactly once per recorded return.
+ */
+describe("POST /refunds/markCounterReturn — closed-month settlement correction", () => {
+  // Sep 2026 (IST): a month that has ended, so the existing correction guard
+  // accepts it. NOW is pinned so the test does not depend on the wall clock.
+  const CLOSED_MS = Date.UTC(2026, 8, 15, 6, 0);
+  const CLOSED_MONTH = "2026-09";
+  const NOW_MS = Date.UTC(2026, 9, 20, 12, 0);
+  const markerPath = `settlement_capture_regeneration/b1_${CLOSED_MONTH}`;
+  const correctionJobs = () =>
+    [...h.docs.keys()].filter((path) => path.startsWith("settlement_corrections/")).sort();
+
+  async function withClosedMonth(fn: () => Promise<void>) {
+    seed();
+    h.orders.get(ORDER_ID).settlementEffectiveAtMs = CLOSED_MS;
+    const now = vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
+    try {
+      await fn();
+    } finally {
+      now.mockRestore();
+    }
+  }
+
+  it("queues one refund-kind correction for the settlement month", async () => {
+    await withClosedMonth(async () => {
+      await markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 2_500,
+        method: "upi",
+        caller: staff,
+      });
+    });
+
+    const jobs = correctionJobs();
+    expect(jobs).toHaveLength(1);
+    const jobId = jobs[0].slice("settlement_corrections/".length);
+    expect(h.docs.get(jobs[0])).toEqual({
+      orderId: ORDER_ID,
+      kind: "refund",
+      branchId: "b1",
+      monthKey: CLOSED_MONTH,
+      regenerationPending: true,
+      pendingRegeneration: {
+        branchId: "b1",
+        publicationKey: `settlement-correction:${jobId}`,
+        months: [CLOSED_MONTH],
+      },
+    });
+    // The marker blocks mark-paid until the month is regenerated, keyed by
+    // the job's own publication identity.
+    expect(h.docs.get(markerPath)).toEqual({
+      branchId: "b1",
+      monthKey: CLOSED_MONTH,
+      pending: { [jobId]: `settlement-correction:${jobId}` },
+    });
+    // The correction derives its amount from the recorded return, not a copy.
+    expect(h.orders.get(ORDER_ID)).toMatchObject({
+      refundedTotalPaise: 2_500,
+      refundLedger: { [REFUND_ID]: 2_500 },
+    });
+  });
+
+  it("does not queue a second correction for a replayed return", async () => {
+    await withClosedMonth(async () => {
+      const first = await markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 2_500,
+        method: "upi",
+        caller: staff,
+      });
+      const markerBefore = structuredClone(h.docs.get(markerPath));
+      // Explicit-state replay and an immediate stateless retry both match the
+      // recorded state+amount: each writes nothing (nor a job).
+      await expect(
+        markCounterUpiReturn({
+          refundId: REFUND_ID,
+          returnedPaise: 2_500,
+          method: "upi",
+          expectedOutstandingPaise: first.outstandingBeforePaise,
+          caller: staff,
+        })
+      ).resolves.toEqual(first);
+      await expect(
+        markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 2_500, method: "upi", caller: staff })
+      ).resolves.toEqual(first);
+      expect(h.docs.get(markerPath)).toEqual(markerBefore);
+    });
+
+    expect(correctionJobs()).toHaveLength(1);
+    expect(Object.keys(h.docs.get(markerPath).pending)).toHaveLength(1);
+  });
+
+  it("queues a separate additive correction for a second distinct return", async () => {
+    await withClosedMonth(async () => {
+      await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 2_500, method: "upi", caller: staff });
+      await markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 100,
+        method: "cash",
+        expectedOutstandingPaise: 8_400,
+        caller: staff,
+      });
+    });
+
+    const jobs = correctionJobs();
+    expect(jobs).toHaveLength(2);
+    // The marker's `pending` map is merged, never replaced: both jobs stay
+    // in flight for the one month and either can clear independently.
+    expect(Object.keys(h.docs.get(markerPath).pending).sort()).toEqual(
+      jobs.map((path) => path.slice("settlement_corrections/".length)).sort()
+    );
+  });
+
+  it("queues no correction when the order has no settlement effective date", async () => {
+    seed();
+    await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 2_500, method: "cash", caller: staff });
+    expect(correctionJobs()).toHaveLength(0);
+    expect(h.docs.size).toBe(0);
+  });
+
+  it("queues no correction while the settlement month is still open", async () => {
+    seed();
+    // Same IST month as NOW_MS (Oct 2026): the month has not ended, so the
+    // existing gateway pattern leaves it to the month's own statement run.
+    h.orders.get(ORDER_ID).settlementEffectiveAtMs = Date.UTC(2026, 9, 5, 6, 0);
+    const now = vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
+    try {
+      await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 2_500, method: "upi", caller: staff });
+    } finally {
+      now.mockRestore();
+    }
+    expect(correctionJobs()).toHaveLength(0);
+    expect(h.docs.size).toBe(0);
   });
 });
 

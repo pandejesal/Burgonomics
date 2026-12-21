@@ -4,6 +4,7 @@ import { serviceError } from "../../core/errors";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
 import { writeAuditLog } from "../audit/auditLog";
 import { refundedPaiseOf } from "../orders/cancelRefundObligation";
+import { queueCounterReturnCorrectionInTx } from "./settlementCaptureRecovery";
 
 /**
  * Counter-UPI till return: closes a PENDING human-review row by recording that
@@ -512,6 +513,15 @@ export async function markCounterUpiReturn(
       },
       { merge: true }
     );
+
+    // Closed-month correction: the return shrinks the counter commission base
+    // (settlementMath pro-rates branch-UPI/cash by refundedPaiseOf), so a
+    // statement already generated or paid for the settlement month must be
+    // regenerated exactly like a gateway refund. Only a NEW return reaches
+    // this line (every replay returned above), so a retry cannot queue twice;
+    // the helper is a no-op without a settlement instant or while the month
+    // is still open, and it performs no reads after these writes.
+    await queueCounterReturnCorrectionInTx(tx, orderId, order, params.refundId);
 
     return {
       result: {
