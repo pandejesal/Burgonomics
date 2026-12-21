@@ -46,6 +46,7 @@ const BASE = `http://${host}:${port}/v1/projects/${PROJECT}/databases/(default)/
 const B1 = "branch_registry_b1";
 const B2 = "branch_registry_b2";
 const STAFF = "uid_regscope_staff";
+const OWNER = "uid_regscope_owner";
 const BRAND = "uid_regscope_brand";
 const CUSTOMER = "uid_regscope_customer";
 
@@ -63,6 +64,7 @@ const tokenFor = (uid: string, claims: Record<string, unknown> = {}) =>
 const TOKENS = {
   // The stale token: claims B2 only. The registry below says B1 only.
   staff: tokenFor(STAFF, { branchIds: [B2] }),
+  owner: tokenFor(OWNER, { branchIds: [B1] }),
   brand: tokenFor(BRAND),
 };
 
@@ -104,7 +106,7 @@ const product = (id: string, branchId: string) => ({
   inStock: bool(true),
 });
 
-/** A combo meal exactly in the shape a branch role may create client-side. */
+/** A combo meal in the shape a branch OWNER may create client-side. */
 const combo = (branchId: string) => ({
   branchId: str(branchId),
   name: str("Registry scope combo"),
@@ -165,6 +167,12 @@ beforeAll(async () => {
       active: bool(true),
     }),
     seed(`users/${STAFF}`, { active: bool(true) }),
+    seed(`admins/${OWNER}`, {
+      role: str("branch_owner"),
+      branchIds: arr([str(B1)]),
+      active: bool(true),
+    }),
+    seed(`users/${OWNER}`, { active: bool(true) }),
     seed(`admins/${BRAND}`, { role: str("brand_owner"), active: bool(true) }),
     seed(`users/${BRAND}`, { active: bool(true) }),
     seed(`users/${CUSTOMER}`, { active: bool(true) }),
@@ -236,12 +244,16 @@ describe("products: registry [B1] beats token-claimed [B2]", () => {
     ).toBe(200);
   });
 
-  it("allows creating a B1 combo, denies creating a B2 combo; brand unaffected", async () => {
+  it("allows a B1 combo for branch_owner, denies branch_staff minting and B2 for both; brand unaffected", async () => {
+    // branch_staff can 86/update availability but must not mint priced combos.
     expect(
-      await clientCreate("products", "combo_regscope_b1", combo(B1), TOKENS.staff)
+      await clientCreate("products", "combo_regscope_staff_b1", combo(B1), TOKENS.staff)
+    ).toBe(403);
+    expect(
+      await clientCreate("products", "combo_regscope_b1", combo(B1), TOKENS.owner)
     ).toBe(200);
     expect(
-      await clientCreate("products", "combo_regscope_b2", combo(B2), TOKENS.staff)
+      await clientCreate("products", "combo_regscope_b2", combo(B2), TOKENS.owner)
     ).toBe(403);
     expect(
       await clientCreate("products", "combo_regscope_brand_b2", combo(B2), TOKENS.brand)
