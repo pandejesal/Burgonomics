@@ -348,6 +348,20 @@ test("the firestore-only deploy path never needs a Razorpay key", () => {
 const RULES_SCOPE_ONLY =
   /inputs\.deploy_scope\s*!=\s*'functions'\s*&&\s*inputs\.deploy_scope\s*!=\s*'both'/;
 
+test("functions dependency installs never run lifecycle scripts", () => {
+  for (const [name, text] of [
+    ["functions-ci.yml", CODE.functionsCi],
+    ["deploy-production.yml", CODE.deployProduction],
+    ["deploy-staging.yml", CODE.deployStaging],
+  ]) {
+    const installs = text.split("\n").filter((line) => /\bnpm\s+ci\b/.test(line));
+    assert.ok(installs.length > 0, `${name}: expected at least one npm ci step`);
+    for (const line of installs) {
+      assert.match(line, /--ignore-scripts/, `${name}: npm ci without --ignore-scripts: ${line.trim()}`);
+    }
+  }
+});
+
 test("the post-deploy health probe runs only for functions/both scopes", () => {
   for (const [name, text, host] of [
     ["deploy-production.yml", CODE.deployProduction, "asia-south1-burgonomics-prod.cloudfunctions.net"],

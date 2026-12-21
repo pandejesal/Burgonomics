@@ -73,7 +73,7 @@ jobs:
           cache-dependency-path: functions/package-lock.json
 
       - name: Install functions dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: functions
 
       - name: Targeted env + workflow contract tests
@@ -310,7 +310,7 @@ jobs:
         run: npm install --global firebase-tools@15.34.2
 
       - name: Install functions dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: functions
 
       - name: Firestore composite-index preflight

@@ -108,7 +108,7 @@ jobs:
           cache-dependency-path: functions/package-lock.json
 
       - name: Install functions dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: functions
 
       - name: Targeted env + workflow contract tests
@@ -204,7 +204,7 @@ jobs:
         run: npm install --global firebase-tools@15.34.2
 
       - name: Install functions dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: functions
 
       # W5-R7-F9: petpooja_only is a functions profile; refuse it for a
