@@ -409,6 +409,18 @@ function auditCsp(site, path, problems) {
       problems.push(`${site.baseUrl}${path}: script-src still allows ${token}`);
     }
   }
+  // A narrower script-src-elem / script-src-attr directive overrides the
+  // generic script-src for elements/event-handler attributes; either one
+  // admitting unsafe-inline/unsafe-eval is a weakened policy even when the
+  // generic script-src stays strict.
+  for (const directiveName of ["script-src-elem", "script-src-attr"]) {
+    const tokens = directives.get(directiveName) ?? [];
+    for (const token of ["'unsafe-inline'", "'unsafe-eval'"]) {
+      if (tokens.includes(token)) {
+        problems.push(`${site.baseUrl}${path}: ${directiveName} still allows ${token}`);
+      }
+    }
+  }
   if ((csp.match(/'unsafe-eval'/g) ?? []).length > 0) {
     problems.push(`${site.baseUrl}${path}: CSP still allows 'unsafe-eval' anywhere`);
   }

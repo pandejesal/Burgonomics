@@ -408,6 +408,13 @@ jobs:
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: node scripts/verify-firestore-indexes.mjs --project burgonomics-7faa8
 
+      # Rules deploy safety gate (staging: legacy admins-doc holders exist and
+      # would be denied by registry-only rules until repaired). Same mandatory
+      # audit the local rollout runs, scoped to the staging project.
+      - name: Staff access preflight for Firestore rules
+        if: ${{ inputs.deploy_scope == 'firestore' || inputs.deploy_scope == 'both' }}
+        run: node scripts/audit-staff-rule-access.mjs --project burgonomics-7faa8
+
       # Petpooja-only ships the same explicit list as production (hourly
       # vendor-pull menu sync excluded pending the vendor decision).
       - name: Deploy (hardcoded staging project + staging config; never production)

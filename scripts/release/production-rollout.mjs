@@ -467,12 +467,151 @@ function checkServerEnv(problems, env) {
   }
 }
 
+/**
+ * CI deploy-env gate for the Petpooja secrets the production writer is about
+ * to place in functions/.env. The workflow previously proved presence only; a
+ * typo'd host, wrong callback path, truncated JSON map (an unquoted `#` makes
+ * dotenv drop everything after it), or non-https value would ship a "successful"
+ * deploy whose callbacks 401 / go to the wrong host. Values are never printed.
+ */
+export function petpoojaEnvGateProblems(env, label = "deploy env") {
+  const problems = [];
+  const checkUrl = (name, { required }) => {
+    const value = (env[name] ?? "").trim();
+    if (!value) {
+      if (required) problems.push(`${label} ${name} is missing (Petpooja is enabled)`);
+      return;
+    }
+    if (/[\r\n#]/.test(value)) {
+      problems.push(`${label} ${name} contains a newline or # that would truncate the dotenv value`);
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(value);
+    } catch {
+      problems.push(`${label} ${name} must be a valid URL`);
+      return;
+    }
+    if (parsed.protocol !== "https:") problems.push(`${label} ${name} must use https`);
+    if (parsed.username || parsed.password) {
+      problems.push(`${label} ${name} must not contain URL credentials`);
+    }
+    if (
+      parsed.hostname.includes("execute-api") ||
+      parsed.hostname.includes("amazonaws.com")
+    ) {
+      problems.push(`${label} ${name} still points at a staging/sandbox host`);
+    }
+  };
+  for (const name of ["PETPOOJA_MENU_URL", "PETPOOJA_ORDER_URL", "PETPOOJA_CANCEL_URL"]) {
+    checkUrl(name, { required: true });
+  }
+  const stockPush = (env.PETPOOJA_STOCK_PUSH_ENABLED ?? "").trim().toLowerCase();
+  const stockPushEnabled = ["true", "1", "yes", "on"].includes(stockPush);
+  checkUrl("PETPOOJA_STOCK_URL", { required: stockPushEnabled });
+
+  const callback = (env.PETPOOJA_CALLBACK_URL ?? "").trim();
+  if (callback) {
+    let ok = false;
+    try {
+      const parsed = new URL(callback);
+      ok =
+        parsed.protocol === "https:" &&
+        parsed.hostname === "asia-south1-burgonomics-prod.cloudfunctions.net" &&
+        parsed.pathname === "/api/petpooja/webhook" &&
+        !parsed.username &&
+        !parsed.password &&
+        !parsed.search &&
+        !parsed.hash &&
+        !/[?#]/.test(callback);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      problems.push(
+        `${label} PETPOOJA_CALLBACK_URL must be https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook`,
+      );
+    }
+  }
+
+  const tokens = (env.PETPOOJA_WEBHOOK_TOKENS ?? "").trim();
+  if (tokens) {
+    if (/[\r\n#]/.test(tokens)) {
+      problems.push(
+        `${label} PETPOOJA_WEBHOOK_TOKENS contains a newline or # that would truncate the dotenv value`,
+      );
+    } else {
+      try {
+        const parsed = JSON.parse(tokens);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("not an object");
+        }
+        for (const [restId, token] of Object.entries(parsed)) {
+          if (!restId.trim() || typeof token !== "string" || !token.trim()) {
+            throw new Error("empty entry");
+          }
+        }
+      } catch {
+        problems.push(
+          `${label} PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty restID -> token entries`,
+        );
+      }
+    }
+  }
+  return problems;
+}
+
 function checkClientBase(problems, label, env) {
   if (env.VITE_APP_ENV !== "production") {
     problems.push(`${label} VITE_APP_ENV must be production`);
   }
   if (env.VITE_FIREBASE_PROJECT_ID !== PRODUCTION_PROJECT) {
     problems.push(`${label} VITE_FIREBASE_PROJECT_ID must be ${PRODUCTION_PROJECT}`);
+  }
+  // The other Firebase web values must belong to the same production project
+  // (a staging authDomain/storageBucket under the right project id silently
+  // directs auth/uploads at the wrong project). Conditional so legacy test
+  // fixtures carrying only the project id remain valid; present values are
+  // checked strictly and present-but-empty values fail.
+  const authDomain = env.VITE_FIREBASE_AUTH_DOMAIN;
+  if (authDomain !== undefined) {
+    const value = String(authDomain).trim();
+    if (
+      !value ||
+      !(
+        value === `${PRODUCTION_PROJECT}.firebaseapp.com` ||
+        value === `${PRODUCTION_PROJECT}.web.app`
+      )
+    ) {
+      problems.push(
+        `${label} VITE_FIREBASE_AUTH_DOMAIN must be ${PRODUCTION_PROJECT}.firebaseapp.com or ${PRODUCTION_PROJECT}.web.app`,
+      );
+    }
+  }
+  const storageBucket = env.VITE_FIREBASE_STORAGE_BUCKET;
+  if (storageBucket !== undefined) {
+    const value = String(storageBucket).trim();
+    if (
+      !value ||
+      !(
+        value === `${PRODUCTION_PROJECT}.firebasestorage.app` ||
+        value === `${PRODUCTION_PROJECT}.appspot.com`
+      )
+    ) {
+      problems.push(
+        `${label} VITE_FIREBASE_STORAGE_BUCKET must be ${PRODUCTION_PROJECT}.firebasestorage.app or ${PRODUCTION_PROJECT}.appspot.com`,
+      );
+    }
+  }
+  for (const key of [
+    "VITE_FIREBASE_API_KEY",
+    "VITE_FIREBASE_MESSAGING_SENDER_ID",
+    "VITE_FIREBASE_APP_ID",
+  ]) {
+    if (key in env && !String(env[key] ?? "").trim()) {
+      problems.push(`${label} ${key} is present but empty`);
+    }
   }
 }
 
@@ -1208,22 +1347,24 @@ async function main() {
   const checkLegalOnly = args.includes("--check-legal");
   const checkOtp = args.includes("--check-otp");
   const checkProviderHosts = args.includes("--check-provider-hosts");
+  const checkPetpoojaEnv = args.includes("--check-petpooja-env");
   const verifySurfaceOnly = args.includes("--verify-store-surface");
   const confirmIndex = args.indexOf("--confirm");
   const confirm = confirmIndex >= 0 ? args[confirmIndex + 1] : "";
 
   // Cheap CI gates: validate the values the deploy workflow is about to write
   // into functions/.env without needing the local production profile files.
-  if (checkOtp || checkProviderHosts) {
+  if (checkOtp || checkProviderHosts || checkPetpoojaEnv) {
     const gateProblems = [];
     if (checkOtp) gateProblems.push(...otpSecretProblems("OTP_HMAC_SECRET", process.env.OTP_HMAC_SECRET));
     if (checkProviderHosts) gateProblems.push(...providerBaseUrlProblems("deploy env", process.env));
+    if (checkPetpoojaEnv) gateProblems.push(...petpoojaEnvGateProblems(process.env, "deploy env"));
     if (gateProblems.length > 0) {
       for (const problem of gateProblems) console.error(`::error::ROLLOUT PREFLIGHT: ${problem}`);
       process.exit(1);
     }
     console.log(
-      `environment gate OK:${checkOtp ? " OTP_HMAC_SECRET" : ""}${checkProviderHosts ? " courier base hosts" : ""} (values not printed)`,
+      `environment gate OK:${checkOtp ? " OTP_HMAC_SECRET" : ""}${checkProviderHosts ? " courier base hosts" : ""}${checkPetpoojaEnv ? " Petpooja env shapes" : ""} (values not printed)`,
     );
     return;
   }
@@ -1252,7 +1393,7 @@ async function main() {
   if (!checkOnly && confirm !== PRODUCTION_PROJECT) {
     console.error("Usage: node scripts/release/production-rollout.mjs --check");
     console.error("   or: node scripts/release/production-rollout.mjs --confirm burgonomics-prod");
-    console.error("   CI gates: --check-legal | --check-otp | --check-provider-hosts | --verify-store-surface");
+    console.error("   CI gates: --check-legal | --check-otp | --check-provider-hosts | --check-petpooja-env | --verify-store-surface");
     process.exit(2);
   }
 

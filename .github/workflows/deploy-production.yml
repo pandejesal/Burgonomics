@@ -327,9 +327,13 @@ jobs:
               missing_urls="${missing_urls} PETPOOJA_STOCK_URL"
             fi
             if [ -n "$missing_urls" ]; then
-              echo "::error::Petpooja is enabled but live URL secret(s) absent:${missing_urls} — set them in the production environment or set PETPOOJA_ENABLED=false; refusing to deploy"
+              echo "::error::Petpooja is enabled but live URL secret(s) absent:${missing_urls} - set them in the production environment or set PETPOOJA_ENABLED=false; refusing to deploy"
               exit 1
             fi
+            # Presence is not enough: validate https live hosts (no sandbox/AWS
+            # dev host), the exact production callback URL and the webhook-token
+            # JSON map (incl. unquoted-# truncation) before writing functions/.env.
+            node scripts/release/production-rollout.mjs --check-petpooja-env
           fi
           if [ "$petpooja_only" = "true" ] && [ "$petpooja_enabled" != "true" ]; then
             echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys + live URLs) — refusing a Petpooja-only profile with no bridge"
@@ -471,6 +475,13 @@ jobs:
       - name: Firestore composite-index preflight
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: node scripts/verify-firestore-indexes.mjs --project burgonomics-prod
+
+      # Rules deploy safety gate: a ruleset that locks a real staff account out
+      # of Firestore is worse than a delayed rules hotfix. The local rollout
+      # always ran this; a workflow dispatch of firestore/both scope must too.
+      - name: Staff access preflight for Firestore rules
+        if: ${{ inputs.deploy_scope == 'firestore' || inputs.deploy_scope == 'both' }}
+        run: node scripts/audit-staff-rule-access.mjs --project burgonomics-prod
 
       # Petpooja-only ships an explicit function list: the HTTP entrypoint plus
       # every Petpooja scheduler EXCEPT hourlyPetpoojaMenuSync (vendor-pull

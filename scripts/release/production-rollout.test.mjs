@@ -13,6 +13,7 @@ import {
   otpSecretProblems,
   parseEnvText,
   parseLegalFactMissingSections,
+  petpoojaEnvGateProblems,
   providerBaseUrlProblems,
   REPO_ROOT,
   requireAdc,
@@ -1299,5 +1300,38 @@ test("REGRESSION: only the exact 'true' enables the stock push, matching env.ts"
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Petpooja deploy-env gate validates live URL shapes, callback pin and token JSON", () => {
+  const valid = {
+    PETPOOJA_MENU_URL: "https://pponlineordercb.petpooja.com/mapped_restaurant_menus",
+    PETPOOJA_ORDER_URL: "https://pponlineordercb.petpooja.com/save_order",
+    PETPOOJA_CANCEL_URL: "https://pponlineordercb.petpooja.com/update_order_status",
+    PETPOOJA_CALLBACK_URL:
+      "https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook",
+    PETPOOJA_WEBHOOK_TOKENS: '{"dzk8i3gy":"unit-token"}',
+  };
+  assert.deepEqual(petpoojaEnvGateProblems(valid), []);
+
+  const badCases = [
+    [{ PETPOOJA_MENU_URL: "http://pponlineordercb.petpooja.com/m" }, /must use https/],
+    [{ PETPOOJA_ORDER_URL: "https://abc.execute-api.ap-south-1.amazonaws.com/order" }, /staging\/sandbox/],
+    [{ PETPOOJA_CANCEL_URL: "not-a-url" }, /valid URL/],
+    [{ PETPOOJA_CANCEL_URL: "" }, /PETPOOJA_CANCEL_URL is missing/],
+    [
+      {
+        PETPOOJA_CALLBACK_URL:
+          "https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/petpooja/webhook",
+      },
+      /PETPOOJA_CALLBACK_URL must be/,
+    ],
+    [{ PETPOOJA_WEBHOOK_TOKENS: '{"dzk8i3gy":"tok#tail"}' }, /newline or #/],
+    [{ PETPOOJA_WEBHOOK_TOKENS: '["not-an-object"]' }, /valid JSON object/],
+    [{ PETPOOJA_STOCK_PUSH_ENABLED: "true" }, /PETPOOJA_STOCK_URL is missing/],
+  ];
+  for (const [override, expected] of badCases) {
+    const problems = petpoojaEnvGateProblems({ ...valid, ...override }, "deploy env");
+    assert.ok(problems.some((p) => expected.test(p)), `${JSON.stringify(override)}: ${problems.join("\n")}`);
   }
 });

@@ -81,7 +81,15 @@ jobs:
       # partner repo's own inventory pins stay its CI's job;
       # scripts/firebase-deploy-config.test.mjs asserts the same CSP contract root-side.
       - name: Partner↔root hosting CSP + SERVER env guards (monorepo checkout, never skipped)
-        run: node --test --test-name-pattern "hosting CSP|meta-only CSP|SERVER keys name real backend settings" burgonomics-partner/scripts/partner-repo-guards.test.mjs
+        run: |
+          set -euo pipefail
+          output="$(node --test --test-name-pattern "hosting CSP|meta-only CSP|SERVER keys name real backend settings" burgonomics-partner/scripts/partner-repo-guards.test.mjs)"
+          printf '%s\n' "$output"
+          # node:test exits 0 when a name filter matches nothing (printing the
+          # file as a pass). Assert every named guard actually ran.
+          printf '%s\n' "$output" | grep -q "root partner hosting CSP header allows every reCAPTCHA origin"
+          printf '%s\n' "$output" | grep -q "reviewed meta-only CSP difference is exactly the pinned set"
+          printf '%s\n' "$output" | grep -q "partner .env.example SERVER keys name real backend settings"
 
       - name: Shared pricing parity (@burgonomics/shared)
         run: npm test --prefix shared

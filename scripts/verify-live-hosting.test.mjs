@@ -944,3 +944,26 @@ test("REGRESSION: an unfetched bundle fails instead of passing by omission", () 
     "a snapshot without a bundle must fail closed",
   );
 });
+
+test("REGRESSION: script-src-elem/attr unsafe-inline is refused even when script-src is strict", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": `${CUSTOMER_CSP}; script-src-elem 'unsafe-inline'`,
+    },
+  });
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => /script-src-elem still allows 'unsafe-inline'/.test(p)),
+    problems.join("\n"),
+  );
+  const attr = goodSnapshot();
+  attr.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": `${CUSTOMER_CSP}; script-src-attr 'unsafe-eval'`,
+    },
+  });
+  assert.ok(
+    auditLiveHosting(attr).some((p) => /script-src-attr still allows 'unsafe-eval'/.test(p)),
+  );
+});

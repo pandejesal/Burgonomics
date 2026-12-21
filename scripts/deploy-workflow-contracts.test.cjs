@@ -206,11 +206,25 @@ function unmatchedCrossRepoGuardNames(titles) {
 test("root guard suites run the partner↔root hosting CSP + SERVER env guards in the monorepo checkout", () => {
   const step = stepNamed(CODE.rootGuards, "Partner↔root hosting CSP");
   assert.ok(step, "root-guards.yml must run the partner cross-repo guards");
-  const command = /run:\s*(node --test[^\n]+)/.exec(step)?.[1] ?? "";
+  const command =
+    /node --test --test-name-pattern "[^"]+" burgonomics-partner\/scripts\/partner-repo-guards\.test\.mjs/.exec(
+      step,
+    )?.[0] ?? "";
   assert.match(
     command,
     /^node --test --test-name-pattern "[^"]+" burgonomics-partner\/scripts\/partner-repo-guards\.test\.mjs$/,
     "the step must run the partner guard file with a name pattern",
+  );
+  // node:test exits 0 when a name pattern matches nothing; the workflow must
+  // assert the named guards actually ran.
+  assert.match(
+    step,
+    /printf '%s\\n' "\$output" \| grep -q/,
+    "the step must grep the captured output for the expected guard names",
+  );
+  assert.ok(
+    (step.match(/grep -q /g) ?? []).length >= CROSS_REPO_PARTNER_GUARD_NAMES.length,
+    "the step must assert every cross-repo partner guard actually ran",
   );
   const pattern = /--test-name-pattern "([^"]+)"/.exec(command)?.[1] ?? "";
   for (const name of CROSS_REPO_PARTNER_GUARD_NAMES) {

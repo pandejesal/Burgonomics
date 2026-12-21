@@ -212,9 +212,7 @@ jobs:
             echo "::error::APPLE_TEAM_ID secret is absent in the production environment -- refusing to deploy hosting without a real AASA team id"
             exit 1
           fi
-          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-sa.json"
-          test -s "$RUNNER_TEMP/firebase-sa.json"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-sa.json" >> "$GITHUB_ENV"
+          echo "production hosting gates: required secrets present (values not printed)"
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -267,8 +265,19 @@ jobs:
       - name: Validate mobile hosting (AASA + assetlinks, fail closed)
         run: node scripts/validate-mobile-hosting.cjs
 
+      # Decode the production deploy credential ONLY here, after all app-repo
+      # code (installs, builds, budgets, validators) has run: app build code
+      # must not be able to read a credential it does not need.
       - name: Deploy hosting only (explicit production project + config)
-        run: firebase deploy --config firebase.json --project burgonomics-prod --only hosting
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          sa_path="$RUNNER_TEMP/firebase-sa-prod-deploy.json"
+          trap 'rm -f "$sa_path"' EXIT
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$sa_path"
+          test -s "$sa_path"
+          GOOGLE_APPLICATION_CREDENTIALS="$sa_path" firebase deploy --config firebase.json --project burgonomics-prod --only hosting
 
       # Post-deploy verification (round-7 findings W5-R2-F1/F3, W5-R7-F1): the
       # live customer host once served a stale bundle (GST-inclusive Terms,

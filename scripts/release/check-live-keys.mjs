@@ -24,8 +24,8 @@ export function validateLiveKeys(env = process.env) {
     }
   }
   const keyId = values.RAZORPAY_KEY_ID;
-  if (keyId && !keyId.startsWith("rzp_live_")) {
-    problems.push("RAZORPAY_KEY_ID is not a live key (must start with rzp_live_; rzp_test_* is rejected in production)");
+  if (keyId && !/^rzp_live_[A-Za-z0-9]+$/.test(keyId)) {
+    problems.push("RAZORPAY_KEY_ID is not a live key (must be rzp_live_<alphanumeric>; rzp_test_* and a bare prefix are rejected in production)");
   }
   for (const canonical of ["RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"]) {
     const value = values[canonical];
