@@ -236,6 +236,12 @@ jobs:
           node scripts/prepare-native-config.mjs android
           npm run build:mobile
 
+      # The hosting lane publishes dist/mobile; never ship a bundle that grew
+      # past the documented boot budget (same gate as the mobile release lanes).
+      - name: Release gate -- customer mobile boot budget
+        working-directory: burgonomics-foundation-core
+        run: npm run test:budget:mobile
+
       # Partner publish dir: burgonomics-partner/dist.
       - name: Build partner publish dir (TEAM_ID set for AASA generation)
         working-directory: burgonomics-partner
@@ -248,6 +254,10 @@ jobs:
           npm ci --ignore-scripts
           node scripts/prepare-native-config.mjs android
           npm run build:mobile
+
+      - name: Release gate -- partner boot budget
+        working-directory: burgonomics-partner
+        run: npm run check:budget
 
       # The AASA/hosting gate: fails on a missing publish dir, a missing or
       # TEAMID-placeholder AASA, bundle/package mismatch, or missing JSON

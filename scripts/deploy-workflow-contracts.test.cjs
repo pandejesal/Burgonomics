@@ -57,6 +57,29 @@ function stepBlocks(text) {
   return blocks;
 }
 
+test("hosting lane gates both published bundles on the boot budget before deploy", () => {
+  const blocks = stepBlocks(CODE.deployHosting);
+  const stepIndex = (fragment) =>
+    blocks.findIndex((block) => block.includes(fragment));
+  const customerBuild = stepIndex("Build customer publish dir");
+  const customerBudget = stepIndex("- name: Release gate -- customer mobile boot budget");
+  const partnerBuild = stepIndex("Build partner publish dir");
+  const partnerBudget = stepIndex("- name: Release gate -- partner boot budget");
+  const validate = stepIndex("Validate mobile hosting");
+  const deploy = stepIndex("Deploy hosting only");
+
+  assert.ok(customerBuild >= 0 && partnerBuild >= 0, "both app build steps must exist");
+  assert.ok(customerBudget > customerBuild, "customer boot budget must run after its build");
+  assert.ok(partnerBudget > partnerBuild, "partner boot budget must run after its build");
+  assert.ok(validate > partnerBudget, "hosting validation must run after both budgets");
+  assert.ok(deploy > validate, "deploy must run after validation");
+
+  assert.match(blocks[customerBudget], /npm run test:budget:mobile/);
+  assert.match(blocks[customerBudget], /working-directory:\s*burgonomics-foundation-core/);
+  assert.match(blocks[partnerBudget], /npm run check:budget/);
+  assert.match(blocks[partnerBudget], /working-directory:\s*burgonomics-partner/);
+});
+
 function stepNamed(text, nameFragment) {
   return stepBlocks(text).find((block) => block.includes(`- name: ${nameFragment}`));
 }
