@@ -18,6 +18,7 @@ import {
   normalizeCouponCustomer,
   readCouponUsage,
 } from "../coupons/couponAuthority";
+import { effectiveStockValue } from "../products/stockFields";
 
 export interface PricingLineItem {
   id: string;
@@ -480,7 +481,7 @@ export function resolveCatalogLinePrice(
  * refused every ordinary delivery retry with DELIVERY_FEE_REQUIRED — a
  * customer-facing outage caused by a safety check. This probe re-reads the
  * SAME catalogue documents (`products/{id}`) with the SAME fail-closed rule
- * the engine applies (only an explicit `inStock === true` is sellable) and
+ * the engine applies (the canonical stock triplet must AND to true) and
  * raises the SAME typed `ITEM_UNAVAILABLE` refusal, without touching money.
  *
  * A catalogue read FAILURE is an outage, not unavailability: it is refused with
@@ -505,19 +506,19 @@ export async function assertCatalogLinesSellable(items: any[]): Promise<void> {
           ...wanted.map((id) => db.collection("products").doc(id))
         );
         for (const snap of snaps) {
-          if (snap?.exists) availability.set(snap.id, (snap.data() as any)?.inStock);
+          if (snap?.exists) availability.set(snap.id, effectiveStockValue(snap.data() as any));
         }
       } catch {
         availability.clear();
         for (const id of wanted) {
           const snap = await db.collection("products").doc(id).get();
-          if (snap?.exists) availability.set(id, (snap.data() as any)?.inStock);
+          if (snap?.exists) availability.set(id, effectiveStockValue(snap.data() as any));
         }
       }
     } else {
       for (const id of wanted) {
         const snap = await db.collection("products").doc(id).get();
-        if (snap?.exists) availability.set(id, (snap.data() as any)?.inStock);
+        if (snap?.exists) availability.set(id, effectiveStockValue(snap.data() as any));
       }
     }
   } catch (err: any) {
@@ -541,9 +542,9 @@ export async function assertCatalogLinesSellable(items: any[]): Promise<void> {
   for (const id of wanted) {
     // A product doc we have no price eligibility proof for is NOT silently
     // sellable: the engine refuses that case too (ITEM_PRICE_UNVERIFIED). Here
-    // only a recorded 86 (explicit `inStock: false`) is proven unavailability;
-    // a genuinely missing doc keeps the engine's own typed refusal on the fresh
-    // path and is not converted into a false "86'd" here.
+    // only a recorded 86 (canonical triplet AND evaluates to false) is proven
+    // unavailability; a genuinely missing doc keeps the engine's own typed
+    // refusal on the fresh path and is not converted into a false "86'd" here.
     if (availability.get(id) === false) {
       const item = lines.find(
         (line) =>
@@ -995,6 +996,8 @@ export async function calculateOrderPricing(
   // cart was the ONLY availability gate and it is client-side: a line added
   // before an 86, or from a stale menu, was still priced and charged. Reading
   // it here costs no extra query and refuses to trust client cart state.
+  // Captured under the canonical triplet AND (`effectiveStockValue`), so a
+  // staff 86 recorded in `isAvailable`/`available` alone also refuses.
   const catalogAvailability = new Map<string, unknown>();
   // PAY-16: the product document's OWN option data (the `customizations`
   // groups the customer app reads), so a selection's price comes from the
@@ -1024,7 +1027,7 @@ export async function calculateOrderPricing(
             const data = snap.data();
             if (snap.exists && typeof data?.price === "number") {
               catalogPrices.set(snap.id, data.price);
-              catalogAvailability.set(snap.id, data?.inStock);
+              catalogAvailability.set(snap.id, effectiveStockValue(data));
               catalogCustomizations.set(snap.id, data?.customizations);
             }
           }
@@ -1036,7 +1039,7 @@ export async function calculateOrderPricing(
               const data = snap.data();
               if (snap.exists && typeof data?.price === "number") {
                 catalogPrices.set(id as string, data.price);
-                catalogAvailability.set(id as string, data?.inStock);
+                catalogAvailability.set(id as string, effectiveStockValue(data));
                 catalogCustomizations.set(id as string, data?.customizations);
               }
             } catch {
@@ -1052,7 +1055,7 @@ export async function calculateOrderPricing(
             const data = snap.data();
             if (snap.exists && typeof data?.price === "number") {
               catalogPrices.set(id as string, data.price);
-              catalogAvailability.set(id as string, data?.inStock);
+              catalogAvailability.set(id as string, effectiveStockValue(data));
               catalogCustomizations.set(id as string, data?.customizations);
             }
           } catch {

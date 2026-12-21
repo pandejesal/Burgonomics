@@ -389,9 +389,18 @@ describe("P1-D: an unconfirmed remote cancellation keeps the booking's ownership
     expect(afterHook.deliveryStatus).toBe("rider_cancelled");
     expect(afterHook.dispatchProvider).toBeNull();
 
-    const rebook = await dispatchRebook({
+    // Rebook returns the DR7 fare gate instead of auto-confirming; the
+    // confirm tap re-enters /dispatch/book.
+    const gate = await dispatchRebook({
       orderId: "ord_p1d_hook",
       staffName: "Ops Asha",
+    });
+    expect(gate.needsFareConfirm).toBe(true);
+    const rebook = await dispatchBook({
+      orderId: "ord_p1d_hook",
+      staffName: "Ops Asha",
+      quotedFare: gate.newFare,
+      confirmFare: true,
     });
     expect(rebook).toMatchObject({
       provider: "borzo",
@@ -442,7 +451,14 @@ describe("P1-D: an unconfirmed remote cancellation keeps the booking's ownership
     });
     expect(again).toMatchObject({ success: true, reused: true });
 
-    const rebook = await dispatchRebook({ orderId: "ord_p1d_staff", staffName: "Ops Ravi" });
+    const gate = await dispatchRebook({ orderId: "ord_p1d_staff", staffName: "Ops Ravi" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const rebook = await dispatchBook({
+      orderId: "ord_p1d_staff",
+      staffName: "Ops Ravi",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
     expect(rebook).toMatchObject({ providerOrderId: "BZ-P1D-STAFTNEW", reused: false });
     expect(createOrderCalls()).toBe(1);
   });

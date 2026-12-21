@@ -1365,7 +1365,11 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
         return {
           needsFareConfirm: true,
           provider: commit.provider,
-          quotedFare: params.quotedFare,
+          // The baseline the check actually used: a numeric caller fare, or
+          // the persisted quote fare for rebook/auto-rebook. Returning
+          // `params.quotedFare` here surfaced `undefined` on /dispatch/rebook,
+          // so the Partner fare-confirm card could not show the old fare.
+          quotedFare: baselineFare,
           newFare: commit.fare,
           delta: Math.round(check.delta * 100) / 100,
           threshold: Math.round(check.threshold * 100) / 100,
@@ -1758,15 +1762,12 @@ export async function dispatchRebook(params: DispatchBookParams): Promise<any> {
     err.code = "NOT_REBOOKABLE";
     throw err;
   }
-  const first = await dispatchBook({ ...params, requireFareBaseline: true });
-  // Staff tapped rebook, but dispatchBook still requires a numeric fare:
-  // confirm the fresh re-quote's fare explicitly on the retry (same
-  // two-step the auto-rebook worker uses). /dispatch/book itself stays
-  // strict — a direct caller must supply quotedFare + confirmFare.
-  if (first?.needsFareConfirm && typeof first.newFare === "number") {
-    return dispatchBook({ ...params, quotedFare: first.newFare, confirmFare: true });
-  }
-  return first;
+  // Same DR7 semantics as /dispatch/book: when the fresh re-quote drifted
+  // past the confirm threshold (or no recorded fare exists), hand the gate
+  // back to staff instead of silently booking at a fare nobody approved. The
+  // partner client routes this through its shared fare-confirm card and the
+  // confirm tap re-enters /dispatch/book with quotedFare + confirmFare.
+  return dispatchBook({ ...params, requireFareBaseline: true });
 }
 
 // ---------------------------------------------------------------------------

@@ -450,7 +450,16 @@ describe("F4 — a customer-cancel containment can be rebooked for real", () => 
       rebookTrigger: "customer_cancelled",
     });
 
-    const res = await dispatchRebook({ orderId: "ord_f4_rebook", staffName: "Rebook Staff" });
+    // Rebook hands the unseen fare back to staff (DR7) instead of
+    // auto-confirming; the confirm tap re-enters /dispatch/book.
+    const gate = await dispatchRebook({ orderId: "ord_f4_rebook", staffName: "Rebook Staff" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res = await dispatchBook({
+      orderId: "ord_f4_rebook",
+      staffName: "Rebook Staff",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
 
     // A real create-order went out and the new booking owns the order.
     expect(createOrderCalls()).toBe(1);

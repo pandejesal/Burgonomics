@@ -1,15 +1,17 @@
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import {
+  PRODUCT_STOCK_FIELDS,
+  effectiveStockValue,
+} from "./stockFields";
 
 const REGION = "asia-south1";
 
-/**
- * Reader-visible availability flags on `products/*`. A staff 86 in the Partner
- * app flips this triplet directly; the server POS paths flip `inStock` (and
- * the sold-out timer flips all three) — so all three names must fence.
- */
-export const PRODUCT_STOCK_FIELDS = ["inStock", "isAvailable", "available"] as const;
+// Re-exported so existing importers keep one entrypoint. New reader modules
+// should import from `./stockFields` directly: this module registers a
+// Firestore trigger at import time.
+export { PRODUCT_STOCK_FIELDS, effectiveStockValue };
 
 /**
  * The triplet patch every stock writer must merge together. The Partner app
@@ -32,20 +34,6 @@ export function stockTripletMatches(
 ): boolean {
   if (!doc || typeof doc !== "object") return false;
   return PRODUCT_STOCK_FIELDS.every((field) => doc[field] === inStock);
-}
-
-/**
- * Effective availability of a product doc under the AND rule, tolerating
- * legacy docs that carry only some of the triplet. `undefined` when no flag
- * is a boolean (nothing asserted — callers keep their fresh-doc default).
- */
-export function effectiveStockValue(
-  doc: Record<string, any> | null | undefined,
-): boolean | undefined {
-  if (!doc || typeof doc !== "object") return undefined;
-  const values = PRODUCT_STOCK_FIELDS.map((field) => doc[field]);
-  if (!values.some((value) => typeof value === "boolean")) return undefined;
-  return values.every((value) => value !== false);
 }
 
 function asObject(value: unknown): Record<string, any> | null {

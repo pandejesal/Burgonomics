@@ -412,7 +412,16 @@ describe("late callbacks from a released booking park HIGH with zero mutation (w
     });
 
     // Staff rebook through the guarded endpoint: mock providers book offline.
-    const rebook = await dispatchRebook({ orderId: "ord_rel_live", staffName: "Rebook Staff" });
+    // Rebook returns the DR7 fare gate instead of auto-confirming; the confirm
+    // tap re-enters /dispatch/book.
+    const gate = await dispatchRebook({ orderId: "ord_rel_live", staffName: "Rebook Staff" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const rebook = await dispatchBook({
+      orderId: "ord_rel_live",
+      staffName: "Rebook Staff",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
     const freshId = String(rebook.providerOrderId);
     const doc = docOf("ord_rel_live");
     expect(doc.dispatchProvider).toBe(rebook.provider);
@@ -465,7 +474,14 @@ describe("late callbacks from a released booking park HIGH with zero mutation (w
     });
     seedMap("BRZ-DEAD-3", "ord_rel_manual", "borzo");
 
-    const res = await dispatchRebook({ orderId: "ord_rel_manual", staffName: "Ops" });
+    const gate = await dispatchRebook({ orderId: "ord_rel_manual", staffName: "Ops" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res = await dispatchBook({
+      orderId: "ord_rel_manual",
+      staffName: "Ops",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
     expect(res.manual_action_required).toBe(true);
 
     const doc = docOf("ord_rel_manual");

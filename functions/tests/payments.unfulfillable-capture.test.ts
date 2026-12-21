@@ -190,14 +190,21 @@ const SECRET = "p1i_capture_secret";
 const GW = "order_gw_p1i";
 const sign = () => computeHmacSha256(`${GW}|pay_p1i`, SECRET);
 
-const seed = (inStock: boolean) => {
+const seed = (stock: boolean | Record<string, any>) => {
   docs.set("branches/branch_a", {
     id: "branch_a",
     isOpen: true,
     pricing: { packagingFee: 0, deliveryFee: 0, taxRate: 0 },
     monthlyFee: "0",
   });
-  docs.set("products/p1", { id: "p1", name: "Burger", price: 500, inStock, customizations: [] });
+  docs.set("products/p1", {
+    id: "p1",
+    name: "Burger",
+    price: 500,
+    inStock: true,
+    ...(typeof stock === "boolean" ? { inStock: stock } : stock),
+    customizations: [],
+  });
   docs.set("orders/ord_p1i", {
     id: "ord_p1i",
     customerId: "cust_1",
@@ -282,6 +289,32 @@ describe("P1-I capture side — an unfulfillable capture is refunded, never conf
     // Never CONFIRMED, never rung. (`paymentChannel` is written by the refund
     // accounting itself — money did move — so it is not the confirm marker
     // here; the status code and the KOT marker are.)
+    expect(order.status).toMatchObject({ code: "PLACED" });
+    expect(order.petpoojaOrderId).toBeUndefined();
+    expect(order.deliveryOtpHash).toBeUndefined();
+  });
+
+  it("an item 86'd via a sibling availability flag alone is refunded, never confirmed", async () => {
+    // Staff 86 recorded as `isAvailable:false` while `inStock` stays true: the
+    // capture gate must apply the same triplet AND the Partner app does.
+    seed({ inStock: true, isAvailable: false });
+    const err: any = await verifyPayment(
+      { orderId: "ord_p1i", razorpayOrderId: GW, razorpayPaymentId: "pay_p1i", razorpaySignature: sign() },
+      { uid: "cust_1" }
+    ).then(
+      (r) => ({ unexpectedSuccess: r }),
+      (e) => e
+    );
+
+    expect(err.unexpectedSuccess).toBeUndefined();
+    expect(err.code).toBe("ORDER_ITEM_UNAVAILABLE_REFUNDED");
+    expect(err.statusCode).toBe(409);
+
+    expect(control.refundPosts).toHaveLength(1);
+    expect(control.refundPosts[0].paymentId).toBe("pay_p1i");
+
+    const order = docs.get("orders/ord_p1i");
+    expect(order.refundStatus).toBe("refunded");
     expect(order.status).toMatchObject({ code: "PLACED" });
     expect(order.petpoojaOrderId).toBeUndefined();
     expect(order.deliveryOtpHash).toBeUndefined();

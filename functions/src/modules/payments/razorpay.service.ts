@@ -24,6 +24,7 @@ import {
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { isOrderOwnedByCanonicalUid } from "../orders/orderOwnership";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
+import { orderPricingFieldsOf, refreshedOnlineDraftReceipt } from "./orderPricingFields";
 // Coupon redemption is atomic with the order: reserved in the pricing-stamp
 // transaction below, committed when the payment is confirmed, released on
 // cancel/failure (see modules/orders/cancelSideEffects.ts).
@@ -1905,10 +1906,12 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       await db.runTransaction(async (tx: any) => {
         const orderRef = db.collection("orders").doc(params.orderId as string);
         let paymentFence: Record<string, unknown> = {};
+        let liveOrder: Record<string, any> | null = null;
         if (typeof orderData.onlineDraft.paymentStarted === "boolean") {
           // This read/write conflicts with retirement on the order. After it
           // commits, even an ambiguous provider outcome remains non-retirable.
           const live = (await tx.get(orderRef)).data();
+          liveOrder = live ?? null;
           assertServerOnlineDraft(live, params.orderId!, params.customerId);
           if (live.onlineDraft.requestHash !== orderData.onlineDraft.requestHash ||
               live.onlineDraft.attemptId !== orderData.onlineDraft.attemptId) {
@@ -1931,14 +1934,47 @@ export async function createPaymentOrder(params: CreateOrderParams) {
             paymentIntentId: idempotencyKey,
           });
         }
+        // The receipt is the customer-facing copy of the same bill. Refresh it
+        // with the re-priced breakdown; its identity/status fields are kept.
+        const receiptBase = (liveOrder?.onlineDraftReceipt ?? orderData.onlineDraftReceipt) as
+          | Record<string, unknown>
+          | undefined;
+        // The draft's `promo` is the customer-facing coupon copy
+        // (`{ code, discount }`, written by createOnlineDraft). The bill was
+        // just re-priced, so a merge that kept the draft-time discount would
+        // quote a coupon saving the order is not charged. Refresh the
+        // discount (and code) whenever the order carries a coupon or promo;
+        // Firestore's merge keeps any other promo fields.
+        const draftPromo = (liveOrder?.promo ?? orderData.promo) as
+          | Record<string, unknown>
+          | undefined;
+        const promoCode =
+          couponCode ??
+          (typeof draftPromo?.code === "string" && draftPromo.code.trim()
+            ? draftPromo.code
+            : undefined);
         tx.set(
           orderRef,
           {
             ...paymentFence,
-            pricing,
+            // pricing, totals and the flat mirrors move together: a partial
+            // rewrite would leave the gateway amount and the KOT/dispatch/
+            // settlement readers quoting different bills.
+            ...orderPricingFieldsOf(pricing),
+            ...(receiptBase
+              ? { onlineDraftReceipt: refreshedOnlineDraftReceipt(receiptBase, pricing) }
+              : {}),
             // Stamp the coupon the bill was actually priced with, so the KOT,
             // receipt and support trail name the same code the customer used.
             ...(couponCode ? { couponCode } : {}),
+            ...(couponCode || draftPromo
+              ? {
+                  promo: {
+                    ...(promoCode ? { code: promoCode } : {}),
+                    discount: pricing.discount,
+                  },
+                }
+              : {}),
             // M2: the capture/webhook path must prove the SAME intent holds the
             // slot. Store the binding on the server-owned order doc only.
             ...(couponCode ? { couponIntentId: idempotencyKey } : {}),

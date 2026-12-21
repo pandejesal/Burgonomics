@@ -20,6 +20,7 @@ import {
   isStorefrontOpen,
   STORE_CLOSED,
 } from "./outletStatus";
+import { effectiveStockValue } from "../products/stockFields";
 
 /**
  * One guarded FIRST-CAPTURE path, shared by the two channels that can confirm a
@@ -45,10 +46,11 @@ import {
  * redelivers; verify: 202) instead of confirming.
  *
  * An unreadable catalogue is an OUTAGE, never proof of unavailability: only a
- * product document that explicitly records `inStock === false` is refunded.
- * The same rule applies to the outlet: the canonical open state is re-checked
- * at capture, and only a PROVEN close (never a missing/unreadable storefront)
- * compensates the capture, with reason `branch_closed`.
+ * product document whose canonical availability triplet ANDs to false
+ * (`effectiveStockValue`, so a staff 86 in any sibling flag counts) is
+ * refunded. The same rule applies to the outlet: the canonical open state is
+ * re-checked at capture, and only a PROVEN close (never a missing/unreadable
+ * storefront) compensates the capture, with reason `branch_closed`.
  */
 
 export type CaptureFulfillmentState =
@@ -571,9 +573,10 @@ async function recordGateState(args: {
  * on several lines (two customisations of one burger), and the old per-line
  * loop paid a round trip for every duplicate on the post-payment path. The
  * UNAVAILABLE list stays per-line (a duplicated 86'd product is still
- * reported once per line, in line order), and only an explicit
- * `inStock === false` counts — a missing or unreadable row is an outage,
- * never unavailability.
+ * reported once per line, in line order), and only a canonical triplet AND
+ * that evaluates to false counts (`effectiveStockValue`): a staff 86 may land
+ * in `isAvailable`/`available` alone while `inStock` stays true. A missing or
+ * unreadable row is an outage, never unavailability.
  */
 export async function unavailableProductIds(items: any[]): Promise<{
   unavailable: string[];
@@ -601,7 +604,7 @@ export async function unavailableProductIds(items: any[]): Promise<{
   let readFailed = false;
   for (const [id, snap] of byId) {
     try {
-      if (snap.exists && (snap.data() as any)?.inStock === false) outOfStock.add(id);
+      if (snap.exists && effectiveStockValue(snap.data() as any) === false) outOfStock.add(id);
     } catch {
       readFailed = true;
     }

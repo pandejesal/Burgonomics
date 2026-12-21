@@ -370,6 +370,17 @@ describe("3. invalid catalog line data parks structurally", () => {
     expect(String(doc.lastPetpoojaError)).toMatch(/item_now_out_of_stock/);
   });
 
+  it("a product 86'd via a sibling availability flag never POSTs (item_now_out_of_stock)", async () => {
+    // A staff 86 can be recorded as `isAvailable:false` (or `available:false`)
+    // while `inStock` stays true; the KOT gate must apply the same triplet AND.
+    seedProduct({ inStock: true, isAvailable: false });
+    seedOrder("ord_86d_sibling");
+
+    expect(await pushOrderToPetpooja("ord_86d_sibling")).toBe(false);
+    const doc = expectBlocked("ord_86d_sibling");
+    expect(String(doc.lastPetpoojaError)).toMatch(/item_now_out_of_stock/);
+  });
+
   const seedVariation = (absolutePrice: any) => {
     const option: any = {
       id: "v_large", name: "Large", price: 0, isAvailable: true,

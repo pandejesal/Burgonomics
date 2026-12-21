@@ -222,6 +222,110 @@ function requestHash(input: CreateOnlineDraftRequest, actorUid: string): string 
 const draftAttemptRef = (uid: string, attemptId: string) =>
   db.collection("online_checkout_attempts").doc(digest([uid, attemptId]));
 
+/**
+ * A courier quote is short-lived (the provider TTL, ~10 minutes by default)
+ * while the draft and its attempt are not. When the quote expires, the
+ * documented recovery is to fetch a fresh one and retry the SAME draft. That
+ * retry used to answer 409 IDEMPOTENCY_CONFLICT because the quote id is part
+ * of the attempt fingerprint, so the only way out was retire-and-rebuild.
+ *
+ * This rebinds a fresh quote to an existing, still-unpaid draft when (and only
+ * when) the retry differs from the fingerprinted request by the quote id
+ * alone: the fingerprint is re-derived with the draft's stored quote id put
+ * back, and must match BOTH the attempt and the order. The fresh quote is then
+ * validated with the same server-side binding rules payment applies (owner,
+ * branch, drop pin, expiry, single use) before it is claimed.
+ *
+ * The draft keeps its priced receipt: `createPaymentOrder` re-prices from the
+ * rebound quote before minting a gateway order, so the charge is always the
+ * fresh amount. Returns null when this is not a quote-only retry; the caller
+ * keeps its 409.
+ */
+async function rebindFreshDeliveryQuote(
+  tx: any,
+  args: {
+    input: CreateOnlineDraftRequest;
+    actorUid: string;
+    attempt: any;
+    order: any | null;
+  }
+): Promise<OnlineDraftReceipt | null> {
+  const { input, actorUid, attempt, order } = args;
+  const freshQuoteId = input.deliveryQuoteId;
+  const boundQuoteId = typeof order?.deliveryQuoteId === "string" ? order.deliveryQuoteId : "";
+  if (
+    !order ||
+    !freshQuoteId ||
+    !boundQuoteId ||
+    freshQuoteId === boundQuoteId ||
+    order.orderType !== "delivery" ||
+    input.orderType !== "delivery" ||
+    order.onlineDraft?.attemptId !== input.attemptId ||
+    attempt?.receipt?.orderId !== input.orderId
+  ) {
+    return null;
+  }
+  // Only-quote proof: the same request with the draft's quote put back must be
+  // exactly what the attempt and the order were fingerprinted with. A changed
+  // basket, address, branch, coupon or order type never matches and stays 409.
+  const original = { ...input, deliveryQuoteId: boundQuoteId };
+  const originalHashes = [requestHash(original, actorUid), legacyRequestHash(original, actorUid)];
+  if (
+    !originalHashes.includes(attempt.requestHash) ||
+    !originalHashes.includes(order.checkoutFingerprint)
+  ) {
+    return null;
+  }
+  // The order must still be an intact server draft (owner, binding hash,
+  // pending payment, PLACED) before its quote is allowed to move.
+  assertServerOnlineDraft(order, input.orderId, actorUid);
+  // A payment that already started owns this draft: rebinding underneath a
+  // live gateway intent would strand it. Same fence as the retire path, and a
+  // missing `paymentStarted` is deliberately NOT proof that no payment exists.
+  if (
+    order.onlineDraft.paymentStarted !== false ||
+    order.couponIntentId ||
+    order.razorpayOrderId ||
+    order.payment?.razorpayOrderId
+  ) {
+    throw new OnlineDraftError(
+      409,
+      "DRAFT_PAYMENT_IN_PROGRESS",
+      "Finish the previous online payment before starting another checkout."
+    );
+  }
+
+  const quoteRef = db.collection(DELIVERY_FEE_QUOTES).doc(freshQuoteId);
+  const quoteSnap = await tx.get(quoteRef);
+  assertDeliveryQuoteBindable({
+    quote: quoteSnap.exists ? quoteSnap.data() : null,
+    orderId: input.orderId,
+    uid: actorUid,
+    branchId: String(order.branchId || ""),
+    // The draft's frozen drop pin, never the address collection's current one.
+    dropLat: order.deliveryAddress?.lat ?? order.address?.lat,
+    dropLng: order.deliveryAddress?.lng ?? order.address?.lng,
+  });
+
+  // Read the old claim before the first write (release reads the quote doc).
+  await releaseBoundDeliveryQuote(input.orderId, boundQuoteId, tx as any);
+
+  const timestamp = FieldValue.serverTimestamp();
+  const reboundHash = requestHash(input, actorUid);
+  tx.set(quoteRef, { usedByOrderId: input.orderId, usedAt: timestamp }, { merge: true });
+  tx.update(db.collection("orders").doc(input.orderId), {
+    deliveryQuoteId: freshQuoteId,
+    checkoutFingerprint: reboundHash,
+    onlineDraft: {
+      ...order.onlineDraft,
+      requestHash: onlineDraftBindingHash({ ...order, deliveryQuoteId: freshQuoteId }),
+    },
+    updatedAt: timestamp,
+  });
+  tx.set(draftAttemptRef(actorUid, input.attemptId), { requestHash: reboundHash }, { merge: true });
+  return { ...attempt.receipt, replayed: true } as OnlineDraftReceipt;
+}
+
 /** Fence delayed creates and terminalize only a positively never-payable draft. */
 export async function retireOnlineDraft(actorUid: string, raw: unknown) {
   if (!actorUid) throw new OnlineDraftError(401, "UNAUTHENTICATED", "Authentication required.");
@@ -321,17 +425,29 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         if (attempt.actorUid === actorUid && attempt.retiredOrderId === input.orderId) {
           throw new OnlineDraftError(409, "DRAFT_RETIRED", "This checkout attempt has been retired.");
         }
-        if (attempt.actorUid !== actorUid || !hashMatches(attempt.requestHash) || !attempt.receipt) {
+        const existing = await tx.get(orderRef);
+        if (attempt.actorUid === actorUid && hashMatches(attempt.requestHash) && attempt.receipt) {
+          if (!existing.exists) throw new OnlineDraftError(503, "DRAFT_UNAVAILABLE", "The original checkout draft is unavailable.");
+          const order = existing.data();
+          if (!hashMatches(order?.checkoutFingerprint)) {
+            throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "The original checkout context could not be verified.");
+          }
+          assertServerOnlineDraft(order, input.orderId, actorUid);
+          return { ...attempt.receipt, replayed: true } as OnlineDraftReceipt;
+        }
+        if (attempt.actorUid !== actorUid || !attempt.receipt) {
           throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This checkout attempt already has a different draft.");
         }
-        const existing = await tx.get(orderRef);
-        if (!existing.exists) throw new OnlineDraftError(503, "DRAFT_UNAVAILABLE", "The original checkout draft is unavailable.");
-        const order = existing.data();
-        if (!hashMatches(order?.checkoutFingerprint)) {
-          throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "The original checkout context could not be verified.");
-        }
-        assertServerOnlineDraft(order, input.orderId, actorUid);
-        return { ...attempt.receipt, replayed: true } as OnlineDraftReceipt;
+        // The original courier quote may have expired: a retry that names a
+        // fresh one rebinds it instead of forcing retire-and-rebuild.
+        const rebound = await rebindFreshDeliveryQuote(tx, {
+          input,
+          actorUid,
+          attempt,
+          order: existing.exists ? existing.data() : null,
+        });
+        if (rebound) return rebound;
+        throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This checkout attempt already has a different draft.");
       }
 
       const existing = await tx.get(orderRef);

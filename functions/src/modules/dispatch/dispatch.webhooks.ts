@@ -937,7 +937,21 @@ function eventDocId(
   return `dwe_${provider}_${safeEvent}_${safeRef}_${hash12(canonicalJson(rawBody))}`;
 }
 
-function eventTimestampMs(payload: any): number | null {
+/**
+ * Parses a vendor event timestamp (epoch ms).
+ *
+ * Offset-bearing values are unchanged: ISO strings with `Z`/`+05:30` and epoch
+ * numbers go through exactly as before. A NAIVE timestamp
+ * (`YYYY-MM-DD HH:mm:ss` or `YYYY-MM-DDTHH:mm:ss`, optional fraction, no zone)
+ * is pinned to IST (+05:30): every dispatch vendor wired here (Borzo,
+ * Shadowfax, Porter) operates in India, and the documented Borzo callback
+ * example is `2026-10-29T16:48:57+05:30`. Left to `Date.parse`, a naive value
+ * is read in the SERVER's local zone (UTC on Cloud Functions) as if it were
+ * UTC, which shifts a real IST event 5.5 hours into the future and makes the
+ * future-skew guard park EVERY callback. Unparseable input still returns null
+ * (fail-closed).
+ */
+export function eventTimestampMs(payload: any): number | null {
   const raw =
     payload?.timestamp ??
     payload?.event_time ??
@@ -967,7 +981,15 @@ function eventTimestampMs(payload: any): number | null {
     return raw < 1e12 ? raw * 1000 : raw;
   }
   if (typeof raw === "string") {
-    const parsed = Date.parse(raw);
+    const value = raw.trim();
+    // Naive local-to-IST timestamp: no zone designator after the time. The
+    // explicit +05:30 keeps the server's own timezone out of the result.
+    // Accepted naive forms: `YYYY-MM-DD HH:mm` (some vendors omit seconds) and
+    // `...:ss` with an optional fraction of 1-9 digits. Explicit offsets/Z
+    // never match this and go through Date.parse unchanged.
+    const naiveIst =
+      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(value);
+    const parsed = Date.parse(naiveIst ? `${value.replace(" ", "T")}+05:30` : value);
     return Number.isNaN(parsed) ? null : parsed;
   }
   return null;
@@ -1136,14 +1158,21 @@ export async function handleDispatchWebhook(
 
   const orderIdHint = correlationInfo?.orderId ?? (typeof hintRaw === "string" ? hintRaw.replace(/^REQ-/, "") : null);
 
+  // Borzo names the courier `performer` in its order payloads (the book
+  // adapter reads `order.performer` / `data.performer` as a courier source),
+  // so the callback extraction accepts the SAME aliases. Explicit
+  // driver/rider fields still win; performer is only a fallback.
   const driver =
     payload?.driver_details ||
     payload?.rider_details ||
     payload?.driver ||
     payload?.rider ||
     payload?.delivery?.courier ||
+    payload?.delivery?.performer ||
     payload?.order?.courier ||
+    payload?.order?.performer ||
     payload?.courier ||
+    payload?.performer ||
     {};
 
   const composedDriverName =

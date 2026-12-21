@@ -250,6 +250,28 @@ describe("P1-I — intent reuse must revalidate availability", () => {
     expect(err.statusCode).toBe(409);
   });
 
+  it("interleaved: intent minted, item 86'd via a sibling flag alone, retry is REFUSED", async () => {
+    seedWorld(true);
+    const first: any = await create();
+    expect(first.razorpayOrderId).toBeTruthy();
+
+    // Staff 86 recorded in `isAvailable` only: `inStock` stays true.
+    docs.set("products/p1", {
+      ...docs.get("products/p1"),
+      inStock: true,
+      isAvailable: false,
+    });
+
+    const err: any = await create().then(
+      (r) => ({ unexpectedSuccess: r }),
+      (e) => e
+    );
+
+    expect(err.unexpectedSuccess).toBeUndefined();
+    expect(err.code).toBe("ITEM_UNAVAILABLE");
+    expect(err.statusCode).toBe(409);
+  });
+
   it("keeps returning the same intent while the item stays available", async () => {
     seedWorld(true);
     const first: any = await create();

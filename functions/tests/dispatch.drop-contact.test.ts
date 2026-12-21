@@ -361,7 +361,16 @@ describe("P1-F: the drop contact is resolved server-side from the verified profi
       rebookTrigger: "carrier_cancelled",
     });
 
-    const res: any = await dispatchRebook({ orderId: "ord_p1f_rebook", staffName: "Ops" });
+    // Rebook returns the DR7 fare gate instead of auto-confirming; the
+    // confirm tap re-enters /dispatch/book.
+    const gate: any = await dispatchRebook({ orderId: "ord_p1f_rebook", staffName: "Ops" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res: any = await dispatchBook({
+      orderId: "ord_p1f_rebook",
+      staffName: "Ops",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
 
     expect(res).toMatchObject({ provider: "borzo", providerOrderId: "BZ-P1F-REBOOK" });
     const body = JSON.parse(createOrderCall()!.init.body);

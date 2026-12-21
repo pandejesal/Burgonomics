@@ -116,7 +116,10 @@ vi.mock("../src/core/errors", async (importOriginal) => {
   };
 });
 
-import { handleDispatchWebhook } from "../src/modules/dispatch/dispatch.webhooks";
+import {
+  eventTimestampMs,
+  handleDispatchWebhook,
+} from "../src/modules/dispatch/dispatch.webhooks";
 import { computeHmacSha256 } from "../src/core/security";
 import { captureErrorSnapshot } from "../src/core/errors";
 import { config } from "../src/config/env";
@@ -544,5 +547,149 @@ describe("dispatch webhook tracking link is sanitized like the book adapters (W2
     });
     expect(doc.riderTrackingUrl).toBe("https://shadowfax.in/track/2");
     expect(doc.delivery?.trackingUrl).toBe("https://shadowfax.in/track/2");
+  });
+});
+
+describe("Borzo callback rider identity: performer aliases", () => {
+  function seedBound(orderId: string, providerOrderId: string): void {
+    seedOrder(orderId, {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "borzo",
+      dispatchOrderId: providerOrderId,
+    });
+    savedDocs[`dispatch_order_map/${providerOrderId}`] = { orderId, provider: "borzo" };
+  }
+
+  it("reads name/phone from order.performer on an order callback", async () => {
+    seedBound("ord_perf_order", "BZ-PERF-1");
+    const payload = {
+      event_datetime: new Date().toISOString(),
+      event_type: "order_changed",
+      order: {
+        order_id: "BZ-PERF-1",
+        status: "active",
+        // Borzo's order payload names the courier `performer`; the book
+        // adapter already treats it as a courier source.
+        performer: { name: "Ravi", surname: "Kumar", phone: "918880000011" },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    const doc = docOf("ord_perf_order");
+    expect(doc.riderName).toBe("Kumar Ravi");
+    expect(doc.riderPhone).toBe("918880000011");
+    expect(doc.delivery).toMatchObject({
+      status: "rider_assigned",
+      riderName: "Kumar Ravi",
+      riderPhone: "918880000011",
+    });
+  });
+
+  it("reads name/phone from delivery.performer on a delivery callback", async () => {
+    seedBound("ord_perf_delivery", "BZ-PERF-2");
+    const payload = {
+      event_datetime: new Date().toISOString(),
+      event_type: "delivery_changed",
+      delivery: {
+        order_id: "BZ-PERF-2",
+        status: "courier_assigned",
+        performer: { name: "Sana", phone: "918880000022" },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    const doc = docOf("ord_perf_delivery");
+    expect(doc.riderName).toBe("Sana");
+    expect(doc.riderPhone).toBe("918880000022");
+    expect(doc.delivery?.status).toBe("rider_assigned");
+  });
+
+  it("never lets a performer fallback shadow an explicit driver/rider identity", async () => {
+    seedBound("ord_perf_precedence", "BZ-PERF-3");
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: "BZ-PERF-3",
+      timestamp: Date.now(),
+      driver: { name: "Explicit Driver", phone: "918880000033" },
+      performer: { name: "Fallback Performer", phone: "918880000044" },
+      order: { performer: { name: "Nested Fallback", phone: "918880000055" } },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    const doc = docOf("ord_perf_precedence");
+    expect(doc.riderName).toBe("Explicit Driver");
+    expect(doc.riderPhone).toBe("918880000033");
+  });
+});
+
+describe("vendor event timestamps: naive IST is not read as server-local", () => {
+  it("parses naive `YYYY-MM-DD HH:mm:ss` and `YYYY-MM-DDTHH:mm:ss` as IST", () => {
+    const expected = Date.parse("2026-10-29T16:48:57+05:30");
+    expect(eventTimestampMs({ event_datetime: "2026-10-29 16:48:57" })).toBe(expected);
+    expect(eventTimestampMs({ event_datetime: "2026-10-29T16:48:57" })).toBe(expected);
+    expect(eventTimestampMs({ event_datetime: "2026-10-29 16:48:57.250" })).toBe(
+      Date.parse("2026-10-29T16:48:57.250+05:30")
+    );
+  });
+
+  it("parses naive `YYYY-MM-DD HH:mm` (no seconds) and long fractions as IST", () => {
+    expect(eventTimestampMs({ event_datetime: "2026-10-29 16:48" })).toBe(
+      Date.parse("2026-10-29T16:48+05:30")
+    );
+    expect(eventTimestampMs({ event_datetime: "2026-10-29T16:48:57.123456" })).toBe(
+      Date.parse("2026-10-29T16:48:57.123456+05:30")
+    );
+  });
+
+  it("leaves explicit offsets and Z untouched", () => {
+    for (const iso of [
+      "2026-10-29T16:48:57+05:30",
+      "2026-10-29T11:18:57Z",
+      "2026-10-29T11:18:57.123Z",
+      "2026-10-29T16:48:57.123456+05:30",
+      "2026-10-29T11:18:57.123456Z",
+      "2026-10-29T06:48:57-05:00",
+    ]) {
+      expect(eventTimestampMs({ event_datetime: iso })).toBe(Date.parse(iso));
+    }
+  });
+
+  it("fails closed (null) for unparseable or absent timestamps", () => {
+    expect(eventTimestampMs({ event_datetime: "not-a-date" })).toBeNull();
+    expect(eventTimestampMs({ event_datetime: "2026-13-45 99:99:99" })).toBeNull();
+    expect(eventTimestampMs({})).toBeNull();
+    expect(eventTimestampMs({ event_datetime: {} })).toBeNull();
+  });
+
+  it("a fresh naive-IST Borzo callback is applied, not parked by the future-skew guard", async () => {
+    seedOrder("ord_naive_ts", {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-NAIVE-1",
+    });
+    savedDocs["dispatch_order_map/BZ-NAIVE-1"] = { orderId: "ord_naive_ts", provider: "borzo" };
+
+    // "Now" in IST with no zone designator, formatted the naive way.
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 19)
+      .replace("T", " ");
+    const payload = {
+      event_datetime: istNow,
+      event_type: "delivery_changed",
+      delivery: {
+        order_id: "BZ-NAIVE-1",
+        status: "courier_assigned",
+        courier: { name: "Naive Rider", phone: "918880000066" },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(docOf("ord_naive_ts").riderName).toBe("Naive Rider");
+    expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(0);
   });
 });

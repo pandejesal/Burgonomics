@@ -642,7 +642,19 @@ describe("dispatchRebook", () => {
     config.porter.enabled = false;
     seedOrder("ord_rb", { needsRebook: true, deliveryStatus: "rider_cancelled" });
 
-    const res = await dispatchRebook({ orderId: "ord_rb", staffName: "Rebook Staff" });
+    // Rebook now returns the DR7 fare gate (no recorded fare for this order)
+    // instead of auto-confirming; the confirm tap re-enters /dispatch/book.
+    const gate = await dispatchRebook({ orderId: "ord_rb", staffName: "Rebook Staff" });
+    expect(gate.needsFareConfirm).toBe(true);
+    expect(gate.confirmEndpoint).toBe("/dispatch/book");
+    expect(docOf("ord_rb").deliveryStatus).toBe("rider_cancelled"); // nothing booked yet
+
+    const res = await dispatchBook({
+      orderId: "ord_rb",
+      staffName: "Rebook Staff",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
     expect(res.provider).toBe("borzo");
     expect(res.status).toBe("dispatched");
 
@@ -650,6 +662,38 @@ describe("dispatchRebook", () => {
     expect(doc.deliveryStatus).toBe("dispatched");
     expect(doc.needsRebook).toBe(false);
     expect(doc.dispatchedBy).toBe("Rebook Staff");
+  });
+
+  it("returns the DR7 fare gate for a drifted re-quote instead of auto-booking", async () => {
+    config.porter.enabled = false;
+    seedOrder("ord_rb_drift", {
+      needsRebook: true,
+      deliveryStatus: "rider_cancelled",
+      // Recorded baseline far below the fresh quote: rebook must NOT spend
+      // money at a fare staff never approved.
+      dispatchQuote: {
+        winner: "borzo",
+        providers: [{ provider: "borzo", outcome: "ok", fare: 1 }],
+        quotedAt: Date.now(),
+      },
+    });
+
+    const res = await dispatchRebook({ orderId: "ord_rb_drift", staffName: "Rebook Staff" });
+
+    expect(res.needsFareConfirm).toBe(true);
+    expect(res.provider).toBe("borzo");
+    // The card shows the baseline the gate compared against: the persisted
+    // quote fare (1), not `undefined` (the caller passed no quotedFare).
+    expect(res.quotedFare).toBe(1);
+    expect(res.delta).toBeGreaterThanOrEqual(20);
+    expect(res.confirmEndpoint).toBe("/dispatch/book");
+
+    const doc = docOf("ord_rb_drift");
+    expect(doc.deliveryStatus).toBe("rider_cancelled"); // nothing booked
+    expect(doc.dispatchStatus).toBeNull(); // claim released for the confirm retry
+    expect(doc.riderName).toBeUndefined();
+    // The fresh quote is persisted so the confirm screen can show the number.
+    expect(doc.dispatchQuote.providers.length).toBeGreaterThan(1);
   });
 });
 

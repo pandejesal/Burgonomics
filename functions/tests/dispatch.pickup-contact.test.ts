@@ -470,7 +470,16 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
     seedBranchPhone("demo", "+91 98250 12345");
     borzoWire("BRZ-REBOOK-1");
 
-    const res: any = await dispatchRebook({ orderId: "ord_demo_rebook", staffName: "Ops" });
+    // Rebook returns the DR7 fare gate instead of auto-confirming; the
+    // confirm tap re-enters /dispatch/book.
+    const gate: any = await dispatchRebook({ orderId: "ord_demo_rebook", staffName: "Ops" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res: any = await dispatchBook({
+      orderId: "ord_demo_rebook",
+      staffName: "Ops",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
 
     expect(res).toMatchObject({ provider: "borzo", providerOrderId: "BRZ-REBOOK-1" });
     expect(createOrderBody().points[0].contact_person.phone).toBe("919825012345");

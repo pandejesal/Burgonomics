@@ -9,14 +9,19 @@ import { describe, it, expect, vi } from "vitest";
  * was still priced, charged, and pushed to the kitchen.
  *
  * These tests pin the server contract: an explicit `inStock: false` blocks the
- * line, a missing availability field (combo/import docs) is sellable, and a
- * line whose catalog read threw refuses the basket with a retryable 503
- * instead of being priced from client input.
+ * line, a missing availability field (combo/import docs) is refused too (only
+ * an explicit true is sellable), and a line whose catalog read threw refuses
+ * the basket with a retryable 503 instead of being priced from client input.
  */
 
-const CATALOG: Record<string, { price: number; inStock?: boolean }> = {
+const CATALOG: Record<
+  string,
+  { price: number; inStock?: boolean; isAvailable?: boolean; available?: boolean }
+> = {
   prod_ok: { price: 100, inStock: true },
   prod_off: { price: 100, inStock: false },
+  // Staff 86 recorded in a sibling flag alone: `inStock` stays true.
+  prod_partner_off: { price: 100, inStock: true, isAvailable: false },
   prod_unknown: { price: 100 }, // doc predates the availability field
   prod_free: { price: 0, inStock: true }, // a legitimate zero-price component
 };
@@ -105,6 +110,15 @@ describe("money-time product eligibility (server, authoritative)", () => {
 
   it("refuses an explicitly out-of-stock product instead of charging for it", async () => {
     await expect(calculateOrderPricing(basket("prod_off"))).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ITEM_UNAVAILABLE",
+    });
+  });
+
+  it("refuses a product 86'd via a sibling availability flag (inStock stays true)", async () => {
+    // The Partner app ANDs inStock/isAvailable/available; a staff 86 can land
+    // in `isAvailable:false` alone. Reading only `inStock` would charge for it.
+    await expect(calculateOrderPricing(basket("prod_partner_off"))).rejects.toMatchObject({
       statusCode: 409,
       code: "ITEM_UNAVAILABLE",
     });

@@ -120,6 +120,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import {
   autoRebookDispatchWorker,
+  dispatchBook,
   dispatchRebook,
   markAcceptOverdueDispatches,
   ACCEPT_TIMEOUT_MS,
@@ -406,7 +407,16 @@ describe("manual rebook stays open after the worker clears the flag", () => {
       autoRebookExhaustedAt: "MOCK_TIMESTAMP",
     });
 
-    const res = await dispatchRebook({ orderId: "ord_exhausted", staffName: "Ops" });
+    // Rebook now hands the drifted/unseen fare back to staff (DR7) instead of
+    // auto-confirming it; the confirm tap re-enters /dispatch/book.
+    const gate = await dispatchRebook({ orderId: "ord_exhausted", staffName: "Ops" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res = await dispatchBook({
+      orderId: "ord_exhausted",
+      staffName: "Ops",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
 
     expect(res.provider).toBe("borzo");
     expect(res.status).toBe("dispatched");
@@ -439,7 +449,14 @@ describe("dispatchBook manual lane (DR8) clears auto-rebook ownership", () => {
       rebookTrigger: "carrier_cancelled",
     });
 
-    const res = await dispatchRebook({ orderId: "ord_manual_rb", staffName: "Ops" });
+    const gate = await dispatchRebook({ orderId: "ord_manual_rb", staffName: "Ops" });
+    expect(gate.needsFareConfirm).toBe(true);
+    const res = await dispatchBook({
+      orderId: "ord_manual_rb",
+      staffName: "Ops",
+      quotedFare: gate.newFare,
+      confirmFare: true,
+    });
 
     expect(res.manual_action_required).toBe(true);
     const doc = docOf("ord_manual_rb");

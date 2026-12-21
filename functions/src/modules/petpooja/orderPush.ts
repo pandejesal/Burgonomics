@@ -34,6 +34,7 @@ import {
   isPaidCounterUpiWalkIn,
   posSyncQueueFields,
 } from "../payments/posSyncQueue";
+import { effectiveStockValue } from "../products/stockFields";
 
 export { isCashOrPayAtStoreOrder };
 
@@ -849,11 +850,13 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
     const catalogPrice = priceByKey.get(key);
     // #3 (before the no-price early return, so the token always lands): an
     // explicit 86 is POS truth at push time — never POST a KOT for it on a
-    // retry. Absent `inStock` is legacy/partner shape and stays allowed.
-    if (catalogDoc?.inStock === false) {
+    // retry. The canonical availability triplet ANDs (`effectiveStockValue`),
+    // so a staff 86 recorded in `isAvailable`/`available` alone also refuses.
+    // A doc asserting NONE of the flags is legacy/partner shape and stays allowed.
+    if (effectiveStockValue(catalogDoc) === false) {
       gaps.push({
         field: `OrderItem.details[${index}].inStock`,
-        reason: `item_now_out_of_stock: catalog product "${key || "(no id)"}" (${item?.name ?? "(unnamed)"}) is explicitly out of stock (inStock:false) — refusing to POST a KOT for an 86'd item`,
+        reason: `item_now_out_of_stock: catalog product "${key || "(no id)"}" (${item?.name ?? "(unnamed)"}) is explicitly out of stock (availability triplet ANDs to false) — refusing to POST a KOT for an 86'd item`,
       });
     }
     // Paid-price snapshot (#14): when the order carries `pricing.lineSnapshots`
