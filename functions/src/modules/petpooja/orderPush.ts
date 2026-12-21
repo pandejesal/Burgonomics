@@ -2150,8 +2150,16 @@ export function formatPetpoojaOrderPayload(
   const noOfPersons = Number.isFinite(rawNoOfPersons)
     ? Math.min(99, Math.max(0, Math.trunc(rawNoOfPersons)))
     : 0;
+  // MIN_PREP_TIME: an explicit order value wins, then the branch's kitchen
+  // prep time. Branch documents are heterogeneous: production
+  // `branches/hl-road` stores it as `prepTimeMinutes`, while others use
+  // `defaultPrepTimeMinutes` — read both (nullish-first) instead of sending 0
+  // just because the outlet used the other spelling.
   const prepTimeMinutes = Number(
-    order.prepTimeMinutes ?? branch?.defaultPrepTimeMinutes ?? 0
+    order.prepTimeMinutes ??
+      branch?.defaultPrepTimeMinutes ??
+      branch?.prepTimeMinutes ??
+      0
   );
 
   const orderDetails = {

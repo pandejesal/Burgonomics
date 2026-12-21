@@ -371,6 +371,38 @@ describe("Petpooja POS Bridge Service", () => {
       expect(line).not.toHaveProperty("item_attribute");
     });
 
+    it("min_prep_time prefers the branch default but falls back to the stored prepTimeMinutes", () => {
+      const detailsFor = (
+        orderExtra: Record<string, any>,
+        branchExtra: Record<string, any>
+      ) =>
+        formatPetpoojaOrderPayload(
+          vendorShapeOrder(orderExtra),
+          capturedBranch(branchExtra),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_1001"
+        ).orderinfo.OrderInfo.Order.details;
+
+      // Production branch shape (`branches/hl-road`): the prep time is stored
+      // as `prepTimeMinutes` with NO `defaultPrepTimeMinutes` at all. It must
+      // reach the POS instead of being silently sent as 0.
+      expect(detailsFor({}, { prepTimeMinutes: 20 }).min_prep_time).toBe(20);
+      // The older `defaultPrepTimeMinutes` spelling still works on its own...
+      expect(detailsFor({}, { defaultPrepTimeMinutes: 12 }).min_prep_time).toBe(12);
+      // ...and wins when a branch carries both spellings.
+      expect(
+        detailsFor({}, { defaultPrepTimeMinutes: 12, prepTimeMinutes: 20 }).min_prep_time
+      ).toBe(12);
+      // An explicit order-level prep time wins over either branch field.
+      expect(
+        detailsFor({ prepTimeMinutes: 5 }, { defaultPrepTimeMinutes: 12, prepTimeMinutes: 20 })
+          .min_prep_time
+      ).toBe(5);
+      // Nothing configured anywhere stays 0.
+      expect(detailsFor({}, {}).min_prep_time).toBe(0);
+    });
+
     it("declares GST-inclusive prices, omits item_tax and keeps the fee in total (ruling 2026-11-02)", () => {
       // Petpooja's binding ruling: an inclusive line declares `tax_inclusive: true`
       // and carries NO item_tax at all; the bottom Tax block reports no food GST;
