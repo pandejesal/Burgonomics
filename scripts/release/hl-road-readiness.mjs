@@ -8,7 +8,10 @@
  * Without --live this checks only local production-profile files (the same
  * gates as production-rollout.mjs plus Petpooja/Borzo/Shadowfax profile truth).
  * With --live it also reads production Firestore (via FIRESTORE_ACCESS_TOKEN /
- * FIRESTORE_TOKEN, or the active gcloud account) and the public production API.
+ * FIRESTORE_TOKEN, or the active gcloud account), the deployed Cloud Functions
+ * v2 runtime environment (key names and presence classes only - a local profile
+ * can look green while the deployed function is Petpooja-only or has no live
+ * payment/courier configuration) and the public production API.
  *
  * It is deliberately read-only: GET requests and Firestore runQuery/read calls
  * only. It never deploys, never writes Firestore, never calls a provider's
@@ -33,6 +36,7 @@ export const HL_LEGACY_REST_ID = "rest_navrangpura";
 export const HL_FREE_DELIVERY_THRESHOLD_RUPEES = 300;
 export const HL_EXPECTED_GST_RATE = 0.05;
 export const PRODUCTION_API = "https://asia-south1-burgonomics-prod.cloudfunctions.net/api";
+export const PRODUCTION_FUNCTIONS_LOCATION = "asia-south1";
 export const PRODUCTION_HOSTING = "https://burgonomics.web.app";
 export const BORZO_LIVE_HOST = "robot-in.borzodelivery.com";
 export const SHADOWFAX_LIVE_HOST = "api.shadowfax.in";
@@ -79,9 +83,14 @@ function petpoojaEnabledValue(raw) {
   return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
 }
 
-/** Providers are enabled unless explicitly `false` (env.ts `!== "false"`). */
+/**
+ * Providers are enabled unless `*_ENABLED` is EXACTLY "false"
+ * (functions/src/config/env.ts compares the raw value: `!== "false"`).
+ * No trim and no case folding: "False"/" false" leave the provider enabled at
+ * runtime, so readiness must not skip its credential checks for them.
+ */
 function courierExplicitlyDisabled(env, prefix) {
-  return String(env[`${prefix}_ENABLED`] ?? "").trim().toLowerCase() === "false";
+  return env[`${prefix}_ENABLED`] === "false";
 }
 
 function validHttpsHost(raw) {
@@ -184,6 +193,51 @@ function hoursWindow(hours) {
   if (open === null || close === null) return { open, close, problem: "open/close missing or unparseable" };
   if (open === close) return { open, close, problem: "open equals close (zero-length window)" };
   return { open, close, problem: null };
+}
+
+/**
+ * Percentage-point tolerance for "captured rows compose the 5% food GST",
+ * mirroring FOOD_GST_RATE_TOLERANCE_PCT in
+ * functions/src/modules/petpooja/financials.ts.
+ */
+const FOOD_GST_RATE_TOLERANCE_PCT = 0.05 + 1e-9;
+
+/**
+ * The captured Petpooja tax rows that compose the 5% food GST, mirroring
+ * resolveFoodGstTaxRows in functions/src/modules/petpooja/financials.ts: a row
+ * is usable only with a non-empty id and a finite positive rate, and a
+ * NON-EMPTY SUBSET must sum to the target within tolerance. An outlet that
+ * publishes CGST 2.5 + SGST 2.5 + a packing/service row at 18% is valid (the
+ * runtime selects the 2.5 + 2.5 pair), so the gate must not demand that every
+ * row sum to 5. Returns the runtime's preferred subset (fewest rows, then
+ * closest sum) or null when no subset is representable.
+ */
+function resolveFoodGstTaxSubset(taxes, targetRatePct = 5) {
+  const valid = (Array.isArray(taxes) ? taxes : [])
+    .filter(
+      (row) =>
+        row &&
+        typeof row === "object" &&
+        String(row.id ?? "").trim() !== "" &&
+        Number.isFinite(Number(row.rate)) &&
+        Number(row.rate) > 0,
+    )
+    .map((row) => ({ id: String(row.id).trim(), name: String(row.name ?? ""), rate: Number(row.rate) }));
+  if (valid.length === 0) return null;
+  // Same 12-lowest-row bound as the runtime so a pathological catalogue can
+  // never spin; the rows that must be excluded are the HIGH ones.
+  const searchRows = valid.length > 12 ? [...valid].sort((a, b) => a.rate - b.rate).slice(0, 12) : valid;
+  let best = null;
+  for (let mask = 1; mask < 2 ** searchRows.length; mask++) {
+    const subset = searchRows.filter((_, index) => Math.floor(mask / 2 ** index) % 2 === 1);
+    const sum = subset.reduce((total, row) => total + row.rate, 0);
+    const deviation = Math.abs(sum - targetRatePct);
+    if (deviation > FOOD_GST_RATE_TOLERANCE_PCT) continue;
+    if (!best || subset.length < best.rows.length || (subset.length === best.rows.length && deviation < best.deviation)) {
+      best = { rows: subset, sum, deviation };
+    }
+  }
+  return best;
 }
 
 export function haversineKm(a, b) {
@@ -387,20 +441,24 @@ export function evaluateLocalReadiness(root = REPO_ROOT, options = {}) {
 /**
  * An admin is a usable owner only when the SAME uid has an active user
  * profile: admins/{uid} carries the role, users/{uid} carries the profile
- * state. Counting unrelated active users let a role row with no profile (or a
+ * state. `userProfiles` is a uid -> users/{uid} data lookup (a Map or plain
+ * object): the live reader fetches the profile per admin uid instead of
+ * listing the whole users collection (arbitrary order, 5000-row cap, PII).
+ * Counting unrelated active users let a role row with no profile (or a
  * deactivated one) pass.
  */
-function activeBrandOwnerCount(admins, users) {
-  const usersById = new Map();
-  for (const user of users || []) {
-    if (user?.id !== undefined && user?.id !== null) usersById.set(String(user.id), user);
-  }
+function activeBrandOwnerCount(admins, userProfiles) {
+  const profileFor = (uid) => {
+    const key = String(uid);
+    if (userProfiles instanceof Map) return userProfiles.get(key);
+    return userProfiles && typeof userProfiles === "object" ? userProfiles[key] : undefined;
+  };
   return (admins || []).filter((admin) => {
     const data = admin?.data || {};
     if (data.active === false) return false;
     if (data.role !== "brand_owner" && data.role !== "developer") return false;
-    const profile = admin?.id !== undefined && admin?.id !== null ? usersById.get(String(admin.id)) : undefined;
-    return profile?.data?.active === true;
+    if (admin?.id === undefined || admin?.id === null) return false;
+    return profileFor(admin.id)?.active === true;
   }).length;
 }
 
@@ -410,7 +468,21 @@ function activeBrandOwnerCount(admins, users) {
  * interleaved global collection (or a mock-mode row) can never become
  * "latest". The live reader below already scopes the query; this is the pure
  * safety net for the evaluator.
+ *
+ * createdAt is a RFC3339 string and the two vendors/emissions are not
+ * uniform: "…:00Z" and "…:00.5Z" sort wrong lexicographically ('Z' > '.'),
+ * so order by Date.parse and fall back to the oldest possible time for an
+ * unparseable value.
  */
+function syncLogTimestamp(row) {
+  const raw = row?.data?.createdAt;
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Number.NEGATIVE_INFINITY;
+}
+
 function latestSyncLog(syncLogs) {
   const rows = Array.isArray(syncLogs) ? syncLogs : [];
   const eligible = rows.filter((row) => {
@@ -419,7 +491,12 @@ function latestSyncLog(syncLogs) {
     if (data.simulated === true) return false;
     return true;
   });
-  const sorted = [...eligible].sort((a, b) => String(b?.data?.createdAt || "").localeCompare(String(a?.data?.createdAt || "")));
+  const sorted = [...eligible].sort((a, b) => {
+    const aTime = syncLogTimestamp(a);
+    const bTime = syncLogTimestamp(b);
+    if (aTime === bTime) return 0;
+    return bTime > aTime ? 1 : -1;
+  });
   return { row: sorted[0] || null, ignored: rows.length - eligible.length };
 }
 
@@ -469,11 +546,21 @@ export function evaluateFirestoreReadiness(snapshot) {
   );
 
   const taxes = Array.isArray(branch?.petpoojaTaxes) ? branch.petpoojaTaxes : [];
-  const taxTotal = taxes.reduce((sum, row) => sum + (Number.isFinite(Number(row?.rate)) ? Number(row.rate) : 0), 0);
+  const taxSubset = resolveFoodGstTaxSubset(taxes, 5);
   checks.push(
-    taxes.length >= 1 && Math.abs(taxTotal - 5) < 0.001
-      ? makeCheck("firestore.branch_taxes", "HL Road data", "PASS", `Petpooja taxes total ${taxTotal}% (${taxes.map((t) => `${t.name || "tax"} ${t.rate}%`).join(", ")})`)
-      : makeCheck("firestore.branch_taxes", "HL Road data", "BLOCK", `expected 5% total Petpooja tax rows, found ${taxes.length} row(s) totaling ${taxTotal}%`),
+    taxSubset
+      ? makeCheck(
+          "firestore.branch_taxes",
+          "HL Road data",
+          "PASS",
+          `5% food GST representable by ${taxSubset.rows.map((t) => `${t.name || t.id} ${t.rate}%`).join(" + ")} (${taxSubset.rows.length} of ${taxes.length} captured row(s))`,
+        )
+      : makeCheck(
+          "firestore.branch_taxes",
+          "HL Road data",
+          "BLOCK",
+          `no non-empty subset of captured Petpooja tax rows sums to 5% (${taxes.length} row(s): ${taxes.map((t) => `${t?.name || t?.id || "tax"} ${t?.rate}%`).join(", ") || "none"}) - the KOT cannot represent the food GST`,
+        ),
   );
 
   // Storefront link + private mirror
@@ -698,8 +785,9 @@ export function evaluateFirestoreReadiness(snapshot) {
       : makeCheck("firestore.vendor_callbacks", "HL Road data", "WARN", "no successful Petpooja callback audit rows observed yet; confirm vendor webhook registration"),
   );
 
-  // Staff access: admins/{uid} role rows joined to users/{uid} profiles.
-  const owners = activeBrandOwnerCount(s.admins, s.users);
+  // Staff access: admins/{uid} role rows joined to the users/{uid} profiles
+  // the live reader fetched per admin uid.
+  const owners = activeBrandOwnerCount(s.admins, s.userProfiles);
   checks.push(
     owners > 0
       ? makeCheck("firestore.staff_access", "HL Road data", "PASS", `${owners} active brand owner/developer(s) with an active users/{uid} profile`)
@@ -826,8 +914,313 @@ export function evaluateEndpointSnapshot(snapshot) {
 }
 
 // ---------------------------------------------------------------------------
-// Live read-only readers (--live only)
+// Deployed Cloud Functions runtime (--live only)
 // ---------------------------------------------------------------------------
+
+/**
+ * Runtime env names inspected on the deployed function. Only presence/format
+ * classes are ever derived from them; the raw values stay inside this module's
+ * local scope and are never returned.
+ */
+const COURIER_ENV_FIELDS = {
+  borzo: [
+    ["apiKeyPresent", "BORZO_API_KEY"],
+    ["baseUrlPresent", "BORZO_BASE_URL"],
+    ["webhookSecretPresent", "BORZO_WEBHOOK_SECRET"],
+    ["customerIdPresent", "BORZO_CUSTOMER_ID"],
+  ],
+  shadowfax: [
+    ["apiKeyPresent", "SHADOWFAX_API_KEY"],
+    ["clientCodePresent", "SHADOWFAX_CLIENT_CODE"],
+    ["webhookSecretPresent", "SHADOWFAX_WEBHOOK_SECRET"],
+    ["baseUrlPresent", "SHADOWFAX_BASE_URL"],
+  ],
+  porter: [
+    ["apiKeyPresent", "PORTER_API_KEY"],
+    ["webhookSecretPresent", "PORTER_WEBHOOK_SECRET"],
+    ["baseUrlPresent", "PORTER_BASE_URL"],
+  ],
+};
+
+function deployedEnvValue(environment, name) {
+  const value = environment?.[name];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function deployedEnvPresent(environment, secretNames, name) {
+  return deployedEnvValue(environment, name).length > 0 || secretNames.has(name);
+}
+
+/**
+ * Couriers default to ENABLED unless `*_ENABLED` is exactly "false"; Porter is
+ * opt-in (`=== "true"`). Mirrors functions/src/config/env.ts, which compares
+ * the RAW value (`!== "false"`): no trim, no case folding.
+ */
+function deployedCourierEnabled(environment, prefix) {
+  const name = `${prefix.toUpperCase()}_ENABLED`;
+  const raw = environment?.[name];
+  if (prefix.toUpperCase() === "PORTER") return raw === "true";
+  return raw !== "false";
+}
+
+/** Host classification of a courier base URL - the host itself is never returned for unknown hosts. */
+function deployedHostClass(raw, liveHost, nonLiveHost) {
+  const value = String(raw || "").trim();
+  if (!value) return "absent";
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return "invalid";
+    const host = url.hostname.toLowerCase();
+    if (host === liveHost) return "live";
+    if (host === nonLiveHost || host.includes("test") || host.includes("staging")) return "non_live";
+    return "other";
+  } catch {
+    return "invalid";
+  }
+}
+
+/**
+ * Sanitised descriptor of one deployed function's runtime environment. Every
+ * field is a boolean, a class string or a small enum - never an env value, a
+ * secret, or a length. Callers may safely render the whole object.
+ */
+export function describeDeployedFunctionEnvironment(environment = {}, secretNames = []) {
+  const secrets = new Set((secretNames || []).map(String));
+  const present = (name) => deployedEnvPresent(environment, secrets, name);
+  const keyId = deployedEnvValue(environment, "RAZORPAY_KEY_ID");
+  const keyIdClass = keyId
+    ? keyId.startsWith("rzp_live_")
+      ? "live"
+      : keyId.startsWith("rzp_test_")
+        ? "test"
+        : "unrecognized"
+    : secrets.has("RAZORPAY_KEY_ID")
+      ? "secret_reference"
+      : "missing";
+  const courier = (prefix) => {
+    const descriptor = { enabled: deployedCourierEnabled(environment, prefix) };
+    for (const [field, name] of COURIER_ENV_FIELDS[prefix]) descriptor[field] = present(name);
+    if (prefix === "borzo") {
+      descriptor.baseUrlHostClass = deployedHostClass(environment?.BORZO_BASE_URL, BORZO_LIVE_HOST, BORZO_TEST_HOST);
+    } else if (prefix === "shadowfax") {
+      descriptor.baseUrlHostClass = deployedHostClass(
+        environment?.SHADOWFAX_BASE_URL,
+        SHADOWFAX_LIVE_HOST,
+        SHADOWFAX_STAGING_HOST,
+      );
+      descriptor.contractVerified = deployedEnvValue(environment, "SHADOWFAX_CONTRACT_VERIFIED") === "true";
+    }
+    return descriptor;
+  };
+  return {
+    // Exact runtime semantics: index.ts gates on process.env.PETPOOJA_ONLY === "true".
+    petpoojaOnly: environment?.PETPOOJA_ONLY === "true",
+    razorpay: {
+      keyIdClass,
+      keySecretPresent: present("RAZORPAY_KEY_SECRET"),
+      webhookSecretPresent: present("RAZORPAY_WEBHOOK_SECRET"),
+    },
+    otpSecretPresent: present("OTP_HMAC_SECRET"),
+    couriers: { borzo: courier("borzo"), shadowfax: courier("shadowfax"), porter: courier("porter") },
+  };
+}
+
+/**
+ * Pure evaluator over a deployed-runtime snapshot:
+ *   {
+ *     functions: [{ name: "api", state: "ACTIVE", environment: {...},
+ *                   secretEnvironmentNames: ["SECRET_NAME"] }],
+ *     scheduler: { count: 0, error: null } | null
+ *   }
+ * The environment maps may hold real values (the live reader passes them
+ * straight through); every check detail is built from
+ * describeDeployedFunctionEnvironment, so no value can reach the output.
+ */
+export function evaluateDeployedFunctionReadiness(snapshot) {
+  const s = snapshot || {};
+  const checks = [];
+  const functions = Array.isArray(s.functions) ? s.functions : [];
+  const shortName = (fn) => String(fn?.name || "").split("/").filter(Boolean).pop() || "";
+  const names = functions.map(shortName).filter(Boolean).sort();
+  const api = functions.find((fn) => shortName(fn) === "api");
+  const scheduler = s.scheduler && typeof s.scheduler === "object" ? s.scheduler : null;
+  const schedulerText = !scheduler
+    ? "Cloud Scheduler not checked"
+    : scheduler.error
+      ? `Cloud Scheduler unreadable (${scheduler.error})`
+      : `Cloud Scheduler ${Number(scheduler.count ?? 0)} job(s)`;
+
+  if (!api) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.inventory",
+        "Deployed runtime",
+        "BLOCK",
+        `api function not found in ${PRODUCTION_PROJECT}/${PRODUCTION_FUNCTIONS_LOCATION} (deployed: ${names.length ? names.join(", ") : "none"}); ${schedulerText} - nothing serves production traffic`,
+      ),
+    );
+    return finish(checks);
+  }
+
+  const inventoryProblems = [];
+  if (names.length <= 1) inventoryProblems.push("api only - the scheduled/worker function set is not deployed");
+  if (scheduler?.error) inventoryProblems.push(`scheduler jobs unreadable (${scheduler.error})`);
+  else if (scheduler && Number(scheduler.count ?? 0) === 0) inventoryProblems.push("0 Cloud Scheduler jobs");
+  if (api.state !== "ACTIVE") inventoryProblems.push(`api state is ${String(api.state ?? "unknown")}, not ACTIVE`);
+  checks.push(
+    inventoryProblems.length === 0
+      ? makeCheck("live.deployed_function.inventory", "Deployed runtime", "PASS", `deployed functions: ${names.join(", ")}; ${schedulerText}`)
+      : makeCheck(
+          "live.deployed_function.inventory",
+          "Deployed runtime",
+          "BLOCK",
+          `deployed functions: ${names.join(", ")} (${names.length}); ${schedulerText} - ${inventoryProblems.join("; ")}`,
+        ),
+  );
+
+  const described = describeDeployedFunctionEnvironment(api.environment, api.secretEnvironmentNames);
+
+  checks.push(
+    described.petpoojaOnly
+      ? makeCheck(
+          "live.deployed_function.petpooja_only",
+          "Deployed runtime",
+          "BLOCK",
+          "PETPOOJA_ONLY=true in the deployed api runtime: every non-Petpooja route (online ordering, checkout, payments, dispatch) returns 503 until the full rollout",
+        )
+      : makeCheck(
+          "live.deployed_function.petpooja_only",
+          "Deployed runtime",
+          "PASS",
+          "PETPOOJA_ONLY is not true in the deployed api runtime (full online ordering routes are served)",
+        ),
+  );
+
+  const rzp = described.razorpay;
+  const razorpayProblems = [];
+  if (rzp.keyIdClass === "missing") razorpayProblems.push("RAZORPAY_KEY_ID is missing");
+  else if (rzp.keyIdClass === "test") razorpayProblems.push("RAZORPAY_KEY_ID is an rzp_test_* key");
+  else if (rzp.keyIdClass === "unrecognized") razorpayProblems.push("RAZORPAY_KEY_ID is not an rzp_live_* key");
+  if (!rzp.keySecretPresent) razorpayProblems.push("RAZORPAY_KEY_SECRET is missing/empty");
+  if (described.petpoojaOnly) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.razorpay",
+        "Deployed runtime",
+        "WARN",
+        `supporting only (already blocked by PETPOOJA_ONLY): key id class ${rzp.keyIdClass}, key secret present=${rzp.keySecretPresent}, webhook secret present=${rzp.webhookSecretPresent} - checkout/payments are gated off in this profile`,
+      ),
+    );
+  } else if (razorpayProblems.length > 0) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.razorpay",
+        "Deployed runtime",
+        "BLOCK",
+        `${razorpayProblems.join("; ")} - the deployed server cannot mint payment orders`,
+      ),
+    );
+  } else if (!rzp.webhookSecretPresent) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.razorpay",
+        "Deployed runtime",
+        "BLOCK",
+        "live Razorpay key id + key secret present, but RAZORPAY_WEBHOOK_SECRET is missing/empty so payment webhooks cannot be verified",
+      ),
+    );
+  } else if (rzp.keyIdClass === "secret_reference") {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.razorpay",
+        "Deployed runtime",
+        "WARN",
+        `RAZORPAY_KEY_ID is a Secret Manager reference, so the rzp_live_* class cannot be verified read-only; key secret present=${rzp.keySecretPresent}, webhook secret present=${rzp.webhookSecretPresent}`,
+      ),
+    );
+  } else {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.razorpay",
+        "Deployed runtime",
+        "PASS",
+        "Razorpay live key id class (rzp_live_*) + key secret + webhook secret present in the deployed runtime",
+      ),
+    );
+  }
+
+  // OTP_HMAC_SECRET signs OTP issuance/verification for customer and staff
+  // auth: without it those flows cannot run at launch, so its absence blocks.
+  checks.push(
+    described.otpSecretPresent
+      ? makeCheck("live.deployed_function.otp", "Deployed runtime", "PASS", "OTP_HMAC_SECRET present in the deployed runtime")
+      : makeCheck(
+          "live.deployed_function.otp",
+          "Deployed runtime",
+          "BLOCK",
+          "OTP_HMAC_SECRET is missing/empty - OTP issuance/verification cannot be signed",
+        ),
+  );
+
+  const { borzo, shadowfax, porter } = described.couriers;
+  const available = [];
+  if (borzo.enabled && borzo.apiKeyPresent && borzo.webhookSecretPresent && ["absent", "live"].includes(borzo.baseUrlHostClass)) {
+    available.push("borzo");
+  }
+  if (
+    shadowfax.enabled &&
+    shadowfax.apiKeyPresent &&
+    shadowfax.clientCodePresent &&
+    shadowfax.contractVerified &&
+    shadowfax.webhookSecretPresent &&
+    ["absent", "live"].includes(shadowfax.baseUrlHostClass)
+  ) {
+    available.push("shadowfax");
+  }
+  if (porter.enabled) available.push("porter");
+  const courierDetail =
+    `borzo enabled=${borzo.enabled}, api key present=${borzo.apiKeyPresent}, base url present=${borzo.baseUrlPresent}` +
+    `${borzo.baseUrlPresent ? ` (host class ${borzo.baseUrlHostClass})` : ""}, webhook secret present=${borzo.webhookSecretPresent}; ` +
+    `shadowfax enabled=${shadowfax.enabled}, api key present=${shadowfax.apiKeyPresent}, client code present=${shadowfax.clientCodePresent}, contract verified=${shadowfax.contractVerified}, webhook secret present=${shadowfax.webhookSecretPresent}; ` +
+    `porter enabled=${porter.enabled}`;
+  if (described.petpoojaOnly) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.courier",
+        "Deployed runtime",
+        "WARN",
+        `supporting only (already blocked by PETPOOJA_ONLY): couriers enabled/configured: ${available.length ? available.join(", ") : "none"}; ${courierDetail}`,
+      ),
+    );
+  } else if (available.length === 0) {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.courier",
+        "Deployed runtime",
+        "BLOCK",
+        `no courier is enabled and configured in the deployed runtime; delivery cannot quote: ${courierDetail}`,
+      ),
+    );
+  } else {
+    checks.push(
+      makeCheck(
+        "live.deployed_function.courier",
+        "Deployed runtime",
+        "PASS",
+        `at least one courier is enabled and configured: ${available.join(", ")}; ${courierDetail}`,
+      ),
+    );
+  }
+
+  return finish(checks);
+}
+
+function finish(checks) {
+  const blockers = checks.filter((c) => c.status === "BLOCK").length;
+  const warnings = checks.filter((c) => c.status === "WARN").length;
+  return { checks, blockers, warnings, ok: blockers === 0 };
+}
+
 
 function firestoreDecode(value) {
   if (!value || typeof value !== "object") return undefined;
@@ -857,15 +1250,25 @@ function firestoreDecodeFields(fields) {
   return out;
 }
 
+let cachedAccessToken = null;
+
 function accessTokenFromEnvironment() {
+  if (cachedAccessToken) return cachedAccessToken;
   const direct = String(process.env.FIRESTORE_ACCESS_TOKEN || process.env.FIRESTORE_TOKEN || "").trim();
-  if (direct) return direct;
+  if (direct) {
+    cachedAccessToken = direct;
+    return direct;
+  }
   const result =
     process.platform === "win32"
       ? spawnSync("gcloud auth print-access-token", { encoding: "utf8", shell: true, timeout: 20000 })
       : spawnSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8", timeout: 20000 });
-  if (result.status === 0 && String(result.stdout || "").trim()) return String(result.stdout).trim();
-  throw new Error("No Firestore read token: set FIRESTORE_ACCESS_TOKEN or authenticate gcloud");
+  const token = result.status === 0 ? String(result.stdout || "").trim() : "";
+  if (token) {
+    cachedAccessToken = token;
+    return token;
+  }
+  throw new Error("No Google Cloud read token: set FIRESTORE_ACCESS_TOKEN or authenticate gcloud");
 }
 
 function firestoreBase(project) {
@@ -921,19 +1324,34 @@ async function firestoreQuery(base, token, structuredQuery) {
     }));
 }
 
-async function readRestProducts(base, token, restId) {
-  const rows = await firestoreQuery(base, token, {
-    from: [{ collectionId: "products" }],
-    where: {
-      fieldFilter: {
-        field: { fieldPath: "restId" },
-        op: "EQUAL",
-        value: { stringValue: restId },
-      },
-    },
-    limit: 300,
-  });
-  return rows.map((row) => row.data);
+/**
+ * Products whose `restId` equals the given value. Firestore equality is
+ * type-sensitive, and the numeric alias (135148) may be stored as a string
+ * (legacy docs) or as an integer (ops wrote a number), so the numeric-alias
+ * sweep runs both queries and merges by document id. The pure evaluator only
+ * consumes the merged count, so this stays reader-side.
+ */
+async function readRestProducts(base, token, restId, { includeNumericAlias = false } = {}) {
+  const values = [{ stringValue: restId }];
+  if (includeNumericAlias) values.push({ integerValue: String(restId) });
+  const batches = await Promise.all(
+    values.map((value) =>
+      firestoreQuery(base, token, {
+        from: [{ collectionId: "products" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "restId" },
+            op: "EQUAL",
+            value,
+          },
+        },
+        limit: 300,
+      }),
+    ),
+  );
+  const merged = new Map();
+  for (const rows of batches) for (const row of rows) merged.set(row.id, row.data);
+  return [...merged.values()];
 }
 
 /**
@@ -969,15 +1387,23 @@ export async function readProductionSnapshot() {
     firestoreGet(base, token, "app_settings/pricing"),
   ]);
   const appSettings = appPricingDoc ? { pricing: appPricingDoc } : null;
-  const [posProducts, numericProducts, legacyProducts, syncLogs, auditRows, admins, users] = await Promise.all([
+  const [posProducts, numericProducts, legacyProducts, syncLogs, auditRows, admins] = await Promise.all([
     readRestProducts(base, token, HL_PETPOOJA_STORE_ID),
-    readRestProducts(base, token, HL_PETPOOJA_ALIAS),
+    readRestProducts(base, token, HL_PETPOOJA_ALIAS, { includeNumericAlias: true }),
     readRestProducts(base, token, HL_LEGACY_REST_ID),
     readLatestSyncLog(base, token),
     firestoreList(base, token, "pos_webhook_audits", 100),
     firestoreList(base, token, "admins", 100),
-    firestoreList(base, token, "users", 100),
   ]);
+  // Staff access reads ONLY the profiles of the admins we already listed
+  // (users/{uid}, a handful of document reads) instead of paging the whole
+  // users collection in arbitrary order with its 5000-row cap and PII.
+  const userProfiles = {};
+  await Promise.all(
+    admins.map(async (admin) => {
+      userProfiles[admin.id] = await firestoreGet(base, token, `users/${admin.id}`);
+    }),
+  );
   return {
     branch,
     store,
@@ -991,8 +1417,71 @@ export async function readProductionSnapshot() {
     syncLogs,
     auditRows,
     admins,
-    users,
+    userProfiles,
   };
+}
+
+/**
+ * Read-only inventory of the deployed Cloud Functions v2 runtime in
+ * asia-south1 plus the Cloud Scheduler job count. Env values are passed
+ * through untouched by this reader; the evaluator reduces them to
+ * presence/format classes and never renders a value. Error messages carry an
+ * HTTP status only, never a response body.
+ */
+export async function readDeployedFunctionSnapshot(
+  project = PRODUCTION_PROJECT,
+  location = PRODUCTION_FUNCTIONS_LOCATION,
+  token = accessTokenFromEnvironment(),
+) {
+  const functions = [];
+  let pageToken = "";
+  do {
+    const params = new URLSearchParams({ pageSize: "100" });
+    if (pageToken) params.set("pageToken", pageToken);
+    const response = await fetch(
+      `https://cloudfunctions.googleapis.com/v2/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/functions?${params}`,
+      { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20000) },
+    );
+    if (!response.ok) throw new Error(`Cloud Functions list failed (HTTP ${response.status})`);
+    const json = await response.json();
+    for (const fn of json.functions || []) {
+      const serviceConfig = fn.serviceConfig || {};
+      functions.push({
+        name: String(fn.name || "").split("/").filter(Boolean).pop() || "",
+        state: fn.state || "unknown",
+        environment: serviceConfig.environmentVariables || {},
+        secretEnvironmentNames: (serviceConfig.secretEnvironmentVariables || [])
+          .map((entry) => String(entry?.key || ""))
+          .filter(Boolean),
+      });
+    }
+    pageToken = json.nextPageToken || "";
+  } while (pageToken && functions.length < 500);
+
+  let scheduler = null;
+  try {
+    scheduler = { count: 0, error: null };
+    let schedulerPage = "";
+    do {
+      const params = new URLSearchParams({ pageSize: "100" });
+      if (schedulerPage) params.set("pageToken", schedulerPage);
+      const response = await fetch(
+        `https://cloudscheduler.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/jobs?${params}`,
+        { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20000) },
+      );
+      if (!response.ok) {
+        scheduler = { count: null, error: `HTTP ${response.status}` };
+        break;
+      }
+      const json = await response.json();
+      scheduler.count += (json.jobs || []).length;
+      schedulerPage = json.nextPageToken || "";
+    } while (schedulerPage);
+  } catch {
+    scheduler = { count: null, error: "scheduler request failed" };
+  }
+
+  return { functions, scheduler };
 }
 
 async function fetchPublic(url, timeoutMs = 20000) {
@@ -1044,6 +1533,7 @@ async function main() {
 
   const local = evaluateLocalReadiness(REPO_ROOT);
   let firestore = null;
+  let deployedFunction = null;
   let endpoints = null;
   let liveError = null;
 
@@ -1053,6 +1543,14 @@ async function main() {
       firestore = evaluateFirestoreReadiness(snapshot);
     } catch (error) {
       liveError = `Firestore readiness read failed: ${error?.message || String(error)}`;
+    }
+    try {
+      const snapshot = await readDeployedFunctionSnapshot();
+      deployedFunction = evaluateDeployedFunctionReadiness(snapshot);
+    } catch (error) {
+      liveError = liveError
+        ? `${liveError}; deployed function check failed: ${error?.message || String(error)}`
+        : `Deployed function check failed: ${error?.message || String(error)}`;
     }
     try {
       const snapshot = await readEndpointSnapshot();
@@ -1065,7 +1563,7 @@ async function main() {
   }
 
   if (json) {
-    console.log(JSON.stringify({ local, firestore, endpoints, liveError }, null, 2));
+    console.log(JSON.stringify({ local, firestore, deployedFunction, endpoints, liveError }, null, 2));
   } else {
     console.log("HL Road real-branch launch readiness (read-only)");
     console.log("\nLocal production profile:");
@@ -1073,13 +1571,15 @@ async function main() {
     if (live) {
       console.log("\nProduction Firestore (read-only):");
       if (firestore) printChecks(firestore.checks);
+      console.log("\nDeployed Cloud Functions runtime (read-only, env presence only):");
+      if (deployedFunction) printChecks(deployedFunction.checks);
       console.log("\nProduction public endpoints (read-only):");
       if (endpoints) printChecks(endpoints.checks);
       if (liveError) console.log(`[BLOCK] live.read: ${liveError}`);
     } else {
-      console.log("\nLive Firestore + production API checks skipped (pass --live).");
+      console.log("\nLive Firestore + deployed runtime + production API checks skipped (pass --live).");
     }
-    const all = [local, firestore, endpoints].filter(Boolean).flatMap((part) => part.checks);
+    const all = [local, firestore, deployedFunction, endpoints].filter(Boolean).flatMap((part) => part.checks);
     const blockChecks = all.filter((c) => c.status === "BLOCK").length;
     const warnings = all.filter((c) => c.status === "WARN").length;
     // One counter for the summary and the exit code: a live read error is an
@@ -1088,7 +1588,7 @@ async function main() {
     console.log(`\nSummary: ${all.length - blockChecks - warnings} passed, ${warnings} warning(s), ${blockers} blocker(s) - ${blockers === 0 ? "READY" : "NOT READY"}`);
   }
 
-  const blockers = local.blockers + (firestore?.blockers || 0) + (endpoints?.blockers || 0) + (liveError ? 1 : 0);
+  const blockers = local.blockers + (firestore?.blockers || 0) + (deployedFunction?.blockers || 0) + (endpoints?.blockers || 0) + (liveError ? 1 : 0);
   // Set the code and return instead of process.exit(): an exit can truncate
   // buffered stdout (the --json document) on some platforms.
   process.exitCode = blockers === 0 ? 0 : 1;

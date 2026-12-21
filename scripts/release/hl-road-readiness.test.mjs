@@ -4,7 +4,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  describeDeployedFunctionEnvironment,
   evaluateCourierEnv,
+  evaluateDeployedFunctionReadiness,
   evaluateEndpointSnapshot,
   evaluateFirestoreReadiness,
   evaluateLocalReadiness,
@@ -113,8 +115,8 @@ function validFirestoreSnapshot() {
       coordinates: { lat: 23.0371, lng: 72.5484 },
       operatingHours: { open: "11:00 AM", close: "11:30 PM" },
       petpoojaTaxes: [
-        { name: "CGST", rate: 2.5 },
-        { name: "SGST", rate: 2.5 },
+        { id: "3928", name: "CGST", rate: 2.5 },
+        { id: "3929", name: "SGST", rate: 2.5 },
       ],
       petpoojaItemCount: 2,
     },
@@ -168,7 +170,7 @@ function validFirestoreSnapshot() {
     ],
     auditRows: [{ data: { source: "petpooja", outcome: "ok", endpoint: "/petpooja/stockWebhook" } }],
     admins: [{ id: "owner-uid", data: { role: "brand_owner", active: true } }],
-    users: [{ id: "owner-uid", data: { active: true } }],
+    userProfiles: { "owner-uid": { active: true } },
   };
 }
 
@@ -292,6 +294,41 @@ test("courier evaluator accepts explicit live hosts and Borzo's documented versi
   assert.equal(result.borzo.host, "robot-in.borzodelivery.com");
   assert.equal(result.shadowfax.ready, true);
   assert.equal(result.shadowfax.host, "api.shadowfax.in");
+});
+
+test("courier enabled flags mirror the runtime's exact \"false\" comparison", () => {
+  // env.ts: BORZO_ENABLED !== "false" / SHADOWFAX_ENABLED !== "false" - no
+  // trim, no case folding. "False" and " false " leave the provider ENABLED,
+  // so missing credentials block instead of skipping the checks.
+  const mixedCase = evaluateCourierEnv({ BORZO_ENABLED: "False", SHADOWFAX_ENABLED: " false " });
+  assert.equal(mixedCase.borzo.disabled, false);
+  assert.equal(mixedCase.shadowfax.disabled, false);
+  assert.ok(mixedCase.borzo.reasons.some((r) => /BORZO_API_KEY/.test(r)));
+  assert.ok(mixedCase.shadowfax.reasons.some((r) => /SHADOWFAX_API_KEY/.test(r)));
+
+  const exact = evaluateCourierEnv({ BORZO_ENABLED: "false", SHADOWFAX_ENABLED: "false" });
+  assert.equal(exact.borzo.disabled, true);
+  assert.equal(exact.shadowfax.disabled, true);
+});
+
+test("local profile blocks a courier whose flag is not the exact runtime false", () => {
+  // "False" is not "false": the runtime keeps Borzo enabled, so an empty key
+  // must block rather than be skipped as a disabled optional courier.
+  const mixedCase = makeLocalFixture(validServerEnv(["BORZO_ENABLED=False", "BORZO_API_KEY=", "BORZO_WEBHOOK_SECRET="]));
+  try {
+    const check = checkById(mixedCase)["borzo.live_ready"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /BORZO_API_KEY/);
+  } finally {
+    rmSync(mixedCase, { recursive: true, force: true });
+  }
+
+  const exact = makeLocalFixture(validServerEnv(["BORZO_ENABLED=false", "BORZO_API_KEY=", "BORZO_WEBHOOK_SECRET="]));
+  try {
+    assert.equal(checkById(exact)["borzo.live_ready"].status, "WARN");
+  } finally {
+    rmSync(exact, { recursive: true, force: true });
+  }
 });
 
 function checkById(root) {
@@ -511,25 +548,66 @@ test("Firestore menu sync uses the newest real hl-road row, never another store 
   assert.match(blocked.detail, /ignored 2 row/);
 });
 
-test("Firestore staff access joins admin roles to the same user profile", () => {
+test("Firestore menu sync orders createdAt by timestamp, not lexicographically", () => {
+  const snapshot = validFirestoreSnapshot();
+  snapshot.syncLogs = [
+    // Lexicographically newer ('Z' > '.'), but 09:00:00Z is OLDER than
+    // 09:00:00.5Z - string sorting picked the failed row.
+    { id: "whole-second", data: { storeId: HL_BRANCH_ID, status: "FAILED", error: "old failure", createdAt: "2026-12-21T09:00:00Z" } },
+    {
+      id: "fractional",
+      data: { storeId: HL_BRANCH_ID, status: "COMPLETED", error: null, deleted: 0, catalogueReady: true, createdAt: "2026-12-21T09:00:00.5Z", updated: 2 },
+    },
+  ];
+  const check = evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.menu_sync");
+  assert.equal(check.status, "PASS");
+  assert.match(check.detail, /2026-12-21T09:00:00\.5Z/);
+
+  // An unparseable createdAt never outranks a real row.
+  const unparseable = validFirestoreSnapshot();
+  unparseable.syncLogs = [
+    { id: "garbage", data: { storeId: HL_BRANCH_ID, status: "FAILED", error: "garbage time", createdAt: "not-a-date" } },
+    { id: "real", data: { storeId: HL_BRANCH_ID, status: "COMPLETED", error: null, deleted: 0, catalogueReady: true, createdAt: "2026-12-21T08:00:00Z" } },
+  ];
+  assert.equal(
+    evaluateFirestoreReadiness(unparseable).checks.find((c) => c.id === "firestore.menu_sync").status,
+    "PASS",
+  );
+});
+
+test("Firestore staff access joins admin roles to the same user profile read by uid", () => {
   const staffCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.staff_access");
 
   const inactiveProfile = validFirestoreSnapshot();
-  inactiveProfile.users = [{ id: "owner-uid", data: { active: false } }];
+  inactiveProfile.userProfiles = { "owner-uid": { active: false } };
   assert.equal(staffCheck(inactiveProfile).status, "BLOCK");
 
   const missingProfile = validFirestoreSnapshot();
-  missingProfile.users = [];
+  missingProfile.userProfiles = {};
   assert.equal(staffCheck(missingProfile).status, "BLOCK");
 
-  // An unrelated active user must not satisfy the owner's missing profile.
+  // The whole-collection users list is no longer consulted: an unrelated
+  // active user must not satisfy the owner's missing profile.
   const unrelatedActiveUser = validFirestoreSnapshot();
+  unrelatedActiveUser.userProfiles = { "someone-else": { active: true } };
   unrelatedActiveUser.users = [{ id: "someone-else", data: { active: true } }];
   assert.equal(staffCheck(unrelatedActiveUser).status, "BLOCK");
 
+  // ... while the direct users/{uid} read of the owner is authoritative even
+  // when a stale users list omits the owner entirely.
+  const directProfile = validFirestoreSnapshot();
+  directProfile.users = [];
+  directProfile.userProfiles = { "owner-uid": { active: true } };
+  assert.equal(staffCheck(directProfile).status, "PASS");
+
+  // The lookup accepts a Map as well as a plain uid -> profile object.
+  const mapLookup = validFirestoreSnapshot();
+  mapLookup.userProfiles = new Map([["owner-uid", { active: true }]]);
+  assert.equal(staffCheck(mapLookup).status, "PASS");
+
   const developer = validFirestoreSnapshot();
   developer.admins = [{ id: "dev-uid", data: { role: "developer", active: true } }];
-  developer.users = [{ id: "dev-uid", data: { active: true } }];
+  developer.userProfiles = { "dev-uid": { active: true } };
   assert.equal(staffCheck(developer).status, "PASS");
 });
 
@@ -639,6 +717,62 @@ test("Firestore branch hours reject a zero-length operating window", () => {
   const check = branchCheck(zeroLength);
   assert.equal(check.status, "BLOCK");
   assert.match(check.detail, /open equals close/);
+});
+
+test("Firestore branch taxes accept any captured subset that composes 5% and block unsupported catalogues", () => {
+  const taxCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.branch_taxes");
+
+  assert.equal(taxCheck(validFirestoreSnapshot()).status, "PASS");
+
+  // Mixed-rate outlet catalogue: CGST 2.5 + SGST 2.5 + a packing/service row
+  // at 18% (23% total). The runtime selects the 2.5 + 2.5 subset for the 5%
+  // food GST, so the total must not block.
+  const mixed = validFirestoreSnapshot();
+  mixed.branch.petpoojaTaxes = [
+    { id: "3928", name: "CGST", rate: 2.5 },
+    { id: "3929", name: "SGST", rate: 2.5 },
+    { id: "3930", name: "Packing", rate: 18 },
+  ];
+  const mixedCheck = taxCheck(mixed);
+  assert.equal(mixedCheck.status, "PASS");
+  assert.match(mixedCheck.detail, /CGST 2\.5% \+ SGST 2\.5%/);
+
+  // A single 5% row is representable too.
+  const single = validFirestoreSnapshot();
+  single.branch.petpoojaTaxes = [{ id: "3927", name: "GST", rate: 5 }];
+  assert.equal(taxCheck(single).status, "PASS");
+
+  // Tolerance mirrors the runtime (0.05 percentage points).
+  const tolerance = validFirestoreSnapshot();
+  tolerance.branch.petpoojaTaxes = [{ id: "3927", name: "GST", rate: 4.96 }];
+  assert.equal(taxCheck(tolerance).status, "PASS");
+
+  // Missing tax config still blocks.
+  const missing = validFirestoreSnapshot();
+  delete missing.branch.petpoojaTaxes;
+  assert.equal(taxCheck(missing).status, "BLOCK");
+
+  // Positive rows with no subset summing to 5% block.
+  const unsupported = validFirestoreSnapshot();
+  unsupported.branch.petpoojaTaxes = [{ id: "3931", name: "GST 12", rate: 12 }];
+  assert.equal(taxCheck(unsupported).status, "BLOCK");
+
+  // Rows without an outlet id cannot be sent as item_tax ids.
+  const noIds = validFirestoreSnapshot();
+  noIds.branch.petpoojaTaxes = [
+    { name: "CGST", rate: 2.5 },
+    { name: "SGST", rate: 2.5 },
+  ];
+  assert.equal(taxCheck(noIds).status, "BLOCK");
+
+  // Zero/negative rates are not usable rows.
+  const zero = validFirestoreSnapshot();
+  zero.branch.petpoojaTaxes = [
+    { id: "a", name: "CGST", rate: 0 },
+    { id: "b", name: "SGST", rate: 2.5 },
+    { id: "c", name: "Other", rate: -2.5 },
+  ];
+  assert.equal(taxCheck(zero).status, "BLOCK");
 });
 
 test("Firestore storefront_link blocks a staff close but not a Petpooja-owned marker", () => {
@@ -851,4 +985,288 @@ test("endpoint legal terms must be non-empty and state both GST-exclusive facts"
   const missingExclusive = legalCheck("GST is added at checkout.");
   assert.equal(missingExclusive.status, "BLOCK");
   assert.match(missingExclusive.detail, /exclude GST/);
+});
+
+// ---------------------------------------------------------------------------
+// Deployed Cloud Functions runtime
+// ---------------------------------------------------------------------------
+
+function deployedApiSnapshot(environment = {}, extra = {}) {
+  return {
+    functions: [{ name: "api", state: "ACTIVE", environment, secretEnvironmentNames: [] }],
+    scheduler: { count: 0, error: null },
+    ...extra,
+  };
+}
+
+/** Full production inventory: api + the scheduled/worker set and Scheduler jobs. */
+function deployedFullSnapshot(environment = {}) {
+  return {
+    functions: [
+      { name: "api", state: "ACTIVE", environment, secretEnvironmentNames: [] },
+      { name: "petpoojaScheduler", state: "ACTIVE", environment: {} },
+      { name: "dispatchScheduler", state: "ACTIVE", environment: {} },
+    ],
+    scheduler: { count: 25, error: null },
+  };
+}
+
+function deployedCheckById(result) {
+  return Object.fromEntries(result.checks.map((c) => [c.id, c]));
+}
+
+const DEPLOYED_AUDIT_ENV = {
+  PETPOOJA_ONLY: "true",
+  RAZORPAY_KEY_ID: "",
+  RAZORPAY_KEY_SECRET: "",
+  RAZORPAY_WEBHOOK_SECRET: "present-webhook-secret",
+  BORZO_ENABLED: "false",
+  SHADOWFAX_ENABLED: "false",
+  PORTER_ENABLED: "false",
+  OTP_HMAC_SECRET: "present-otp-secret",
+};
+
+const DEPLOYED_FULL_ROLLOUT_ENV = {
+  PETPOOJA_ONLY: "false",
+  RAZORPAY_KEY_ID: "rzp_live_TestKey123456",
+  RAZORPAY_KEY_SECRET: "present-key-secret",
+  RAZORPAY_WEBHOOK_SECRET: "present-webhook-secret",
+  OTP_HMAC_SECRET: "present-otp-secret",
+  BORZO_ENABLED: "true",
+  BORZO_API_KEY: "present-borzo-token",
+  BORZO_WEBHOOK_SECRET: "present-borzo-hook",
+  BORZO_BASE_URL: "https://robot-in.borzodelivery.com/api/business/1.8",
+  SHADOWFAX_ENABLED: "false",
+  PORTER_ENABLED: "false",
+};
+
+test("deployed runtime blocks PETPOOJA_ONLY=true and reports the rest as supporting detail", () => {
+  const result = evaluateDeployedFunctionReadiness(deployedApiSnapshot(DEPLOYED_AUDIT_ENV));
+  const byId = deployedCheckById(result);
+
+  assert.equal(byId["live.deployed_function.petpooja_only"].status, "BLOCK");
+  assert.match(byId["live.deployed_function.petpooja_only"].detail, /PETPOOJA_ONLY=true/);
+  assert.match(byId["live.deployed_function.petpooja_only"].detail, /503/);
+
+  // PETPOOJA_ONLY already blocks: payments/courier are supporting WARNs, not
+  // duplicate blockers.
+  assert.equal(byId["live.deployed_function.razorpay"].status, "WARN");
+  assert.match(byId["live.deployed_function.razorpay"].detail, /supporting only/);
+  assert.match(byId["live.deployed_function.razorpay"].detail, /key id class missing/);
+  assert.equal(byId["live.deployed_function.courier"].status, "WARN");
+  assert.match(byId["live.deployed_function.courier"].detail, /borzo enabled=false/);
+  assert.match(byId["live.deployed_function.courier"].detail, /api key present=false/);
+  assert.match(byId["live.deployed_function.courier"].detail, /webhook secret present=false/);
+
+  assert.equal(result.ok, false);
+  // PETPOOJA_ONLY plus the api-only/0-scheduler inventory (a launch gate).
+  assert.equal(result.blockers, 2);
+  assert.equal(byId["live.deployed_function.inventory"].status, "BLOCK");
+  assert.match(byId["live.deployed_function.inventory"].detail, /api only/);
+});
+
+test("deployed runtime mirrors the exact PETPOOJA_ONLY runtime comparison", () => {
+  // index.ts compares the exact string "true": "TRUE"/" true" do NOT activate
+  // the gate, so the check must not claim a block for them.
+  const described = describeDeployedFunctionEnvironment({ PETPOOJA_ONLY: "TRUE" });
+  assert.equal(described.petpoojaOnly, false);
+  const check = deployedCheckById(
+    evaluateDeployedFunctionReadiness(deployedApiSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, PETPOOJA_ONLY: "TRUE" })),
+  )["live.deployed_function.petpooja_only"];
+  assert.equal(check.status, "PASS");
+});
+
+test("deployed runtime blocks missing or non-live Razorpay server keys unless Petpooja-only", () => {
+  const cases = [
+    { RAZORPAY_KEY_ID: "", RAZORPAY_KEY_SECRET: "" },
+    { RAZORPAY_KEY_ID: "rzp_test_TestKey123456", RAZORPAY_KEY_SECRET: "present-key-secret" },
+    { RAZORPAY_KEY_ID: "not-a-razorpay-key", RAZORPAY_KEY_SECRET: "present-key-secret" },
+    { RAZORPAY_KEY_ID: "rzp_live_TestKey123456", RAZORPAY_KEY_SECRET: "" },
+  ];
+  for (const mutation of cases) {
+    const env = { ...DEPLOYED_FULL_ROLLOUT_ENV, ...mutation };
+    const check = deployedCheckById(evaluateDeployedFunctionReadiness(deployedApiSnapshot(env)))["live.deployed_function.razorpay"];
+    assert.equal(check.status, "BLOCK", JSON.stringify(mutation));
+    assert.match(check.detail, /cannot mint payment orders/);
+  }
+
+  const missingKeyId = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedApiSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, RAZORPAY_KEY_ID: "", RAZORPAY_KEY_SECRET: "present-key-secret" }),
+    ),
+  )["live.deployed_function.razorpay"];
+  assert.match(missingKeyId.detail, /RAZORPAY_KEY_ID is missing/);
+
+  const testKey = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedApiSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, RAZORPAY_KEY_ID: "rzp_test_TestKey123456" }),
+    ),
+  )["live.deployed_function.razorpay"];
+  assert.match(testKey.detail, /rzp_test_\* key/);
+  assert.doesNotMatch(testKey.detail, /rzp_test_TestKey123456/);
+});
+
+test("deployed runtime passes a fully configured Borzo and blocks a missing Razorpay webhook secret", () => {
+  const result = evaluateDeployedFunctionReadiness(deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV));
+  const byId = deployedCheckById(result);
+  assert.equal(byId["live.deployed_function.petpooja_only"].status, "PASS");
+  assert.equal(byId["live.deployed_function.razorpay"].status, "PASS");
+  assert.equal(byId["live.deployed_function.courier"].status, "PASS");
+  assert.match(byId["live.deployed_function.courier"].detail, /borzo/);
+  assert.equal(result.ok, true);
+
+  const noHook = { ...DEPLOYED_FULL_ROLLOUT_ENV, BORZO_WEBHOOK_SECRET: "" };
+  const noHookById = deployedCheckById(evaluateDeployedFunctionReadiness(deployedFullSnapshot(noHook)));
+  // Borzo is no longer usable without its callback secret, so no courier is
+  // available and the delivery lane fails closed.
+  assert.equal(noHookById["live.deployed_function.courier"].status, "BLOCK");
+  assert.match(noHookById["live.deployed_function.courier"].detail, /delivery cannot quote/);
+
+  // A live key pair without the webhook secret cannot verify payment
+  // callbacks: that blocks outside the Petpooja-only profile.
+  const razorpayNoHook = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, RAZORPAY_WEBHOOK_SECRET: "" }),
+    ),
+  )["live.deployed_function.razorpay"];
+  assert.equal(razorpayNoHook.status, "BLOCK");
+  assert.match(razorpayNoHook.detail, /RAZORPAY_WEBHOOK_SECRET/);
+
+  // While Petpooja-only the same gap stays supporting detail: PETPOOJA_ONLY
+  // already blocks the whole payment surface.
+  const petpoojaOnlyNoHook = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({ ...DEPLOYED_AUDIT_ENV, RAZORPAY_WEBHOOK_SECRET: "" }),
+    ),
+  )["live.deployed_function.razorpay"];
+  assert.equal(petpoojaOnlyNoHook.status, "WARN");
+  assert.match(petpoojaOnlyNoHook.detail, /supporting only/);
+  assert.match(petpoojaOnlyNoHook.detail, /webhook secret present=false/);
+});
+
+test("deployed runtime fails closed when no courier is enabled and configured", () => {
+  const env = {
+    ...DEPLOYED_FULL_ROLLOUT_ENV,
+    BORZO_ENABLED: "false",
+    BORZO_API_KEY: "",
+    BORZO_WEBHOOK_SECRET: "",
+    SHADOWFAX_ENABLED: "false",
+    PORTER_ENABLED: "false",
+  };
+  const result = evaluateDeployedFunctionReadiness(deployedFullSnapshot(env));
+  const courier = deployedCheckById(result)["live.deployed_function.courier"];
+  assert.equal(courier.status, "BLOCK");
+  assert.match(courier.detail, /no courier is enabled and configured/);
+  assert.match(courier.detail, /shadowfax enabled=false/);
+  assert.match(courier.detail, /porter enabled=false/);
+  assert.equal(result.ok, false);
+
+  // A test-host base URL with live-looking keys is not a usable courier.
+  const testHost = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, BORZO_BASE_URL: "https://robotapitest-in.borzodelivery.com" }),
+    ),
+  )["live.deployed_function.courier"];
+  assert.equal(testHost.status, "BLOCK");
+  assert.match(testHost.detail, /host class non_live/);
+});
+
+test("deployed courier flags mirror the runtime's exact \"false\" comparison", () => {
+  assert.equal(describeDeployedFunctionEnvironment({ BORZO_ENABLED: "False" }).couriers.borzo.enabled, true);
+  assert.equal(describeDeployedFunctionEnvironment({ BORZO_ENABLED: " false " }).couriers.borzo.enabled, true);
+  assert.equal(describeDeployedFunctionEnvironment({ BORZO_ENABLED: "false" }).couriers.borzo.enabled, false);
+  assert.equal(describeDeployedFunctionEnvironment({ SHADOWFAX_ENABLED: "False" }).couriers.shadowfax.enabled, true);
+  assert.equal(describeDeployedFunctionEnvironment({ SHADOWFAX_ENABLED: "false" }).couriers.shadowfax.enabled, false);
+
+  const mixedCase = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({ ...DEPLOYED_FULL_ROLLOUT_ENV, BORZO_ENABLED: "False", BORZO_API_KEY: "" }),
+    ),
+  )["live.deployed_function.courier"];
+  assert.match(mixedCase.detail, /borzo enabled=true/);
+});
+
+test("deployed runtime blocks a missing OTP signing secret", () => {
+  const env = { ...DEPLOYED_FULL_ROLLOUT_ENV };
+  delete env.OTP_HMAC_SECRET;
+  const blocked = deployedCheckById(evaluateDeployedFunctionReadiness(deployedFullSnapshot(env)))[
+    "live.deployed_function.otp"
+  ];
+  assert.equal(blocked.status, "BLOCK");
+  assert.match(blocked.detail, /OTP_HMAC_SECRET/);
+
+  const passed = deployedCheckById(evaluateDeployedFunctionReadiness(deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV)))[
+    "live.deployed_function.otp"
+  ];
+  assert.equal(passed.status, "PASS");
+});
+
+test("deployed runtime inventory blocks api-only, zero/unreadable scheduler and a non-ACTIVE api", () => {
+  const inventory = (snapshot) => deployedCheckById(evaluateDeployedFunctionReadiness(snapshot))["live.deployed_function.inventory"];
+
+  // One ACTIVE api + scheduler count 0: the launch inventory is not deployed.
+  const apiOnly = inventory(deployedApiSnapshot(DEPLOYED_FULL_ROLLOUT_ENV));
+  assert.equal(apiOnly.status, "BLOCK");
+  assert.match(apiOnly.detail, /api only/);
+  assert.match(apiOnly.detail, /0 Cloud Scheduler jobs/);
+
+  const full = inventory(deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV));
+  assert.equal(full.status, "PASS");
+  assert.match(full.detail, /25 job\(s\)/);
+  assert.match(full.detail, /petpoojaScheduler/);
+
+  const none = inventory({ functions: [], scheduler: { count: 0, error: null } });
+  assert.equal(none.status, "BLOCK");
+  assert.match(none.detail, /api function not found/);
+
+  const unreadableScheduler = inventory(
+    deployedApiSnapshot(DEPLOYED_FULL_ROLLOUT_ENV, { scheduler: { count: null, error: "HTTP 403" } }),
+  );
+  assert.equal(unreadableScheduler.status, "BLOCK");
+  assert.match(unreadableScheduler.detail, /HTTP 403/);
+
+  const failedApi = inventory({
+    functions: [{ name: "api", state: "FAILED", environment: DEPLOYED_FULL_ROLLOUT_ENV }],
+    scheduler: { count: 25, error: null },
+  });
+  assert.equal(failedApi.status, "BLOCK");
+  assert.match(failedApi.detail, /not ACTIVE/);
+});
+
+test("deployed runtime descriptors and formatted checks never carry an env value", () => {
+  const secrets = {
+    PETPOOJA_ONLY: "false",
+    RAZORPAY_KEY_ID: "rzp_live_DoNotPrintKey123",
+    RAZORPAY_KEY_SECRET: "do-not-print-razorpay-secret",
+    RAZORPAY_WEBHOOK_SECRET: "do-not-print-webhook-secret",
+    BORZO_ENABLED: "true",
+    BORZO_API_KEY: "do-not-print-borzo-token",
+    BORZO_WEBHOOK_SECRET: "do-not-print-borzo-hook",
+    BORZO_CUSTOMER_ID: "do-not-print-borzo-customer",
+    BORZO_BASE_URL: "https://robot-in.borzodelivery.com/api/business/1.8",
+    SHADOWFAX_ENABLED: "true",
+    SHADOWFAX_API_KEY: "do-not-print-shadowfax-token",
+    SHADOWFAX_CLIENT_CODE: "do-not-print-shadowfax-client",
+    SHADOWFAX_WEBHOOK_SECRET: "do-not-print-shadowfax-hook",
+    OTP_HMAC_SECRET: "do-not-print-otp-secret",
+  };
+  const described = describeDeployedFunctionEnvironment(secrets);
+  assert.equal(described.razorpay.keyIdClass, "live");
+  assert.equal(described.razorpay.keySecretPresent, true);
+  assert.equal(described.couriers.borzo.enabled, true);
+  assert.equal(described.couriers.borzo.apiKeyPresent, true);
+  assert.equal(described.couriers.borzo.baseUrlHostClass, "live");
+  assert.equal(described.couriers.shadowfax.clientCodePresent, true);
+  assert.equal(typeof described.couriers.porter.enabled, "boolean");
+
+  const result = evaluateDeployedFunctionReadiness(deployedApiSnapshot(secrets));
+  const rendered = JSON.stringify({ result, described });
+  // Generic provider flags ("true"/"false") are legitimately rendered as
+  // classes; every actual value - keys, secrets, ids, URLs - must not be.
+  const sensitive = Object.entries(secrets).filter(
+    ([name]) => name !== "PETPOOJA_ONLY" && !name.endsWith("_ENABLED"),
+  );
+  for (const [name, secret] of sensitive) {
+    assert.equal(rendered.includes(secret), false, `${name} value leaked into output`);
+  }
 });
