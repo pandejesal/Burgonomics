@@ -23,7 +23,10 @@ import { mirrorStoreOutletIds, resolveStoreOutletIds } from "./privateOutletIds"
  * before any write.
  */
 
-/** Exactly the 34 keys in `firestore.rules:adminStorePublicKeys()`. No additions. */
+/** The 34 caller-projection keys in `firestore.rules:adminStorePublicKeys()`.
+ *  (The rules allowlist also names the two server-owned close marker keys so a
+ *  brand replacement can echo them unchanged; the server scrub keeps dropping
+ *  every caller-supplied storeStatus* key.) */
 export const RESOLVE_STORE_WRITE_PUBLIC_KEYS = [
   "title",
   "branchId",

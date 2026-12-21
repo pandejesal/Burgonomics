@@ -168,8 +168,10 @@ export interface AdminStorePiiResult {
 const PRIVATE_SET: ReadonlySet<string> = new Set(PRIVATE_FIELDS);
 const PRESERVED_SET: ReadonlySet<string> = new Set(PRESERVED_SERVER_KEYS);
 
-// The 34 public keys of `firestore.rules: adminStorePublicKeys()` — the
-// anonymous storefront projection. Anything in this set is discovery data
+// The 34 discovery keys of `firestore.rules: adminStorePublicKeys()` - the
+// anonymous storefront projection. (The rules allowlist additionally names the
+// server-owned staff-close marker/source, which are in PRESERVED_SERVER_KEYS
+// below and must survive untouched.) Anything in this set is discovery data
 // and must survive the migration untouched.
 const PUBLIC_SET: ReadonlySet<string> = new Set([
   "title", "branchId", "name", "address", "city", "area", "state",

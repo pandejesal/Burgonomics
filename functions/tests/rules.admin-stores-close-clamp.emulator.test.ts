@@ -74,8 +74,13 @@ async function patchAs(path: string, token: string, fields: Record<string, any>)
 }
 
 /** PATCH with an explicit mask: the rules see the merged document the app saves. */
-async function replaceAs(path: string, token: string, fields: Record<string, any>): Promise<number> {
-  const masks = Object.keys(fields)
+async function replaceAs(
+  path: string,
+  token: string,
+  fields: Record<string, any>,
+  extraMaskFields: string[] = []
+): Promise<number> {
+  const masks = [...Object.keys(fields), ...extraMaskFields]
     .map((key) => `updateMask.fieldPaths=${encodeURIComponent(key)}`)
     .join("&");
   const res = await fetch(`${BASE}/${path}?${masks}`, {
@@ -94,13 +99,14 @@ async function staffProfile(uid: string, role: string, branchId: string): Promis
 }
 
 /** The exact public projection `adminStoresService.toPublicStoreDoc` can send. */
-function directoryRow(isOpen: boolean) {
+function directoryRow(isOpen: boolean, echoMarker = true) {
   return {
     title: str("Closed by kitchen"),
     branchId: str(BRANCH),
     partnerBranchId: str(BRANCH),
     name: str("Surat Adajan"),
     isOpen: bool(isOpen),
+    ...(echoMarker ? { storeStatusOverride: bool(true) } : {}),
     updatedAt: str("2026-11-26T10:00:00.000Z"),
   };
 }
@@ -147,6 +153,33 @@ describe("staff close wins over every client storefront writer", () => {
 
   it("still allows a brand directory save that keeps the gate shut", async () => {
     expect(await replaceAs(`admin_stores/${STORE}`, TOKENS.brand, directoryRow(false))).toBe(200);
+  });
+
+  it("denies clearing the close marker first (two-step reopen bypass)", async () => {
+    expect(
+      await replaceAs(`admin_stores/${STORE}`, TOKENS.brand, directoryRow(false, false), [
+        "storeStatusOverride",
+        "storeStatusSource",
+      ])
+    ).toBe(403);
+  });
+
+  it("denies changing the close source on a brand save", async () => {
+    expect(
+      await replaceAs(`admin_stores/${STORE}`, TOKENS.brand, {
+        ...directoryRow(false),
+        storeStatusSource: str("petpooja"),
+      })
+    ).toBe(403);
+  });
+
+  it("scopes the branch metadata arm by the doc's branch links, not its id", async () => {
+    expect(
+      await patchAs(`admin_stores/${STORE}`, TOKENS.branchOwner, { phone: str("+919820011999") })
+    ).toBe(200);
+    expect(
+      await patchAs(`admin_stores/${STORE}`, TOKENS.storeOwner, { phone: str("+919820011999") })
+    ).toBe(403);
   });
 
   it("denies a branch owner flipping admin_stores.isOpen directly", async () => {

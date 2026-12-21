@@ -123,6 +123,29 @@ service cloud.firestore {
       );
     }
 
+    // Scope an admin_stores document by the outlet links it carries, not the
+    // storefront document id (branch ids live in `admins/{uid}.branchIds`;
+    // `admin_stores` ids are storefront ids). Either public link may bind the
+    // outlet to the caller's branch; both fields are pinned by the branch
+    // update shape, so this cannot be swapped to steal another outlet.
+    function ownsStoreBranchLinks(branchId, partnerBranchId) {
+      return isBrandOwner() || (
+        isBranchOwner() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (
+          (branchId is string && branchId.size() > 0 && (
+            (getAdminDoc().data.get('branchIds', []) is list
+              && branchId in getAdminDoc().data.get('branchIds', [])) ||
+            getAdminDoc().data.get('branchId', '') == branchId
+          )) ||
+          (partnerBranchId is string && partnerBranchId.size() > 0 && (
+            (getAdminDoc().data.get('branchIds', []) is list
+              && partnerBranchId in getAdminDoc().data.get('branchIds', [])) ||
+            getAdminDoc().data.get('branchId', '') == partnerBranchId
+          ))
+        )
+      );
+    }
+
     // A1: owner-only money documents are not readable by branch_staff.
     // Unlike `ownsBranch`, the scope arm is REGISTRY-ONLY: an already-issued
     // token can carry a stale `branchIds` claim after a demotion/reassignment,
@@ -194,11 +217,11 @@ service cloud.firestore {
     // changing it is refused in both directions: clearing the marker first and
     // opening second was a two-step bypass of the close clamp above.
     //
-    // Applied to `branches` and `stores` (the documents the customer gate reads).
-    // Deliberately NOT to `admin_stores`: its update rule is already at the
-    // 1,000-expression ceiling on a full replacement, and that document is a
-    // projection of the same gate - clearing the marker there cannot reopen
-    // ordering, because the gate reads `stores`/`branches`.
+    // Applied to `branches`, `stores` and the brand arm of `admin_stores` (the
+    // documents the customer gate reads). The `admin_stores` brand arm echoes
+    // the two marker keys unchanged (allowlisted and shape-validated) so a
+    // directory save cannot drop a staff close and win the trigger race; its
+    // branch arm only touches public metadata and cannot remove the markers.
     function storeStatusMarkerUnchanged() {
       return request.resource.data.get('storeStatusOverride', false)
         == resource.data.get('storeStatusOverride', false)
@@ -811,6 +834,11 @@ service cloud.firestore {
         'price' in request.resource.data &&
         request.resource.data.price is number &&
         request.resource.data.price >= 1 &&
+        // A forged cross-document id can shadow/duplicate another product in
+        // readers that key by the stored `id` field. The shipped combo builder
+        // sets id == doc id; allow only absent or an exact match.
+        (request.resource.data.get('id', null) == null
+          || request.resource.data.get('id', '') == productId) &&
         !request.resource.data.keys().hasAny([
           'costPrice', 'compareAtPrice', 'discountPercentage', 'petpoojaItemId',
           // Cross-tenant catalogue injection: `restId` decides which outlet's
@@ -829,7 +857,14 @@ service cloud.firestore {
           // are server-owned too: a branch role must not flip a non-veg item
           // veg, spoof a catalog image/sort order, or mark a POS sync fresh.
           'customizations', 'packingCharge', 'priceAvailable',
-          'veg', 'imageUrl', 'sortOrder', 'lastSyncedAt'
+          'veg', 'imageUrl', 'image', 'image_url', 'itemimage_url',
+          'dietaryTag', 'item_attributeid', 'isJain', 'sortOrder', 'lastSyncedAt',
+          // Customer-rendered marketing/ranking/search identity and legacy
+          // display aliases read by mapProductDoc/MenuProductCard.
+          'badges', 'tags', 'isBestSeller', 'isBestseller', 'bestseller',
+          'isNew', 'new', 'isChefsSpecial', 'chefsSpecial',
+          'imageUrls', 'fallbackImageUrl', 'unavailableReason',
+          'itemname', 'itemdescription', 'categoryname'
         ])
       );
       allow update: if isBrandOwner() || (
@@ -840,9 +875,17 @@ service cloud.firestore {
           'categoryId', 'categoryName', 'branchId', 'restId', 'petpoojaItemId', 'id',
           'customizations', 'packingCharge', 'priceAvailable',
           // Dietary/identity and catalog-sync truth (customer menu + staleness
-          // gates read these): a branch staff/owner update must never rewrite
-          // them, even though combo creation sends the computed isVeg at birth.
-          'isVeg', 'veg', 'imageUrl', 'sortOrder', 'lastSyncedAt',
+          // gates read these, including the legacy image/diet aliases):
+          // a branch staff/owner update must never rewrite them, even though
+          // combo creation sends the computed isVeg at birth.
+          'isVeg', 'veg', 'imageUrl', 'image', 'image_url', 'itemimage_url',
+          'dietaryTag', 'item_attributeid', 'isJain', 'sortOrder', 'lastSyncedAt',
+          // Customer-rendered marketing/ranking/search identity and legacy
+          // display aliases read by mapProductDoc/MenuProductCard.
+          'badges', 'tags', 'isBestSeller', 'isBestseller', 'bestseller',
+          'isNew', 'new', 'isChefsSpecial', 'chefsSpecial',
+          'imageUrls', 'fallbackImageUrl', 'unavailableReason',
+          'itemname', 'itemdescription', 'categoryname',
           // Combo identity/components are creation-time facts; a staff edit must
           // not turn a normal SKU into a combo or swap its contents.
           'isCombo', 'comboComponents',
@@ -1015,7 +1058,12 @@ service cloud.firestore {
         'isRecentlyOpened', 'isActive', 'status', 'etaMinutes',
         'pickupEtaMinutes', 'minPrepMinutes', 'deliveryFee', 'petpoojaRestId',
         'partnerBranchId', 'deliveryRadiusKm', 'turnOnAt', 'distanceKm',
-        'createdAt', 'updatedAt'
+        'createdAt', 'updatedAt',
+        // Server-owned close marker/source echoed back unchanged on a full
+        // replacement (storeStatusMarkerUnchanged pins equality on updates and
+        // create requires the marker absent) so a brand save cannot drop a
+        // staff close and race the repair trigger reopen.
+        'storeStatusOverride', 'storeStatusSource'
       ];
     }
 
@@ -1114,6 +1162,8 @@ service cloud.firestore {
         && adminStorePublicBool('isBusy')
         && adminStorePublicBool('isRecentlyOpened')
         && adminStorePublicBool('isActive')
+        && adminStorePublicBool('storeStatusOverride')
+        && adminStorePublicText('storeStatusSource')
         && adminStorePublicHours()
         && adminStorePublicSupports()
         && adminStorePublicPricing();
@@ -1164,10 +1214,14 @@ service cloud.firestore {
       allow read: if true;
       allow create: if isBrandOwner()
         && adminStorePublicDocShape()
+        && storeStatusMarkerAbsentOnCreate()
         && !storeReopenOnCreate();
       allow update: if !storeReopenOnUpdate() && ((isBrandOwner()
-        && adminStorePublicDocShape()) || (ownsBranch(storeId)
-        && adminStoreBranchUpdateShape()));
+        && adminStorePublicDocShape() && storeStatusMarkerUnchanged()) || (
+          ownsStoreBranchLinks(
+            resource.data.get('branchId', ''),
+            resource.data.get('partnerBranchId', '')
+          ) && adminStoreBranchUpdateShape()));
       allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 

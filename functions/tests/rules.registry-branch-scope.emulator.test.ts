@@ -180,6 +180,18 @@ beforeAll(async () => {
     seed(`orders/order_regscope_b2`, order("order_regscope_b2", B2)),
     seed(`products/product_regscope_b1`, product("product_regscope_b1", B1)),
     seed(`products/product_regscope_b2`, product("product_regscope_b2", B2)),
+    seed("admin_stores/store_regscope_b1", {
+      title: str("B1 outlet"),
+      branchId: str(B1),
+      partnerBranchId: str(B1),
+      name: str("B1 Store"),
+    }),
+    seed(`admin_stores/${B1}`, {
+      title: str("Foreign outlet using B1 id"),
+      branchId: str(B2),
+      partnerBranchId: str(B2),
+      name: str("Foreign Store"),
+    }),
     ...TICKET_COLLECTIONS.flatMap((collectionId) => [
       seed(`${collectionId}/ticket_regscope_b1`, ticket(B1)),
       seed(`${collectionId}/ticket_regscope_b2`, ticket(B2)),
@@ -253,10 +265,73 @@ describe("products: registry [B1] beats token-claimed [B2]", () => {
       await clientCreate("products", "combo_regscope_b1", combo(B1), TOKENS.owner)
     ).toBe(200);
     expect(
+      await clientCreate(
+        "products",
+        "combo_regscope_b1_matching_id",
+        { id: str("combo_regscope_b1_matching_id"), ...combo(B1) },
+        TOKENS.owner
+      )
+    ).toBe(200);
+    expect(
+      await clientCreate(
+        "products",
+        "combo_regscope_b1_forged_id",
+        { id: str("victim_product_id"), ...combo(B1) },
+        TOKENS.owner
+      )
+    ).toBe(403);
+    expect(
+      await clientCreate(
+        "products",
+        "combo_regscope_b1_badges",
+        { ...combo(B1), badges: arr([map({ id: str("bestseller") })]) },
+        TOKENS.owner
+      )
+    ).toBe(403);
+    expect(
       await clientCreate("products", "combo_regscope_b2", combo(B2), TOKENS.owner)
     ).toBe(403);
     expect(
       await clientCreate("products", "combo_regscope_brand_b2", combo(B2), TOKENS.brand)
     ).toBe(200);
+  });
+
+  it("masks catalogue identity/marketing aliases and admin_stores uses doc branch links", async () => {
+    for (const fields of [
+      { image: str("https://evil.example/x.png") },
+      { image_url: str("https://evil.example/x.png") },
+      { itemimage_url: str("https://evil.example/x.png") },
+      { fallbackImageUrl: str("https://evil.example/x.png") },
+      { dietaryTag: str("nonveg") },
+      { item_attributeid: str("0") },
+      { badges: arr([map({ id: str("bestseller"), label: str("Bestseller") })]) },
+      { tags: arr([str("bestseller")]) },
+      { isBestSeller: bool(true) },
+      { isNew: bool(true) },
+      { chefsSpecial: bool(true) },
+      { itemname: str("Spoofed name") },
+      { categoryname: str("Spoofed category") },
+      { unavailableReason: str("Spoofed reason") },
+    ]) {
+      expect(
+        await clientPatch(`products/product_regscope_b1`, fields, TOKENS.staff)
+      ).toBe(403);
+    }
+    // Brand owner may still write catalogue presentation fields.
+    expect(
+      await clientPatch(
+        `products/product_regscope_b1`,
+        { tags: arr([str("bestseller")]) },
+        TOKENS.brand
+      )
+    ).toBe(200);
+
+    // The branch metadata arm scopes by the document's branch links, not id.
+    expect(
+      await clientPatch("admin_stores/store_regscope_b1", { name: str("B1 Store updated") }, TOKENS.owner)
+    ).toBe(200);
+    expect(
+      await clientPatch(`admin_stores/${B1}`, { name: str("Hijacked") }, TOKENS.owner)
+    ).toBe(403);
   });
 });
