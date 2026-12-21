@@ -1,6 +1,6 @@
 # BURGONOMICS — Production Runbook
 
-> Single reference for going live and staying live. Last updated: 2026-12-21.
+> Single reference for going live and staying live. Last updated: 2026-12-22.
 > Rule: **Petpooja is the only POS.** Everything else is a dev fallback.
 
 ## 1. System map
@@ -82,27 +82,17 @@ Third app (rider/delivery-ops). When created: same production project
 `orders` contract (`utils/orderContract.ts` pattern), add its hosting target
 to `firebase.json`, add a row to this table.
 
-## 1c. Scheduler jobs on staging (`burgonomics-7faa8`, 2026-12-04)
+## 1c. Scheduler jobs on staging (`burgonomics-7faa8`, live checked 2026-12-22)
 
-The 25 `onSchedule` exports in `functions/src/index.ts` map 1:1 to 25 Cloud
-Scheduler jobs in `asia-south1` on staging. The table below is the 2026-12-04
-snapshot (19 jobs then; the six added since follow the same rule — confirm
-live state with the `gcloud` command below before assuming). **One is PAUSED:**
-
-| Job | Schedule (Asia/Kolkata) | State | Why |
-|---|---|---|---|
-| `monthlyBranchSettlements` | `20 0 * * *` (daily, 00:20) | **PAUSED**, never attempted | Generates per-branch money statements as a daily idempotent retry for the previous month: the first successful pass writes `settlement_runs/{monthKey}.completed`, so later days are no-ops. Intentionally not run on staging: staging orders and payments are test data, so a statement there is noise that reads like a real one. |
-
-Nothing else is paused. A paused job never fires, so a missing statement is
-scheduler state before it is a code bug — confirm it before blaming the function:
+`functions/src/index.ts` exports 25 `onSchedule` functions. Live `gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1` on 2026-12-22 returns **22 jobs** - the 2026-12-04 snapshot below was 19 and three exports are still missing on staging (`anonymiseAgedRecords`, `archiveAdminAuditLogs`, `resweepIncompleteAccountErasures`). `monthlyBranchSettlements` is **ENABLED** (not paused) in the live staging scheduler as of 2026-12-22, so it runs daily as a real staging money-statement job. Always re-read live state before reporting counts/states:
 
 ```bash
 gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
   --format="table(name.basename(), schedule, state)"
 ```
 
-**Do not assume production scheduler state from a deploy.** The schedule in the
-table is the source (`functions/src/index.ts`); a project's deployed job keeps the
+**Do not assume production scheduler state from a deploy.** The schedule in
+`functions/src/index.ts` is the source; a project's deployed job keeps the
 schedule it was last created with until the next functions deploy reconciles it, so
 a changed cron can lag. A partial deploy (the Petpooja-only `api` profile) may
 already have created a subset of the jobs, so read the live list before reporting
@@ -114,16 +104,10 @@ gcloud scheduler jobs list --project burgonomics-prod --location asia-south1 \
 ```
 
 A full functions deploy creates the jobs for the scheduled exports in that
-profile; the staging pause is project state and does not travel with a deploy.
-Resume the staging `monthlyBranchSettlements` job — using the function name from
-the table above (v2 scheduler jobs are named
-`firebase-schedule-<function>-asia-south1`) — only if staging should actually
-generate branch statements; do not resume it just to make the counts match:
-
-```bash
-gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-south1 \
-  --location asia-south1 --project burgonomics-7faa8
-```
+profile; the staging scheduler state is project state and does not travel with a
+deploy. The 2026-12-04 pause/resume procedure for `monthlyBranchSettlements` is
+historical: the job is already ENABLED on staging; confirm live state instead of
+re-enabling or pausing it blindly.
 
 ## 1d. Franchise money flow (owner-confirmed 2026-12-06; GST model updated 2026-12-16)
 
@@ -614,8 +598,10 @@ Delivery menu for the store is empty.
 | repo root (functions, rules, docs) | `github.com/pandejesal/Burgonomics` | `main` |
 
 All three repositories use `main` as their only long-lived branch (`master`
-was renamed on 2026-11-28). All remotes use clean `https://github.com/…` URLs
-(no tokens on disk — `gh` credential helper handles auth). repos are public;
+was renamed on 2026-11-28). Verify each checkout's remotes before pushing
+(`git remote -v`); a local tool may configure a local `no-mistakes` remote path
+instead of the https GitHub URL, and credentials/tokens must never be embedded
+in remote URLs. repos are public;
 make private via `gh repo edit <name> --visibility private` if desired.
 - ⚠️ **STILL REQUIRED — rotate the classic token**: it was removed from disk
   but is still valid on GitHub (and appeared in a chat log). GitHub → Settings
@@ -630,17 +616,18 @@ make private via `gh repo edit <name> --visibility private` if desired.
 | `.github/workflows/deploy-production.yml` | `burgonomics-prod` (`firebase.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | `production` environment approval; typed-target + service-account gates for every scope. Live-key / OTP / Petpooja-URL gates run only when functions are in scope (W5-R7-F9), so a `firestore`/`storage` rules hotfix is not blocked on payment keys; the index preflight runs for functions/both. Also `--check-legal`, `--check-provider-hosts`, and Borzo/Shadowfax propagation with fail-closed gating. Never writes reserved `FIREBASE_*` keys. `storage.rules` only via `deploy_scope=storage` |
 | `.github/workflows/deploy-staging.yml` | `burgonomics-7faa8` (`firebase.staging.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | refuses `burgonomics-prod`; an enabled Petpooja bridge requires its menu/order/cancel URLs (+ `PETPOOJA_STOCK_URL` when stock push is on) |
 | `.github/workflows/deploy-hosting.yml` | `burgonomics-prod` hosting only | `confirm_project`, `customer_ref`, `partner_ref` (both default `main`) | builds both publish dirs, validates AASA/assetlinks, records the resolved commit ids in the job summary, then `--only hosting`; a post-deploy step (`scripts/verify-live-hosting.mjs`) fails unless the live bundles name `burgonomics-prod` (not `burgonomics-7faa8`) and the sites serve the fixed legal copy (exclusive GST), web.app canonical/OG, a CSP without script `unsafe-inline`/`unsafe-eval`, and non-empty AASA/assetlinks |
-| `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | Credential-free `test` job first (the signing job `needs` it); per-app `android-release-*` environment; customer boot budget, App Links certificate check (`PLAY_APP_SIGNING_CERT_SHA256` takes precedence when set) and production WebView origin patch; artifact only — never uploads to Play |
+| `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | Credential-free `test` job first (the signing job `needs` it); per-app `android-release-*` environment; customer boot budget, App Links certificate check (`PLAY_APP_SIGNING_CERT_SHA256` takes precedence when set; otherwise repository variable `PLAY_APP_SIGNING_NOT_ENROLLED=true` is required) and production WebView origin patch; artifact only — never uploads to Play |
 | `.github/workflows/root-guards.yml` | none (read-only) | — | `npm test` + `npm test --prefix shared`, credential-free |
 
 Every lane runs a credential-free guard job before any secret-bearing step.
 None of them relies on the `.firebaserc` default.
 
 **Env scope of the functions lanes:** both write the Razorpay/OTP/Petpooja set
-(plus alert webhooks) into `functions/.env`. Since 2026-12-21 the **production**
-lane also propagates Borzo/Shadowfax from repository or `production`-environment
-secrets/variables (fail-closed gating; live-host validation), while the staging
-lane does not. The full dispatch-enabled launch path remains
+(plus alert webhooks) into `functions/.env`, and both propagate Borzo/Shadowfax
+from repository or environment secrets/variables. The **production** lane adds
+fail-closed gating and live-host validation; the **staging** lane propagates the
+same providers without the production live-host gate (staging hosts are allowed
+there). The full dispatch-enabled launch path remains
 `node scripts/release/production-rollout.mjs` with
 `functions/.env.burgonomics-prod` as the complete profile, because it also probes
 the store surface after deploy (see `PRODUCTION_LAUNCH_INPUTS.md`). Exact
@@ -689,11 +676,14 @@ secret/variable names are in `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §2.6.
   Postman collection before changing.
 - KOT numeric callback codes (community consensus + in-repo simulation agree).
 
-**Still open:**
-0. Deploy `firestore.rules` + `firestore.indexes.json`:
-   `firebase deploy --config firebase.json --project burgonomics-prod --only firestore`
-   — the `products` staff-write rule with the price guard and all
-   new composites only take effect after deploy.
+**Still open (historical):**
+0. ~~Deploy `firestore.rules` + `firestore.indexes.json`~~ **Done earlier;
+   superseded 2026-12-22:** the deployed Firestore ruleset is the 2026-12-20
+   snapshot and 47/47 composite indexes are READY (21/21 backend query shapes
+   answer). Repo rules have advanced since (`7a8b58ee`, `3211c31f`, `87e56cc5`,
+   `63f0c4f5`) and await an owner-approved `--only firestore` deploy (plus
+   Storage rules `--only storage`); do not redeploy from this historical note
+   without running the readiness/rollout gates.
 1. ~~Menu pipeline~~ DONE 2026-09-04: canonical `products` collection (server
    writes with `branchId` + `restId`; Partner reads by `branchId`, Delivery by
    `restId`; `petpoojaItemId` is the 86-ing join key both ways; category toggle
@@ -749,8 +739,9 @@ The in-memory Express limiter shards its counters per instance and the API
 runs with `maxInstances: 20`, so a per-instance 20/15-min budget was really up
 to 20x that for traffic spread across instances. The four strict lanes — the
 guessable delivery-OTP attempt (`POST /orders/verifyDeliveryOtp`, 4-digit code)
-and the three expensive quote surfaces (`POST /coupons/quote`,
-`/porter/quote`, `/dispatch/quote`) — are therefore enforced GLOBALLY as well:
+and the four expensive quote surfaces (`POST /coupons/quote`,
+`/checkout/fees`, `/porter/quote`, `/dispatch/quote`) - are therefore enforced
+GLOBALLY as well:
 after the in-memory limiter admits a request, a second gate
 (`functions/src/core/rateLimitStore.ts`) consumes one unit from a single
 shared document in `rate_limits/{docId}` in ONE Firestore transaction
@@ -821,14 +812,17 @@ writes one from the gated secrets (`BURGONOMICS_ENV=production`,
 the Petpooja set, and Borzo/Shadowfax flags + credentials when configured)
 before deploying. It never writes reserved `FIREBASE_*` keys: firebase-tools
 15.34.2 refuses the `FIREBASE_`/`X_GOOGLE_`/`EXT_`/`KIT_` prefixes and the
-Functions runtime supplies `GCLOUD_PROJECT`/`FUNCTION_REGION`. The production
-lane propagates Borzo/Shadowfax (fail-closed; live hosts only); the staging lane
-does not. The full dispatch-enabled launch still uses
+Functions runtime supplies `GCLOUD_PROJECT`/`FUNCTION_REGION`. Both production
+and staging lanes propagate Borzo/Shadowfax (production enforces fail-closed
+gating and live hosts only; staging allows staging hosts). The full
+dispatch-enabled launch still uses
 `scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`.
-The lane ends with `GET /api/health` on `asia-south1-burgonomics-prod` only
-the store surface after deploying (`production-rollout.mjs --verify-store-surface`;
-the GitHub lane runs the same probe for a full functions profile). Staging ends with the same
-check on `burgonomics-7faa8`. Config split: `firebase.json` is production-only
+The production lane ends with `GET /api/health` on `asia-south1-burgonomics-prod`
+and the full-profile store-surface probe
+(`production-rollout.mjs --verify-store-surface`, functions/both scope without
+`petpooja_only`). The staging lane ends with the staging `GET /api/health`
+check only and does not run the store-surface probe. Config split:
+`firebase.json` is production-only
 (declarative VPC stanza; the effective connector is applied in code by
 `functions/src/config/vpcEgress.ts`), `firebase.staging.json` is staging-only.
 

@@ -96,14 +96,17 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 - **Status:** PARTIALLY RESOLVED 2026-12-22. `functions/package-lock.json`
   resolves `@grpc/grpc-js` 1.14.7, above the vulnerable < 1.13.6 range, so the
-  Functions backend no longer carries it. Both app lockfiles still resolve
-  1.9.16: their dependency guards (`scripts/customer-dependency-guards.test.mjs`,
+  Functions backend no longer carries it. The partner lockfile resolves
+  top-level `@grpc/grpc-js` 1.9.16; the customer lockfile's top-level
+  `@grpc/grpc-js` is 1.14.7, with 1.9.16 only nested under
+  `@firebase/firestore`. Both app dependency guards
+  (`scripts/customer-dependency-guards.test.mjs`,
   `scripts/partner-dependency-guards.test.mjs`) explicitly forbid npm overrides
   outside Firestore's `~1.9.0` pin and require Firebase's version untouched
-  (an override was tried and reverted 2026-12-22). Continue treating this as
-  accepted for the WebView apps: grpc-js is the Node transport only and the
-  browser/Capacitor bundle uses WebChannel (re-verify with a bundle grep on
-  each release).
+  (an override was tried and reverted 2026-12-22). Continue treating the
+  nested/Firestore copy as accepted for the WebView apps: grpc-js is the Node
+  transport only and the browser/Capacitor bundle uses WebChannel (re-verify
+  with a bundle grep on each release).
 - **Original severity:** Dependency (accepted)
 - **Original impact:** `@grpc/grpc-js` < 1.13.6 arrives via the Firebase SDK
   and has no upstream fix; it is not reachable in shipped browser bundles
@@ -442,38 +445,33 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   app links, offline assets and Razorpay; expect a one-time storage scope change
   on upgrade. Track the iOS items separately.
 
-## 27. Fresh-mount KDS first-snapshot alert behavior on a cached empty query (Accepted tradeoff 2026-12-22)
+## 27. Fresh-mount KDS first-snapshot alert behavior on a cached empty query (FIXED 2026-12-22)
 
-- **Severity:** Low (KDS alert UX edge)
-- **Impact:** On a fresh KDS mount with no prior scope stamp, the hook primes
-  the chime dedupe as soon as the one-shot query is settled. If that cached
-  scoped query is empty while the stream's first snapshot then carries
-  pre-existing pending tickets, those tickets are treated as arrivals and can
-  cue the alarm. This is retained deliberately (owner/review decision) so a
-  genuinely new order after an empty settled initial query still alerts; real
-  outlet/operator scope switches reset the stamp and prime the next owned
-  snapshot silently.
-- **Why accepted:** The client has no provenance signal distinguishing a stale
-  empty cache from a genuinely empty outlet at first mount.
-- **Next step / owner:** If a stronger server-side snapshot cursor/provenance
-  marker is added later, use it to distinguish pre-existing rows on first
-  mount; no launch blocker.
+- **Status:** FIXED 2026-12-22 (partner `90cf491`): the hook waits for a
+  scope-owned snapshot (`datasetOwnedByScope`), primes it silently, and calls
+  `syncKDSAlarmState(count, { silent: true })` so the repeating 10s loop arms
+  without an immediate arrival cue. Regression tests cover the fresh-mount
+  cached-empty query and the subsequent genuine new-ticket cue.
+- **Original severity:** Low (KDS alert UX edge)
+- **Original impact:** a fresh mount with a settled/cached empty one-shot query
+  could prime an empty seen-set, treating pre-existing pending tickets in the
+  first live snapshot as arrivals (false chime + alarm).
+- **Next step / owner:** none.
 
-## 28. Production-mode mobile boot-budget baseline is staging-calibrated (Open 2026-12-22)
+## 28. Production-mode mobile boot-budget baseline is staging-calibrated (FIXED 2026-12-22)
 
-- **Severity:** Release verification gap (boot performance)
-- **Impact:** `scripts/check-boot-budget.mjs`'s committed per-chunk baseline and
-  total ceiling were measured from staging-mode builds (the CI/compile
-  artifact). The production release lanes (`deploy-hosting.yml`,
-  `android-release-aab.yml`, customer `android-build.yml` / `ios-distribution.yml`)
-  build production-mode bundles (which inline live credentials and can fold
-  staging-vs-production branches) and then run the same guard. The gate still
-  catches large growth, but exact production-mode boot bytes are not calibrated
-  and a small drift could be a false pass or false fail. Compiling a real
-  production bundle requires owner production env secrets, unavailable here.
-- **Why deferred:** Owner production mobile env/keys are absent and must not be
-  fabricated; no live production artifact can be built for measurement.
-- **Next step / owner:** After the owner supplies production mobile env, measure
-  a production-mode build and either regenerate/annotate a production-mode
-  baseline (if the guard remains enabled on that artifact) or run the staging
-  budget gate separately and document the accepted production-mode bound.
+- **Status:** FIXED 2026-12-22: `scripts/check-boot-budget.mjs` now has a
+  separate production-mode ceiling `BOOT_GZIP_BUDGET_BYTES_PRODUCTION = 470_000`
+  selected by `--profile=production`; the customer `test:budget:mobile` script
+  and both signed-release/hosting lanes use that profile, while staging CI keeps
+  the 459,000 B staging ceiling and per-chunk baseline. A production-shaped
+  mobile build measured 459,277 B gzip on 2026-12-22 (43 chunks; +408 B over the
+  staging shape due to inlined env literals). Exact owner mobile-env byte count
+  can still be re-measured after production env is supplied, but releases no
+  longer fail closed on the staging-only total ceiling.
+- **Original severity:** Release verification gap (boot performance)
+- **Original impact:** release lanes gated a production-mode build with a
+  staging-calibrated 459,000 B total budget, which a realistic production bundle
+  exceeded by ~277 B.
+- **Next step / owner:** optional recalibration after owner supplies production
+  mobile env; no launch blocker.

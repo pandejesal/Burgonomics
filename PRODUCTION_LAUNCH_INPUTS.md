@@ -21,8 +21,11 @@ is ready. I will deploy/read them through the tooling without printing values.
 > for the functions rollout only; store submission stays excluded). The full-launch deploy path is
 > `scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod` (see
 > "Blocking: put these in `functions/.env.burgonomics-prod`"). The `deploy-production.yml`
-> / `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
-> Borzo/Shadowfax env, so dispatch stays unconfigured in those lanes and fails closed there.
+> / `deploy-staging.yml` lanes propagate Borzo/Shadowfax env (production with
+> fail-closed gating and live-host validation; staging without the production
+> live-host gate); dispatch still stays fail-closed in any lane until a provider's
+> required credentials/config are present. Production Petpooja env shapes are
+> validated by `production-rollout.mjs --check-petpooja-env` before `.env` write.
 > Firestore index counts and "Functions not deployed" statements in the dated
 > sections below are historical and superseded: `firestore.indexes.json` plus
 > `node scripts/verify-firestore-indexes.mjs --project <projectId>` are authoritative.
@@ -209,13 +212,13 @@ on the evening of 2026-12-04.
 
 ### 4. Schedulers
 
-- Dated snapshot 2026-12-04: staging had exactly 19 Cloud Scheduler jobs for
-  the then-19 `onSchedule` exports, all in `asia-south1`, 18 ENABLED;
-  `monthlyBranchSettlements` is PAUSED (never attempted) because it writes
-  money statements. **Current correction (2026-12-21):** `functions/src/index.ts`
-  exports 25 `onSchedule` functions; read the live staging/prod job list with
-  the `gcloud scheduler jobs list` command in `PRODUCTION_RUNBOOK.md` §1c
-  before quoting counts or states.
+- Dated snapshot 2026-12-04: staging had 19 Cloud Scheduler jobs for
+  the then-19 `onSchedule` exports, all in `asia-south1`, 18 ENABLED and
+  `monthlyBranchSettlements` PAUSED. **Current correction (live 2026-12-22):**
+  `functions/src/index.ts` exports 25 `onSchedule` functions; staging has 22
+  jobs live (missing `anonymiseAgedRecords`, `archiveAdminAuditLogs`,
+  `resweepIncompleteAccountErasures`) and `monthlyBranchSettlements` is
+  ENABLED. Re-run `gcloud scheduler jobs list` before quoting counts/states.
 - Dated snapshot 2026-12-04: prod had none (Cloud Scheduler/Functions/Run APIs
   not enabled at that date); a first prod functions deploy creates the jobs for
   the scheduled exports automatically. Current prod only has the Petpooja-only

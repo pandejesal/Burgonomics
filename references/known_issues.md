@@ -101,13 +101,13 @@ Added by the full review; earlier entries are left as written. Each statement be
   and `references/accepted-residuals.md` §18 "DR posture — 7-day PITR/backups only
   (Open 2026-12-04)". What is still open is longer retention, off-site/cross-region
   exports, TTL policies and a console-verified budget — not the absence of backups.
-- App Check and Firebase Storage are not enabled. Support photo upload fails honestly.
-  **App Check superseded (pointer added 2026-12-21):** monitor-mode attestation and
-  native wiring have existed since 2026-09-23 (reCAPTCHA v3 on web; Play Integrity /
-  App Attest on native), so App Check is enabled in monitor mode; enforcement
-  remains OFF (`APP_CHECK_ENFORCEMENT=false` in the production functions env).
-  Firebase Storage is still not enabled, so support photo upload still fails
-  honestly.
+- App Check is enabled in monitor mode (`APP_CHECK_ENFORCEMENT=false` in the
+  production functions env). **Firebase Storage is enabled:** the
+  `burgonomics-prod.firebasestorage.app` bucket exists and an active Storage
+  ruleset has been deployed since 2026-12-02 (repo rules differ by one boundary
+  character `<` vs `<=`; see accepted-residuals §24). Support photo upload runs
+  through that bucket; production upload/device verification remains an owner/
+  on-site check, not a "Storage disabled" failure.
 
 **Changed behaviour worth knowing**
 - Cash KOT is sent when staff first move an order out of PLACED, not at creation, because `payment.method` is client-written. It relies on the rule that clients cannot write `status`.
@@ -358,8 +358,9 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   change on upgrade). iOS AASA/Team ID and the iOS `WKAppBoundDomains`/localhost
   issue remain open.
 - **Release workflows/secrets (2026-12-21):** reserved `FIREBASE_*` env writes
-  removed; the production lane propagates Borzo/Shadowfax from secrets/variables
-  with fail-closed gating and live-host validation; `--check-otp`,
+  removed; both production and staging lanes propagate Borzo/Shadowfax from
+  secrets/variables (production enforces fail-closed gating and live-host
+  validation; staging allows staging hosts); `--check-otp`,
   `--check-legal`, `--check-provider-hosts` added. Root gitleaks history scan
   (8.30.1) + `.gitleaks.toml`; credential ignores hardened in all three repos.
   The customer `android-build.yml`, `ios-distribution.yml` and root
@@ -367,17 +368,63 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   checks customer App Links certificates; partner `prepare-native-config`
   refuses stale env files and the partner mobile preflight merges Vite env in
   order. Local Android release builds need JDK 21 (Android Studio bundled JBR).
-- **Rules/indexes/data (2026-12-21):** Firestore rules deployed are the
+- **Rules/indexes/data (2026-12-21, rules status refreshed 2026-12-22):** Firestore rules deployed are the
   2026-12-20 snapshot; repo rules have since advanced (`7a8b58ee`, `3211c31f`,
-  `87e56cc5`) and await an approved deploy (canonical and both app mirrors
+  `87e56cc5`, `63f0c4f5`) and await an approved deploy (canonical and both app mirrors
   byte-identical). Storage rules are one boundary character behind: the active
   Storage ruleset (created 2026-12-02) has `< 5 MB`, the repo has `<= 5 MB`;
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
   21/21 backend query shapes answer. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root code `87e56cc`
-  (this docs snapshot follows on root `main`), customer `39bda33f`, partner
-  `df17d31`. Dispatch webhook production hardening (2026-12-22): Shadowfax
+- **Code fixes landed (repo only until deployed):** root code `ed69c160` (rules
+  `63f0c4f`; this docs snapshot follows on root `main`), customer `092de3f8`,
+  partner `af886da4`. Third hardening wave (2026-12-22): root `ed69c160`
+  fixes the POSIX staff-access token path (`gcloud` direct, no `cmd.exe`),
+  matches CSP keyword-sources case-insensitively, rejects duplicate normalized
+  `PETPOOJA_WEBHOOK_TOKENS` outlet IDs in both preflight and deploy-env gates
+  (matching runtime 401 behaviour), requires the complete production client
+  Firebase web config (`AUTH_DOMAIN`, `STORAGE_BUCKET`, `API_KEY`,
+  `MESSAGING_SENDER_ID`, `APP_ID`) and adds `check-live-keys` + workflow
+  contract tests; root guards, Functions CI and Web E2E are green at
+  `ed69c160`. Customer `092de3f8` (includes `f381611b`) limits BannerCarousel
+  CTA targets through `sanitizeRedirectUrl` plus a `/menu`/`/offers` allowlist,
+  strips signing/step secrets from every iOS archive child environment, moves
+  password-bearing `security` commands to `security -q -i` stdin (no argv
+  secret), accepts line-wrapped base64 secrets, extends generated
+  capacitor-config drift coverage (local iOS artifact regenerated), restores
+  the em-dash tracking copy, and fails the Android release App Links gate
+  closed unless `PLAY_APP_SIGNING_CERT_SHA256` is set or the repository
+  variable `PLAY_APP_SIGNING_NOT_ENROLLED=true` confirms non-enrollment;
+  customer CI is green at `092de3f8` (iOS Build green at `f381611b`, rerun
+  queued). Partner `af886da4` (includes `73a20e2`) applies the same iOS archive
+  argv/env hardening, corrects `.env.example` Petpooja server instructions to
+  the backend contract and removes dead legacy `VITE_WORKSPACE_ID` /
+  `VITE_PORTAL_MODE` from `.env.staging`, with updated KDS silent-prime and
+  server close-marker tests; partner CI is green at `af886da4`. Second hardening wave (2026-12-22): admin-store close
+  marker pinned on brand updates with marker echo in the Partner directory
+  service; admin-store branch metadata arm scoped by the document's branch
+  links; product catalogue marketing/diet/image aliases masked and forged `id`
+  denied on combo create; Shadowfax ALLOTTED poll clears the accept-overdue
+  marker and the timeout sweep is transactional + cursor-scanned with clears on
+  Porter poll/manual paste/in-house assignment; late-capture refund stamps only
+  owned payment keys instead of merging a stale whole map; Customer tracking
+  handles a live rebooked rider, inconsistent cancelled-kind rider cancel and
+  refunded payment truth, NO_RIDERS_FOUND timeline remap, hidden SVG filename
+  rejection across form/hook/service, and the Android print bridge is attached
+  only to popups opened by the app bridge (nested network popups never get it);
+  Customer production-mode boot budget is calibrated (`--profile=production`,
+  470,000 B ceiling) while staging CI keeps 459,000 B; Partner KDS primes the
+  first owned snapshot silently and arms the repeat loop without a false arrival
+  cue, bulk cancel re-checks fresh rows before cancelling, read-only roles lose
+  the dispatch card, staging lanes use `build:mobile:staging`, signed-release
+  concurrency uses `queue: max`, and release URL/preflight port checks are
+  tightened. Deploy tooling: production/staging rules deploys run the staff
+  access audit; production Petpooja URL/callback/token shapes are validated
+  before writing `.env`; hosting deploy decodes the SA only at deploy time;
+  root guards assert the partner guard tests actually ran; live CSP audit
+  covers `script-src-elem`/`script-src-attr`; live-key regex matches the local
+  preflight; client env preflight validates Firebase authDomain/storageBucket
+  consistency when present. Earlier dispatch hardening: Shadowfax
   static shared-header refused in declared production (raw-body HMAC required);
   `SHADOWFAX_HMAC_CONFIRMED=true` required by deploy writer, rollout preflight,
   readiness and runtime eligibility; pending-correlation promotion requires

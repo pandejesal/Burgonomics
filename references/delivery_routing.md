@@ -2,13 +2,16 @@
 
 > **Reference Specification**: Cheapest-serviceable-wins routing across Borzo and Shadowfax, with the branch's own in-house rider as the restaurant-chosen path — parallel quote fan-out, booking failover, normalized provider webhooks. Extends (does not replace) [delivery_porter.md](delivery_porter.md).
 
-> **Provider status (2026-10-22 business decision; adapter status 2026-12-18):**
-> **Porter is retired** — the contract was cancelled. The dispatch **adapters** are
-> **Borzo** and **Shadowfax**: Borzo is **proven on its test host** (test token:
-> quote + book verified; production enablement still pending), while **Shadowfax
+> **Provider status (updated 2026-12-22):**
+> **Porter is retired** - the contract was cancelled. The dispatch **adapters** are
+> **Borzo** and **Shadowfax**: Borzo has a configured production profile and a
+> read-only production quote was verified on 2026-12-21 (live booking/callback use
+> stays pending wallet funding and the full functions rollout), while **Shadowfax
 > stays out of the dispatch fan-out until `SHADOWFAX_CONTRACT_VERIFIED=true`**
-> (human-set only after a live payload per its status contract is captured) **and a
-> production webhook secret are in place** — its contract is unconfirmed.
+> (human-set only after a live payload per its status contract is captured), a
+> production webhook secret, **and `SHADOWFAX_HMAC_CONFIRMED=true`** - its
+> contract is unconfirmed and declared production refuses the static shared-header
+> fallback.
 > A branch may instead hand the order to **its own in-house rider**
 > (`POST /orders/manualDispatch` → `deliveryStatus: dispatched` with
 > `dispatchType: "manual_branch_terminal"`, the Partner app's "Assign In-House
@@ -52,7 +55,7 @@
 
 | Provider | Role | Quote API | Book API | Webhooks | Enable condition |
 |---|---|---|---|---|---|
-| **Borzo** | Primary adapter (proven on the test host; production enablement pending) | `calculate-order` | `create-order` | HMAC `x-dv-signature`, `BORZO_WEBHOOK_SECRET` | `BORZO_API_KEY` set (+ `BORZO_WEBHOOK_SECRET` and a registered callback for the status leg) |
+| **Borzo** | Primary adapter (production profile configured; read-only production quote verified 2026-12-21; live booking/callback use pending wallet/full rollout) | `calculate-order` | `create-order` | HMAC `x-dv-signature`, `BORZO_WEBHOOK_SECRET` | `BORZO_API_KEY` set (+ `BORZO_WEBHOOK_SECRET` and a registered callback for the status leg) |
 | **Shadowfax** | Secondary adapter (contract-gated; stays out of the fan-out until verified) | serviceability quote (`PUT /api/v1/order-serviceability/`) | `POST /api/v2/orders/` | HMAC-SHA256 raw body in `x-shadowfax-signature`; static shared secret accepted only outside declared production and only when `SHADOWFAX_CONTRACT_VERIFIED=true` (production refuses it); `SHADOWFAX_WEBHOOK_SECRET` | `SHADOWFAX_API_KEY` + `SHADOWFAX_CLIENT_CODE` set, **and** `SHADOWFAX_CONTRACT_VERIFIED=true` (human-set only after a live payload per its status contract is captured) **and** the production webhook secret `SHADOWFAX_WEBHOOK_SECRET`; production requires raw-body HMAC |
 | **Porter** | RETIRED (dormant) | `POST /v1/orders/quote` | `POST /v1/orders/create` or **manual paste** | HMAC `x-porter-signature` | **`PORTER_ENABLED=true` required** (retired 2026-10-22); API path also needs `PORTER_API_KEY`, manual paste lane needs none |
 
