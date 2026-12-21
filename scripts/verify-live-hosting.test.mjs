@@ -22,15 +22,17 @@ import {
   collectSnapshot,
   cspDirectives,
   duplicateCspDirectives,
+  eagerScriptAssets,
   fetchPage,
   main,
   normalizeSha256Fingerprint,
+  projectAssetReferences,
   urlSiteProblem,
 } from "./verify-live-hosting.mjs";
 
 /** The CSP firebase.json ships for burgonomics-app (no unsafe-inline/eval). */
 const CUSTOMER_CSP =
-  "default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com https://www.google.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com https://nominatim.openstreetmap.org; frame-src https://checkout.razorpay.com https://*.razorpay.com https://api.razorpay.com https://www.google.com https://*.firebaseapp.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+  "default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com https://www.google.com https://recaptcha.google.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com https://nominatim.openstreetmap.org; frame-src https://checkout.razorpay.com https://*.razorpay.com https://api.razorpay.com https://www.google.com https://recaptcha.google.com https://*.firebaseapp.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
 
 const PARTNER_CSP =
   "default-src 'self'; script-src 'self' https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com; frame-src 'self' https://www.google.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
@@ -47,8 +49,36 @@ const HOME_HTML = [
   `<link rel="canonical" href="${DEFAULT_CUSTOMER_BASE}/" />`,
   '<meta property="og:title" content="BURGONOMICS" />',
   `<meta property="og:url" content="${DEFAULT_CUSTOMER_BASE}/" />`,
-  "</head><body><div id=\"root\"></div></body></html>",
+  "</head><body><div id=\"root\"></div>",
+  '<script type="module" src="/assets/index-prod.js"></script>',
+  "</body></html>",
 ].join("");
+
+/** Headers of a JavaScript bundle asset. */
+const JS_HEADERS = { "content-type": "application/javascript" };
+
+/**
+ * What a correct production deploy serves: the HTML entry imports its
+ * env/firebase chunks and those chunks name the production Firebase project.
+ * A staging build names burgonomics-7faa8 here even when the host is right.
+ */
+function productionBundle() {
+  return {
+    truncated: false,
+    assets: {
+      "/assets/index-prod.js": page(
+        'import "./env-prod.js"; import "./firebase-prod.js";',
+        { headers: JS_HEADERS },
+      ),
+      "/assets/env-prod.js": page('const projectId = "burgonomics-prod";', {
+        headers: JS_HEADERS,
+      }),
+      "/assets/firebase-prod.js": page('projectId: "burgonomics-prod"', {
+        headers: JS_HEADERS,
+      }),
+    },
+  };
+}
 
 const TERMS_HTML =
   "<!doctype html><html><body><h1>Terms of Use</h1><p>All prices are in Indian Rupees and exclude GST. " +
@@ -163,7 +193,7 @@ function goodCustomerSite(overrides = {}) {
     }),
     ...overrides,
   };
-  return { baseUrl: DEFAULT_CUSTOMER_BASE, pages };
+  return { baseUrl: DEFAULT_CUSTOMER_BASE, pages, bundle: productionBundle() };
 }
 
 function goodPartnerSite(overrides = {}) {
@@ -182,7 +212,7 @@ function goodPartnerSite(overrides = {}) {
     }),
     ...overrides,
   };
-  return { baseUrl: DEFAULT_PARTNER_BASE, pages };
+  return { baseUrl: DEFAULT_PARTNER_BASE, pages, bundle: productionBundle() };
 }
 
 const goodSnapshot = () => ({ customer: goodCustomerSite(), partner: goodPartnerSite() });
@@ -514,7 +544,7 @@ test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)",
         [`${DEFAULT_CUSTOMER_BASE}/legal/grievance`, legalPage("Grievance Redressal")],
         [`${DEFAULT_CUSTOMER_BASE}/legal/refund-policy`, legalPage("Refund &amp; Cancellation Policy")],
         [`${DEFAULT_CUSTOMER_BASE}/legal/delete-account`, DELETE_ACCOUNT_HTML],
-        [`${DEFAULT_PARTNER_BASE}/`, "<p>partner</p>"],
+        [`${DEFAULT_PARTNER_BASE}/`, '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index-partner.js"></script></body></html>'],
         [`${DEFAULT_PARTNER_BASE}/terms`, "<p>terms</p>"],
       ]);
       const headers = new Headers();
@@ -543,6 +573,10 @@ test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)",
           "content-security-policy",
           url.startsWith(DEFAULT_CUSTOMER_BASE) ? CUSTOMER_CSP : PARTNER_CSP,
         );
+      }
+      if (url.includes("/assets/")) {
+        headers.set("content-type", "application/javascript");
+        return { status: 200, headers, text: async () => 'const projectId = "burgonomics-prod";' };
       }
       return { status: 200, headers, text: async () => mapped.get(url) ?? "<p>ok</p>" };
     },
@@ -764,4 +798,149 @@ test("REGRESSION: an allowed package with an empty or malformed fingerprint fail
     liveStatement("com.burgonomics", { fingerprints: [CUSTOMER_CERT_FINGERPRINT.replaceAll(":", "")] }),
   ]);
   assert.deepEqual(auditLiveHosting(snapshot), []);
+});
+
+// --- production Firebase project inside the shipped bundle -----------------
+
+test("eagerScriptAssets follows module scripts and modulepreload only", () => {
+  const html = [
+    '<script src="/theme-boot.js"></script>',
+    '<script type="module" crossorigin src="/assets/index-a.js"></script>',
+    '<link rel="modulepreload" href="/assets/env-b.js">',
+    '<link rel="stylesheet" href="/assets/index.css">',
+    '<link rel="icon" href="/favicon.ico">',
+  ].join("");
+  assert.deepEqual(eagerScriptAssets(html), ["/assets/index-a.js", "/assets/env-b.js"]);
+});
+
+test("projectAssetReferences names only env/firebase/main chunks", () => {
+  const body = [
+    '"assets/env-Bp9pcZqV.js"',
+    '"assets/firebase-BL-vlDVD.js"',
+    '"assets/main-AbCdEf12.js"',
+    '"assets/vendor-firebase-BamlE-jT.js"',
+    '"assets/App-fTyuv9DB.js"',
+  ].join(",");
+  assert.deepEqual(projectAssetReferences(body), [
+    "/assets/env-Bp9pcZqV.js",
+    "/assets/firebase-BL-vlDVD.js",
+    "/assets/main-AbCdEf12.js",
+  ]);
+  assert.deepEqual(projectAssetReferences(""), []);
+});
+
+test("collectSnapshot follows the HTML entry into its env/firebase chunks", async () => {
+  const requested = [];
+  const fetchImpl = async (url) => {
+    requested.push(url);
+    const headers = new Headers();
+    if (url.endsWith("/")) {
+      headers.set("content-type", "text/html");
+      return {
+        status: 200,
+        headers,
+        text: async () => '<!doctype html><script type="module" src="/assets/index-a.js"></script>',
+      };
+    }
+    if (url.endsWith("/assets/index-a.js")) {
+      headers.set("content-type", "application/javascript");
+      return {
+        status: 200,
+        headers,
+        text: async () => 'import("assets/env-b.js"); import("assets/firebase-c.js");',
+      };
+    }
+    if (url.includes("/assets/")) {
+      headers.set("content-type", "application/javascript");
+      return { status: 200, headers, text: async () => 'const projectId = "burgonomics-prod";' };
+    }
+    headers.set("content-type", "application/json");
+    return { status: 200, headers, text: async () => "{}" };
+  };
+  const snapshot = await collectSnapshot({
+    customerBase: DEFAULT_CUSTOMER_BASE,
+    partnerBase: DEFAULT_PARTNER_BASE,
+    fetchImpl,
+    attempts: 1,
+    delayMs: 0,
+  });
+  assert.deepEqual(Object.keys(snapshot.customer.bundle.assets).sort(), [
+    "/assets/env-b.js",
+    "/assets/firebase-c.js",
+    "/assets/index-a.js",
+  ]);
+  assert.ok(requested.includes(`${DEFAULT_CUSTOMER_BASE}/assets/env-b.js`));
+  assert.equal(snapshot.customer.bundle.truncated, false);
+});
+
+test("REGRESSION: a staging-configured bundle fails even when the host is production", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.bundle.assets["/assets/env-prod.js"] = page(
+    'const projectId = "burgonomics-7faa8";',
+    { headers: JS_HEADERS },
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some(
+      (p) =>
+        p.includes("/assets/env-prod.js") &&
+        /references the staging Firebase project burgonomics-7faa8/.test(p),
+    ),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION: a bundle that never names burgonomics-prod fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.bundle.assets["/assets/env-prod.js"] = page("const projectId = undefined;", {
+    headers: JS_HEADERS,
+  });
+  snapshot.customer.bundle.assets["/assets/firebase-prod.js"] = page("projectId: undefined", {
+    headers: JS_HEADERS,
+  });
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) =>
+      /no bundle asset names the production Firebase project burgonomics-prod/.test(p),
+    ),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION: a missing env asset fails (fetch error or SPA shell served instead)", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.bundle.assets["/assets/env-prod.js"] = { error: "HTTP 404" };
+  let problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes("/assets/env-prod.js: unreachable (HTTP 404)")),
+    problems.join("\n"),
+  );
+
+  // A missing hashed asset falls through the hosting SPA rewrite: 200 + HTML.
+  snapshot.customer.bundle.assets["/assets/env-prod.js"] = page(SPA_SHELL_HTML, {
+    headers: { "content-type": "text/html" },
+  });
+  problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes("/assets/env-prod.js: served HTML/the SPA shell")),
+    problems.join("\n"),
+  );
+});
+
+test("a source map is not scanned as a bundle (no false positive on text)", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.bundle.assets["/assets/env-prod.js.map"] = page(
+    JSON.stringify({ sourcesContent: ["const projectId = \"burgonomics-7faa8\";"] }),
+    { headers: { "content-type": "application/json" } },
+  );
+  assert.deepEqual(auditLiveHosting(snapshot), []);
+});
+
+test("REGRESSION: an unfetched bundle fails instead of passing by omission", () => {
+  const snapshot = goodSnapshot();
+  delete snapshot.customer.bundle;
+  assert.ok(
+    auditLiveHosting(snapshot).some((p) => /JavaScript bundle not fetched/.test(p)),
+    "a snapshot without a bundle must fail closed",
+  );
 });

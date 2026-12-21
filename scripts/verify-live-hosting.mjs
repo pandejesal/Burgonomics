@@ -31,6 +31,19 @@ import { pathToFileURL } from "node:url";
 export const DEFAULT_CUSTOMER_BASE = "https://burgonomics.web.app";
 export const DEFAULT_PARTNER_BASE = "https://burgonomics-partner-prod.web.app";
 
+/**
+ * The Firebase project a production bundle must name, and the staging twin it
+ * must never name. Hosting can be pointed at the right site while serving a
+ * bundle built against the other project (the 2026-12 live customer site did
+ * exactly that: burgonomics.web.app served a burgonomics-7faa8 build), so the
+ * project id inside the shipped JavaScript is asserted, not just the host.
+ */
+export const PRODUCTION_PROJECT_ID = "burgonomics-prod";
+export const STAGING_PROJECT_ID = "burgonomics-7faa8";
+
+/** Bound on the followed bundle graph; a runaway reference list is reported. */
+export const MAX_BUNDLE_ASSETS = 25;
+
 /** Routes Apple/Google reviewers and customers actually open. */
 export const CUSTOMER_ROUTES = [
   "/",
@@ -64,6 +77,114 @@ const APP_SHELL_TITLE = /<title>\s*BURGONOMICS\s*[—–-]\s*The House of DAMN G
 export function looksLikeAppShell(html) {
   const body = String(html ?? "");
   return APP_SHELL_MOUNT.test(body) || APP_SHELL_SCRIPT.test(body) || APP_SHELL_TITLE.test(body);
+}
+
+/**
+ * The JavaScript the HTML loads eagerly: module scripts and modulepreload
+ * links. Classic scripts (theme-boot.js), stylesheets, icons and source maps
+ * are not the app bundle, so they are not followed.
+ */
+export function eagerScriptAssets(html) {
+  const assets = new Set();
+  for (const match of String(html ?? "").matchAll(/<(script|link)\b[^>]*>/gi)) {
+    const tag = match[0];
+    const isScript = /^<script/i.test(tag);
+    const wanted = isScript
+      ? /\btype=["']module["']/i.test(tag)
+      : /\brel=["']modulepreload["']/i.test(tag);
+    if (!wanted) continue;
+    const source = /\b(?:src|href)=["']([^"']+)["']/i.exec(tag)?.[1];
+    if (!source) continue;
+    if (!/\.m?js(?:[?#].*)?$/i.test(source)) continue;
+    assets.add(source);
+  }
+  return [...assets];
+}
+
+/**
+ * The env/firebase/main chunks a bundle eagerly imports. Those chunks carry the
+ * Firebase project id, and following only them keeps the check to a handful of
+ * requests instead of the whole lazy-route graph.
+ */
+export function projectAssetReferences(body) {
+  const found = new Set();
+  const pattern = /(["'`(/\s])(?:\.\/)?(assets\/(?:env|firebase|main)[-.][A-Za-z0-9_-]+\.m?js)/g;
+  for (const match of String(body ?? "").matchAll(pattern)) found.add(`/${match[2]}`);
+  return [...found];
+}
+
+/** A source map URL is metadata, not shipped code; never scan it as a bundle. */
+function stripSourceMapComments(body) {
+  return String(body ?? "")
+    .replace(/\/\/#\s*sourceMappingURL=\S+/g, "")
+    .replace(/\/\*#\s*sourceMappingURL=[^*]+\*\//g, "");
+}
+
+function projectIdPattern(projectId) {
+  return new RegExp(`(?<![A-Za-z0-9_-])${projectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_-])`);
+}
+
+/**
+ * Problems for one site's shipped JavaScript: the production Firebase project
+ * must be named somewhere and the staging twin must never be. Non-JavaScript
+ * entries (a source map, or HTML served by the SPA rewrite for a missing
+ * hashed asset) are reported or skipped, never scanned as a bundle.
+ */
+export function auditBundleProject(
+  site,
+  problems,
+  { productionProjectId = PRODUCTION_PROJECT_ID, stagingProjectId = STAGING_PROJECT_ID } = {},
+) {
+  const bundle = site.bundle;
+  if (!bundle) {
+    problems.push(`${site.baseUrl}: JavaScript bundle not fetched`);
+    return;
+  }
+  if (bundle.truncated) {
+    problems.push(
+      `${site.baseUrl}: bundle references more than ${MAX_BUNDLE_ASSETS} assets; refusing to audit a truncated graph`,
+    );
+  }
+  const entries = Object.entries(bundle.assets ?? {});
+  if (entries.length === 0) {
+    problems.push(`${site.baseUrl}: no JavaScript bundle assets were fetched`);
+    return;
+  }
+  const production = projectIdPattern(productionProjectId);
+  const staging = projectIdPattern(stagingProjectId);
+  let sawProduction = false;
+  for (const [assetPath, asset] of entries) {
+    if (!asset || asset.error) {
+      problems.push(`${site.baseUrl}${assetPath}: unreachable (${asset?.error ?? "unknown error"})`);
+      continue;
+    }
+    if (asset.status !== 200) {
+      problems.push(`${site.baseUrl}${assetPath}: HTTP ${asset.status}, expected 200`);
+      continue;
+    }
+    const body = String(asset.body ?? "");
+    const contentType = headerValue(asset.headers, "content-type") ?? "";
+    // A missing hashed asset falls through the hosting SPA rewrite and answers
+    // 200 with index.html. Scanning that HTML for project ids would be a false
+    // pass/fail; report it as the wrong content instead.
+    if (/text\/html/i.test(contentType) || looksLikeAppShell(body)) {
+      problems.push(`${site.baseUrl}${assetPath}: served HTML/the SPA shell, not the JavaScript asset`);
+      continue;
+    }
+    if (!/javascript|ecmascript/i.test(contentType) && !/\.m?js$/i.test(assetPath)) continue;
+    const source = stripSourceMapComments(body);
+    if (staging.test(source)) {
+      problems.push(
+        `${site.baseUrl}${assetPath}: bundle references the staging Firebase project ${stagingProjectId}`,
+      );
+    }
+    if (production.test(source)) sawProduction = true;
+  }
+  if (!sawProduction) {
+    problems.push(
+      `${site.baseUrl}: no bundle asset names the production Firebase project ${productionProjectId}`,
+    );
+  }
 }
 
 /** Required copy on the Play account-deletion page (static HTML, not the shell). */
@@ -477,6 +598,7 @@ function auditStaticLegalPage(site, path, problems) {
 function auditCustomer(site, problems) {
   for (const path of CUSTOMER_ROUTES) problems.push(...statusProblems(site, path));
   auditCsp(site, "/", problems);
+  auditBundleProject(site, problems);
   auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics" }, problems);
   auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics" }, problems);
 
@@ -543,6 +665,7 @@ function auditCustomer(site, problems) {
 function auditPartner(site, problems) {
   for (const path of PARTNER_ROUTES) problems.push(...statusProblems(site, path));
   auditCsp(site, "/", problems);
+  auditBundleProject(site, problems);
   auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics.partner" }, problems);
   // Unconditional, exactly like the customer audit: a missing/unreachable
   // partner AASA must fail the lane, not silently pass (W6-R7-F1).
@@ -597,6 +720,41 @@ export async function fetchPage(url, { attempts = 1, delayMs = 0, fetchImpl = gl
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+/**
+ * Fetch the JavaScript the HTML eagerly loads, then the env/firebase/main
+ * chunks those bundles import. Every queued path gets an entry - success or
+ * error - so the auditor can never pass by omission. Only same-origin assets
+ * are fetched; a third-party script is not part of this bundle.
+ */
+async function collectBundleAssets(siteBase, html, { fetchImpl, attempts, delayMs }) {
+  const assets = {};
+  const queue = eagerScriptAssets(html);
+  const seen = new Set();
+  const base = new URL(`${normaliseBase(siteBase)}/`);
+  let truncated = false;
+  while (queue.length > 0) {
+    const assetPath = queue.shift();
+    if (seen.has(assetPath)) continue;
+    if (seen.size >= MAX_BUNDLE_ASSETS) {
+      truncated = true;
+      break;
+    }
+    seen.add(assetPath);
+    const url = new URL(assetPath, base);
+    if (url.origin !== base.origin) continue;
+    try {
+      const asset = await fetchPage(url.href, { attempts, delayMs, fetchImpl });
+      assets[assetPath] = asset;
+      for (const next of projectAssetReferences(asset.body)) {
+        if (!seen.has(next)) queue.push(next);
+      }
+    } catch (error) {
+      assets[assetPath] = { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  return { assets, truncated };
+}
+
 /** Network collection; every failure becomes a page error, never a skip. */
 export async function collectSnapshot({
   customerBase = DEFAULT_CUSTOMER_BASE,
@@ -615,7 +773,12 @@ export async function collectSnapshot({
         pages[path] = { error: error instanceof Error ? error.message : String(error) };
       }
     }
-    return { baseUrl: site, pages };
+    const home = pages["/"];
+    const bundle =
+      home && !home.error && home.status === 200
+        ? await collectBundleAssets(site, home.body, { fetchImpl, attempts, delayMs })
+        : { assets: {}, truncated: false };
+    return { baseUrl: site, pages, bundle };
   };
   const customerPaths = [...CUSTOMER_ROUTES, AASA, ASSETLINKS];
   const partnerPaths = [...PARTNER_ROUTES, AASA, ASSETLINKS];
@@ -644,7 +807,7 @@ export async function main({
   if (problems.length === 0) {
     stdout.write(
       `live hosting OK: ${snapshot.customer.baseUrl} + ${snapshot.partner.baseUrl} ` +
-        `(${CUSTOMER_ROUTES.length + PARTNER_ROUTES.length} routes, legal/canonical/CSP/associations)\n`,
+        `(${CUSTOMER_ROUTES.length + PARTNER_ROUTES.length} routes, legal/canonical/CSP/associations, production bundle)\n`,
     );
     return 0;
   }
