@@ -201,7 +201,11 @@ service cloud.firestore {
     // ordering, because the gate reads `stores`/`branches`.
     function storeStatusMarkerUnchanged() {
       return request.resource.data.get('storeStatusOverride', false)
-        == resource.data.get('storeStatusOverride', false);
+        == resource.data.get('storeStatusOverride', false)
+        // The source tells the customer gate whether a close marker is a
+        // staff close or a POS-owned state; a client write must not relabel it.
+        && request.resource.data.get('storeStatusSource', '')
+        == resource.data.get('storeStatusSource', '');
     }
 
     // Creation is a client write too: a branch/store born with the close marker
@@ -789,7 +793,11 @@ service cloud.firestore {
       // shared id space could 86 an unrelated POS item (see its Loop-6
       // comment). Brand-owner creates are unrestricted (catalog imports).
       allow create: if isBrandOwner() || (
-        isBranchOwner() && ownsBranch(request.resource.data.branchId) &&
+        // Only an outlet OWNER (not branch_staff) may mint a product: the
+        // combo builder creates client-priced products, and branch_staff must
+        // not be able to plant a cheap sellable combo. Staff keep 86/stock
+        // updates through the masked update arm below.
+        hasRole(['branch_owner']) && ownsBranch(request.resource.data.branchId) &&
         // A branch role may only create the one product shape the partner app
         // actually builds client-side: a combo meal. Without this gate any
         // branch_staff login could mint a normal SKU at any price, while the
@@ -817,8 +825,11 @@ service cloud.firestore {
           'stockVersion', 'stockPushClaim',
           // F9: priced selections and catalog packing data moved into the
           // rules: `customizations` now sets what customers pay, so it gets the
-          // same protection as `price`.
-          'customizations', 'packingCharge', 'priceAvailable'
+          // same protection as `price`. Dietary/identity/catalog-sync facts
+          // are server-owned too: a branch role must not flip a non-veg item
+          // veg, spoof a catalog image/sort order, or mark a POS sync fresh.
+          'customizations', 'packingCharge', 'priceAvailable',
+          'veg', 'imageUrl', 'sortOrder', 'lastSyncedAt'
         ])
       );
       allow update: if isBrandOwner() || (
@@ -828,6 +839,10 @@ service cloud.firestore {
           'price', 'originalPrice', 'costPrice', 'compareAtPrice', 'discountPercentage', 'name', 'description',
           'categoryId', 'categoryName', 'branchId', 'restId', 'petpoojaItemId', 'id',
           'customizations', 'packingCharge', 'priceAvailable',
+          // Dietary/identity and catalog-sync truth (customer menu + staleness
+          // gates read these): a branch staff/owner update must never rewrite
+          // them, even though combo creation sends the computed isVeg at birth.
+          'isVeg', 'veg', 'imageUrl', 'sortOrder', 'lastSyncedAt',
           // Combo identity/components are creation-time facts; a staff edit must
           // not turn a normal SKU into a combo or swap its contents.
           'isCombo', 'comboComponents',
@@ -1048,10 +1063,20 @@ service cloud.firestore {
               'freeDeliveryThreshold', 'minOrderAmount'
             ])
             && request.resource.data.pricing.get('gstRate', 0) is number
+            && request.resource.data.pricing.get('gstRate', 0) >= 0
+            && request.resource.data.pricing.get('gstRate', 0) <= 100
             && request.resource.data.pricing.get('packingChargePerItem', 0) is number
+            && request.resource.data.pricing.get('packingChargePerItem', 0) >= 0
+            && request.resource.data.pricing.get('packingChargePerItem', 0) <= 100000
             && request.resource.data.pricing.get('deliveryFeeFlat', 0) is number
+            && request.resource.data.pricing.get('deliveryFeeFlat', 0) >= 0
+            && request.resource.data.pricing.get('deliveryFeeFlat', 0) <= 100000
             && request.resource.data.pricing.get('freeDeliveryThreshold', 0) is number
-            && request.resource.data.pricing.get('minOrderAmount', 0) is number);
+            && request.resource.data.pricing.get('freeDeliveryThreshold', 0) >= 0
+            && request.resource.data.pricing.get('freeDeliveryThreshold', 0) <= 100000
+            && request.resource.data.pricing.get('minOrderAmount', 0) is number
+            && request.resource.data.pricing.get('minOrderAmount', 0) >= 0
+            && request.resource.data.pricing.get('minOrderAmount', 0) <= 100000);
     }
 
     function adminStorePublicDocShape() {
@@ -1081,6 +1106,9 @@ service cloud.firestore {
         && adminStorePublicNumber('pickupEtaMinutes')
         && adminStorePublicNumber('minPrepMinutes')
         && adminStorePublicNumber('deliveryFee')
+        && (request.resource.data.get('deliveryFee', null) == null
+            || (request.resource.data.deliveryFee >= 0
+                && request.resource.data.deliveryFee <= 100000))
         && adminStorePublicNumber('deliveryRadiusKm')
         && adminStorePublicNumber('distanceKm')
         && adminStorePublicBool('isOpen')
