@@ -629,7 +629,7 @@ only to `burgonomics-prod`.
 ### 10.4 New defects found (relayed to orchestrator)
 1. 🔴 **Corrupt `android/app/src/main/res/drawable/splash.png` (partner, 69 bytes, PIL-unparseable; core's is 14 KB)** — release builds PNG-crunch → reproducible AAPT2 crash at `mergeReleaseResources` → **release AAB cannot build on a clean checkout** until replaced (debug doesn't crunch — why Phase 2 gates passed). UI asset → not mine to replace.
 2. 🟠 iOS `GoogleService-Info.plist` absent for both apps — iOS push is dead until iOS apps are registered in Firebase.
-3. 🟡 Accepted/known: `burgonomics.netlify.app` in both `WKAppBoundDomains` (pre-existing); legacy core iOS simulator job fails on Xcode 15.4 (out of scope this phase); `|| 'ci_build_keystore_pass'` env fallbacks in core job are pre-existing and fail-closed against the real keystore.
+3. 🟡 Accepted/known: legacy core iOS simulator job fails on Xcode 15.4 (out of scope this phase); `|| 'ci_build_keystore_pass'` env fallbacks in core job are pre-existing and fail-closed against the real keystore. (Corrected 2026-12-22: customer `Info.plist` `WKAppBoundDomains` currently lists 8 production hosts and does not include `burgonomics.netlify.app`; see the app's `scripts/validate-release-pipeline.test.cjs`.)
 
 ### 10.5 Remaining
 - **Awaiting orchestrator go** for throwaway `release/ci-verify` branch push (my 5 files only, committed in a worktree off the origin base — no local `ui-sweep` commits ride along) + core PR → real Actions run using the real secrets. Partner `release-aab` is `workflow_dispatch`-gated → GitHub dispatch proof only after the file lands on the default branch; local proof stands meanwhile.
