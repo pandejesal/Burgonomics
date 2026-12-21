@@ -395,8 +395,8 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   the em-dash tracking copy, and fails the Android release App Links gate
   closed unless `PLAY_APP_SIGNING_CERT_SHA256` is set or the repository
   variable `PLAY_APP_SIGNING_NOT_ENROLLED=true` confirms non-enrollment;
-  customer CI is green at `092de3f8` (iOS Build green at `f381611b`, rerun
-  queued). Partner `af886da4` (includes `73a20e2`) applies the same iOS archive
+  customer CI is green at `092de3f8` (iOS Build green at both `f381611b` and
+  `092de3f8`). Partner `af886da4` (includes `73a20e2`) applies the same iOS archive
   argv/env hardening, corrects `.env.example` Petpooja server instructions to
   the backend contract and removes dead legacy `VITE_WORKSPACE_ID` /
   `VITE_PORTAL_MODE` from `.env.staging`, with updated KDS silent-prime and
