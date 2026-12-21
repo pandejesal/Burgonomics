@@ -21,6 +21,14 @@ CLIENT_HANDOVER_AND_KEYS.md
 *.key
 *.cer
 *.mobileprovision
+# Credential key material / service-account files (security audit 2026-12-21)
+*.pem
+*.pfx
+.npmrc
+*firebase-adminsdk*.json
+*service[-_]account*.json
+# camelCase / PascalCase / no-separator service-account variants
+*[Ss]ervice[Aa]ccount*.json
 google-services.json
 GoogleService-Info.plist
 serviceAccountKey.json

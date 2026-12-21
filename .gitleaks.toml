@@ -1,0 +1,101 @@
+# Gitleaks configuration for the Burgonomics root repository.
+#
+# [extend] useDefault = true is load-bearing, not decoration. When a
+# `.gitleaks.toml` is present, gitleaks REPLACES its default ruleset with this
+# file. A config that only declared allowlists would therefore contribute zero
+# rules and the scan could never fail. Extending the default set keeps the
+# upstream rules (~150) and the allowlists below only narrow them.
+#
+# Every allowlist is scoped with |targetRules| so it can only silence the rule
+# named there: a private key, live payment key or any other credential in an
+# exempted path is still reported by its own rule. |targetRules| requires
+# gitleaks >= 8.25, and gitleaks 8.28.0 drops targetRules allowlists when
+# [extend] useDefault = true, so every lane that runs this config pins
+# GITLEAKS_VERSION >= 8.29.0 (currently 8.30.1) in
+# .github/workflows/secret-history-scan.yml. The full-history audit that
+# produced these exemptions is documented in that workflow.
+[extend]
+useDefault = true
+
+# Generated acceptance manifests under stages/: these JSON captures are
+# path -> sha256 maps of the shipped customer sources (the delivery-source-*
+# snapshots and baseline.json), plus the reference-screenshot tuple list in
+# prepare-images.py. The generic-api-key rule flags their 64-hex content
+# hashes because a hash next to a file path looks like a key assignment.
+# |condition = "AND"| keeps the exemption to exactly a SHA-256-shaped value in
+# exactly these generated files: any other finding there (a real token in a
+# diff, a different rule) is still reported.
+[[allowlists]]
+  condition = "AND"
+  targetRules = ["generic-api-key"]
+  description = "SHA-256 content hashes in generated acceptance manifests and the reference-screenshot tuple list (not credentials)"
+  paths = [
+    '''(^|/)stages/08_menu/output/integration-acceptance-20261029/(baseline|delivery-source-[^/]+)\.json$''',
+    '''(^|/)stages/08_menu/output/launch-plan-20261028/phase-a/device-review-20261028/prepare-images\.py$''',
+  ]
+  regexes = [
+    '''^[0-9a-f]{64}$''',
+  ]
+
+# Synthetic values in unit tests: each file below assigns literal fixtures to
+# test-only constants/env vars (OTP_HMAC_SECRET, WEBHOOK_SECRET, FAKE_KEY,
+# CREDENTIAL_SENTINEL, staleToken, idempotencyKey, webhookSecret, referenceKey).
+# They are never deployed credentials. The paths are exact files, not a test
+# directory: a new test file is scanned like any other file.
+[[allowlists]]
+  targetRules = ["generic-api-key"]
+  description = "Synthetic fixture values in unit tests (never deployed credentials)"
+  paths = [
+    '''(^|/)functions/tests/dispatch\.book-ambiguity\.f08\.test\.ts$''',
+    '''(^|/)functions/tests/dispatch\.readiness\.test\.ts$''',
+    '''(^|/)functions/tests/dispatch\.safety-fixes\.test\.ts$''',
+    '''(^|/)functions/tests/e2e\.flow\.test\.ts$''',
+    '''(^|/)functions/tests/orders\.closed-outlet\.test\.ts$''',
+    '''(^|/)functions/tests/payment-confirmation-concurrency\.test\.ts$''',
+    '''(^|/)functions/tests/payments\.c11\.refund-failed-release\.test\.ts$''',
+    '''(^|/)functions/tests/payments\.c11\.webhook-ack-budget\.test\.ts$''',
+    '''(^|/)functions/tests/payments\.r6\.p3-capture-correction-mismatch\.test\.ts$''',
+    '''(^|/)functions/tests/payments\.route-splits\.test\.ts$''',
+    '''(^|/)functions/tests/settlements\.reference-conflict\.test\.ts$''',
+    '''(^|/)scripts/release/hl-road-readiness\.test\.mjs$''',
+    '''(^|/)scripts/release/production-rollout\.test\.mjs$''',
+  ]
+
+# Documentation and vendored provider references: prose that names a GitHub
+# secret (never its value), a usage example with a <project-id> placeholder,
+# and example JSON responses copied from public vendor API docs. Exact files
+# only.
+[[allowlists]]
+  targetRules = ["generic-api-key"]
+  description = "Prose secret names, CLI usage placeholders and example values in docs/vendored references"
+  paths = [
+    '''(^|/)PRODUCTION_HANDOFF\.md$''',
+    '''(^|/)scripts/audit-staff-rule-access\.mjs$''',
+    '''(^|/)scripts/firebase-deploy-config\.test\.mjs$''',
+    '''(^|/)developer-resources/provider-toolkit-20261029/docs/reelo-pos-integration-api\.md$''',
+    '''(^|/)developer-resources/provider-toolkit-20261029/docs/shadowfax-api-hyperlocal-authentication\.md$''',
+    '''(^|/)developer-resources/provider-toolkit-20261029/docs/shadowfax-reference-authentication\.md$''',
+  ]
+
+# Archived audit reports (history-only content). The Firebase *web* API key is
+# public by design - it ships in every customer browser bundle - and is quoted
+# here in an audit of the customer app's static web config. Both rules are
+# listed because gitleaks reports the same line once: gcp-api-key claims it
+# first, and generic-api-key surfaces the same value only when the former is
+# suppressed. Both rules stay active everywhere else.
+[[allowlists]]
+  targetRules = ["gcp-api-key", "generic-api-key"]
+  description = "Public Firebase web API key quoted in an archived audit report"
+  paths = [
+    '''(^|/)_archive/AUDIT_REPORT_ANTIGRAVITY_2026-09-03\.md$''',
+  ]
+
+# Archived pentest report: its curl reproduction against the LOCAL emulator
+# (localhost:8931) carries the emulator's throwaway x-petpooja-token. Only the
+# curl-auth-header rule is scoped here; the token is not a live vendor value.
+[[allowlists]]
+  targetRules = ["curl-auth-header"]
+  description = "Local-emulator token in an archived pentest reproduction (localhost only)"
+  paths = [
+    '''(^|/)_archive/swarm-reports/REPORT-pentest\.md$''',
+  ]
