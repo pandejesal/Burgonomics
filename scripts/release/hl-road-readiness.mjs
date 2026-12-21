@@ -38,6 +38,8 @@ export const BORZO_LIVE_HOST = "robot-in.borzodelivery.com";
 export const SHADOWFAX_LIVE_HOST = "api.shadowfax.in";
 export const SHADOWFAX_STAGING_HOST = "hlbackend.staging.shadowfax.in";
 export const BORZO_TEST_HOST = "robotapitest-in.borzodelivery.com";
+/** The vendor's documented production gateway (client-handover HL_ROAD_LAUNCH_RUNBOOK.md). */
+export const PETPOOJA_LIVE_HOST = "pponlineordercb.petpooja.com";
 
 const MOCKLIKE = /mock|example|placeholder|changeme|xxxx/i;
 
@@ -51,6 +53,35 @@ function readEnvFile(file) {
 
 function nonEmpty(value) {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * One stored-binding normalisation rule, mirroring
+ * functions/src/modules/branches/branchSecrets.ts normalizeOutletBindingValue:
+ * a finite number stringifies (ops have stored numeric restaurant ids), a
+ * string trims, anything else is empty. Comparing the raw values instead
+ * flagged a numeric-stored alias as a mismatch.
+ */
+function normalizeBindingValue(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? String(value).trim() : "";
+  if (typeof value === "string") return value.trim();
+  return "";
+}
+
+/**
+ * PETPOOJA_ENABLED runtime semantics (functions/src/config/env.ts
+ * parsePetpoojaEnabled): trimmed and lower-cased, `true|1|yes|on` enable the
+ * bridge. Keep the launch profile explicit: an unset value is enabled at
+ * runtime but must not pass a production readiness check silently.
+ */
+function petpoojaEnabledValue(raw) {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
+}
+
+/** Providers are enabled unless explicitly `false` (env.ts `!== "false"`). */
+function courierExplicitlyDisabled(env, prefix) {
+  return String(env[`${prefix}_ENABLED`] ?? "").trim().toLowerCase() === "false";
 }
 
 function validHttpsHost(raw) {
@@ -120,61 +151,67 @@ export function haversineKm(a, b) {
 /**
  * Pure production-env evaluator for the two automated couriers. Values are
  * only inspected for presence/format; nothing is returned raw.
+ *
+ * Couriers are OPTIONAL providers: an explicitly disabled provider
+ * (`*_ENABLED=false`) is a WARN/SKIP, never a BLOCK. Only an enabled (or
+ * unset, which env.ts treats as enabled) but incomplete provider blocks.
  */
 export function evaluateCourierEnv(env) {
-  const borzo = { provider: "borzo", ready: false, reasons: [], host: BORZO_LIVE_HOST };
-  if ((env.BORZO_ENABLED ?? "").trim() === "false") {
-    borzo.reasons.push("BORZO_ENABLED=false");
-  }
-  if (!nonEmpty(env.BORZO_API_KEY) || MOCKLIKE.test(env.BORZO_API_KEY)) {
-    borzo.reasons.push("BORZO_API_KEY missing or placeholder");
-  }
-  if (!nonEmpty(env.BORZO_WEBHOOK_SECRET) || MOCKLIKE.test(env.BORZO_WEBHOOK_SECRET)) {
-    borzo.reasons.push("BORZO_WEBHOOK_SECRET missing or placeholder");
-  }
-  if (nonEmpty(env.BORZO_BASE_URL)) {
-    const host = validCourierBase(env.BORZO_BASE_URL, { allowBorzoPath: true });
-    if (!host) {
-      borzo.reasons.push("BORZO_BASE_URL is not a clean https Borzo base");
-    } else if (host === BORZO_TEST_HOST || host.includes("robotapitest")) {
-      borzo.reasons.push("BORZO_BASE_URL points at the TEST host");
-    } else if (host !== BORZO_LIVE_HOST) {
-      borzo.reasons.push(`BORZO_BASE_URL host is not ${BORZO_LIVE_HOST}`);
-    } else {
-      borzo.host = host;
+  const borzo = { provider: "borzo", ready: false, disabled: false, reasons: [], host: BORZO_LIVE_HOST };
+  if (courierExplicitlyDisabled(env, "BORZO")) {
+    borzo.disabled = true;
+  } else {
+    if (!nonEmpty(env.BORZO_API_KEY) || MOCKLIKE.test(env.BORZO_API_KEY)) {
+      borzo.reasons.push("BORZO_API_KEY missing or placeholder");
     }
+    if (!nonEmpty(env.BORZO_WEBHOOK_SECRET) || MOCKLIKE.test(env.BORZO_WEBHOOK_SECRET)) {
+      borzo.reasons.push("BORZO_WEBHOOK_SECRET missing or placeholder");
+    }
+    if (nonEmpty(env.BORZO_BASE_URL)) {
+      const host = validCourierBase(env.BORZO_BASE_URL, { allowBorzoPath: true });
+      if (!host) {
+        borzo.reasons.push("BORZO_BASE_URL is not a clean https Borzo base");
+      } else if (host === BORZO_TEST_HOST || host.includes("robotapitest")) {
+        borzo.reasons.push("BORZO_BASE_URL points at the TEST host");
+      } else if (host !== BORZO_LIVE_HOST) {
+        borzo.reasons.push(`BORZO_BASE_URL host is not ${BORZO_LIVE_HOST}`);
+      } else {
+        borzo.host = host;
+      }
+    }
+    borzo.ready = borzo.reasons.length === 0;
   }
-  borzo.ready = borzo.reasons.length === 0;
 
-  const shadowfax = { provider: "shadowfax", ready: false, reasons: [], host: SHADOWFAX_LIVE_HOST };
-  if ((env.SHADOWFAX_ENABLED ?? "").trim() === "false") {
-    shadowfax.reasons.push("SHADOWFAX_ENABLED=false");
-  }
-  if (!nonEmpty(env.SHADOWFAX_API_KEY) || MOCKLIKE.test(env.SHADOWFAX_API_KEY)) {
-    shadowfax.reasons.push("SHADOWFAX_API_KEY missing or placeholder");
-  }
-  if (!nonEmpty(env.SHADOWFAX_CLIENT_CODE) || MOCKLIKE.test(env.SHADOWFAX_CLIENT_CODE)) {
-    shadowfax.reasons.push("SHADOWFAX_CLIENT_CODE missing or placeholder");
-  }
-  if (!nonEmpty(env.SHADOWFAX_WEBHOOK_SECRET) || MOCKLIKE.test(env.SHADOWFAX_WEBHOOK_SECRET)) {
-    shadowfax.reasons.push("SHADOWFAX_WEBHOOK_SECRET missing or placeholder");
-  }
-  if ((env.SHADOWFAX_CONTRACT_VERIFIED ?? "").trim() !== "true") {
-    shadowfax.reasons.push("SHADOWFAX_CONTRACT_VERIFIED is not true");
-  }
-  if (nonEmpty(env.SHADOWFAX_BASE_URL)) {
-    const host = validCourierBase(env.SHADOWFAX_BASE_URL);
-    if (!host) {
-      shadowfax.reasons.push("SHADOWFAX_BASE_URL is not a clean https root");
-    } else if (host === SHADOWFAX_STAGING_HOST || host.includes("staging")) {
-      shadowfax.reasons.push("SHADOWFAX_BASE_URL points at the staging host");
-    } else if (host !== SHADOWFAX_LIVE_HOST) {
-      shadowfax.reasons.push(`SHADOWFAX_BASE_URL host is not ${SHADOWFAX_LIVE_HOST}`);
-    } else {
-      shadowfax.host = host;
+  const shadowfax = { provider: "shadowfax", ready: false, disabled: false, reasons: [], host: SHADOWFAX_LIVE_HOST };
+  if (courierExplicitlyDisabled(env, "SHADOWFAX")) {
+    shadowfax.disabled = true;
+  } else {
+    if (!nonEmpty(env.SHADOWFAX_API_KEY) || MOCKLIKE.test(env.SHADOWFAX_API_KEY)) {
+      shadowfax.reasons.push("SHADOWFAX_API_KEY missing or placeholder");
     }
+    if (!nonEmpty(env.SHADOWFAX_CLIENT_CODE) || MOCKLIKE.test(env.SHADOWFAX_CLIENT_CODE)) {
+      shadowfax.reasons.push("SHADOWFAX_CLIENT_CODE missing or placeholder");
+    }
+    if (!nonEmpty(env.SHADOWFAX_WEBHOOK_SECRET) || MOCKLIKE.test(env.SHADOWFAX_WEBHOOK_SECRET)) {
+      shadowfax.reasons.push("SHADOWFAX_WEBHOOK_SECRET missing or placeholder");
+    }
+    if ((env.SHADOWFAX_CONTRACT_VERIFIED ?? "").trim() !== "true") {
+      shadowfax.reasons.push("SHADOWFAX_CONTRACT_VERIFIED is not true");
+    }
+    if (nonEmpty(env.SHADOWFAX_BASE_URL)) {
+      const host = validCourierBase(env.SHADOWFAX_BASE_URL);
+      if (!host) {
+        shadowfax.reasons.push("SHADOWFAX_BASE_URL is not a clean https root");
+      } else if (host === SHADOWFAX_STAGING_HOST || host.includes("staging")) {
+        shadowfax.reasons.push("SHADOWFAX_BASE_URL points at the staging host");
+      } else if (host !== SHADOWFAX_LIVE_HOST) {
+        shadowfax.reasons.push(`SHADOWFAX_BASE_URL host is not ${SHADOWFAX_LIVE_HOST}`);
+      } else {
+        shadowfax.host = host;
+      }
+    }
+    shadowfax.ready = shadowfax.reasons.length === 0;
   }
-  shadowfax.ready = shadowfax.reasons.length === 0;
   return { borzo, shadowfax };
 }
 
@@ -194,15 +231,21 @@ export function evaluateLocalReadiness(root = REPO_ROOT) {
   const partnerEnv = readEnvFile(path.join(root, "burgonomics-partner/.env.production.local"));
 
   const petpoojaProblems = [];
-  if ((serverEnv.PETPOOJA_ENABLED ?? "").trim() !== "true") petpoojaProblems.push("PETPOOJA_ENABLED is not true");
+  if (!petpoojaEnabledValue(serverEnv.PETPOOJA_ENABLED)) {
+    petpoojaProblems.push("PETPOOJA_ENABLED is not enabled (accepts true/1/yes/on, case-insensitive)");
+  }
   for (const name of ["PETPOOJA_APP_KEY", "PETPOOJA_APP_SECRET", "PETPOOJA_ACCESS_TOKEN", "PETPOOJA_WEBHOOK_SECRET"]) {
-    if (!nonEmpty(serverEnv[name])) petpoojaProblems.push(`${name} missing`);
+    const value = String(serverEnv[name] ?? "").trim();
+    if (!value) petpoojaProblems.push(`${name} missing`);
+    else if (MOCKLIKE.test(value)) petpoojaProblems.push(`${name} looks like a placeholder`);
   }
   for (const name of ["PETPOOJA_MENU_URL", "PETPOOJA_ORDER_URL", "PETPOOJA_CANCEL_URL"]) {
     const host = validHttpsHost(serverEnv[name]);
     if (!host) petpoojaProblems.push(`${name} is not a clean https URL`);
     else if (host.includes("execute-api") || host.includes("amazonaws.com")) {
       petpoojaProblems.push(`${name} points at a staging/sandbox host`);
+    } else if (host !== PETPOOJA_LIVE_HOST) {
+      petpoojaProblems.push(`${name} host ${host} is not the documented live host ${PETPOOJA_LIVE_HOST}`);
     }
   }
   if (petpoojaProblems.length === 0) {
@@ -226,31 +269,43 @@ export function evaluateLocalReadiness(root = REPO_ROOT) {
     );
   }
 
-  if ((serverEnv.PETPOOJA_STOCK_PUSH_ENABLED ?? "").trim() !== "true") {
+  // functions/src/config/env.ts reads this with an EXACT string match
+  // (`=== "true"`, no trim, no case folding): "TRUE"/"1"/" true" leave the push
+  // disabled at runtime, so readiness must not demand a URL for them.
+  if (serverEnv.PETPOOJA_STOCK_PUSH_ENABLED !== "true") {
     checks.push(
       makeCheck(
         "petpooja.stock_push",
         "Petpooja",
         "WARN",
-        "PETPOOJA_STOCK_PUSH_ENABLED is not true - inbound POS->app 86ing works, but staff app->POS stock push is disabled by configuration",
+        "PETPOOJA_STOCK_PUSH_ENABLED is not the exact string 'true' - inbound POS->app 86ing works, but staff app->POS stock push is disabled by configuration",
       ),
     );
-  } else if (nonEmpty(serverEnv.PETPOOJA_STOCK_URL) && validHttpsHost(serverEnv.PETPOOJA_STOCK_URL)) {
-    checks.push(makeCheck("petpooja.stock_push", "Petpooja", "PASS", "live stock push configured"));
   } else {
-    checks.push(makeCheck("petpooja.stock_push", "Petpooja", "BLOCK", "stock push enabled without a clean https PETPOOJA_STOCK_URL"));
+    const stockHost = validHttpsHost(serverEnv.PETPOOJA_STOCK_URL);
+    if (!stockHost) {
+      checks.push(makeCheck("petpooja.stock_push", "Petpooja", "BLOCK", "stock push enabled without a clean https PETPOOJA_STOCK_URL"));
+    } else if (stockHost.includes("execute-api") || stockHost.includes("amazonaws.com") || stockHost.includes("staging")) {
+      checks.push(makeCheck("petpooja.stock_push", "Petpooja", "BLOCK", `PETPOOJA_STOCK_URL points at a staging/sandbox host (${stockHost})`));
+    } else {
+      checks.push(makeCheck("petpooja.stock_push", "Petpooja", "PASS", `live stock push configured at ${stockHost}`));
+    }
   }
 
   const couriers = evaluateCourierEnv(serverEnv);
   checks.push(
     couriers.borzo.ready
-      ? makeCheck("borzo.live_ready", "Borzo", "PASS", `live host ${couriers.borzo.host}; API key + webhook secret configured`)
-      : makeCheck("borzo.live_ready", "Borzo", "BLOCK", couriers.borzo.reasons.join("; ")),
+      ? makeCheck("borzo.live_ready", "Borzo", "PASS", `Borzo configured for ${couriers.borzo.host}: API key + webhook secret present (configuration only, not a verified live credential)`)
+      : couriers.borzo.disabled
+        ? makeCheck("borzo.live_ready", "Borzo", "WARN", "BORZO_ENABLED=false - optional courier disabled; skipped live credential checks")
+        : makeCheck("borzo.live_ready", "Borzo", "BLOCK", couriers.borzo.reasons.join("; ")),
   );
   checks.push(
     couriers.shadowfax.ready
       ? makeCheck("shadowfax.live_ready", "Shadowfax", "PASS", `live host ${couriers.shadowfax.host}; key + client code + webhook secret + contract flag configured`)
-      : makeCheck("shadowfax.live_ready", "Shadowfax", "BLOCK", couriers.shadowfax.reasons.join("; ")),
+      : couriers.shadowfax.disabled
+        ? makeCheck("shadowfax.live_ready", "Shadowfax", "WARN", "SHADOWFAX_ENABLED=false - optional courier disabled; skipped live credential checks")
+        : makeCheck("shadowfax.live_ready", "Shadowfax", "BLOCK", couriers.shadowfax.reasons.join("; ")),
   );
   if (couriers.borzo.ready || couriers.shadowfax.ready) {
     const ready = [couriers.borzo.ready ? "Borzo" : null, couriers.shadowfax.ready ? "Shadowfax" : null].filter(Boolean);
@@ -271,13 +326,43 @@ export function evaluateLocalReadiness(root = REPO_ROOT) {
   return { checks, blockers, warnings, ok: blockers === 0 };
 }
 
-function activeBrandOwnerCount(admins) {
-  return (admins || []).filter((d) => d?.data?.active !== false && (d?.data?.role === "brand_owner" || d?.data?.role === "developer")).length;
+/**
+ * An admin is a usable owner only when the SAME uid has an active user
+ * profile: admins/{uid} carries the role, users/{uid} carries the profile
+ * state. Counting unrelated active users let a role row with no profile (or a
+ * deactivated one) pass.
+ */
+function activeBrandOwnerCount(admins, users) {
+  const usersById = new Map();
+  for (const user of users || []) {
+    if (user?.id !== undefined && user?.id !== null) usersById.set(String(user.id), user);
+  }
+  return (admins || []).filter((admin) => {
+    const data = admin?.data || {};
+    if (data.active === false) return false;
+    if (data.role !== "brand_owner" && data.role !== "developer") return false;
+    const profile = admin?.id !== undefined && admin?.id !== null ? usersById.get(String(admin.id)) : undefined;
+    return profile?.data?.active === true;
+  }).length;
 }
 
+/**
+ * Newest REAL sync row for hl-road out of whatever the reader returned.
+ * Other stores' rows and simulated (`simulated: true`) rows are ignored, so an
+ * interleaved global collection (or a mock-mode row) can never become
+ * "latest". The live reader below already scopes the query; this is the pure
+ * safety net for the evaluator.
+ */
 function latestSyncLog(syncLogs) {
-  const sorted = [...(syncLogs || [])].sort((a, b) => String(b?.data?.createdAt || "").localeCompare(String(a?.data?.createdAt || "")));
-  return sorted[0] || null;
+  const rows = Array.isArray(syncLogs) ? syncLogs : [];
+  const eligible = rows.filter((row) => {
+    const data = row?.data || {};
+    if (String(data.storeId ?? "") !== HL_BRANCH_ID) return false;
+    if (data.simulated === true) return false;
+    return true;
+  });
+  const sorted = [...eligible].sort((a, b) => String(b?.data?.createdAt || "").localeCompare(String(a?.data?.createdAt || "")));
+  return { row: sorted[0] || null, ignored: rows.length - eligible.length };
 }
 
 /**
@@ -359,13 +444,16 @@ export function evaluateFirestoreReadiness(snapshot) {
     checks.push(makeCheck("firestore.admin_mirror", "HL Road data", "WARN", mirrorWarnings.join("; ")));
   }
 
-  // Pricing / threshold
+  // Pricing / threshold. A missing/non-numeric gstRate is NaN, and every
+  // `Math.abs(NaN) > x` comparison is false - so it must be rejected with an
+  // explicit Number.isFinite check, not just a delta comparison.
   const pricingProblems = [];
   const pricing = store?.pricing;
   if (!pricing) pricingProblems.push("stores/str_001.pricing missing");
   else {
-    if (Math.abs(Number(pricing.gstRate) - HL_EXPECTED_GST_RATE) > 0.0001) {
-      pricingProblems.push(`store gstRate is ${pricing.gstRate}, expected ${HL_EXPECTED_GST_RATE}`);
+    const storeGst = Number(pricing.gstRate);
+    if (!Number.isFinite(storeGst) || Math.abs(storeGst - HL_EXPECTED_GST_RATE) > 0.0001) {
+      pricingProblems.push(`store gstRate is ${String(pricing.gstRate)}, expected ${HL_EXPECTED_GST_RATE}`);
     }
     if (Number(pricing.freeDeliveryThreshold) !== HL_FREE_DELIVERY_THRESHOLD_RUPEES) {
       pricingProblems.push(`store freeDeliveryThreshold is ${pricing.freeDeliveryThreshold}, expected ${HL_FREE_DELIVERY_THRESHOLD_RUPEES}`);
@@ -374,8 +462,9 @@ export function evaluateFirestoreReadiness(snapshot) {
   if (Number(appPricing?.freeDeliveryThreshold) !== HL_FREE_DELIVERY_THRESHOLD_RUPEES) {
     pricingProblems.push(`app_settings/pricing freeDeliveryThreshold is ${appPricing?.freeDeliveryThreshold}, expected ${HL_FREE_DELIVERY_THRESHOLD_RUPEES}`);
   }
-  if (appPricing?.gstRate !== undefined && Math.abs(Number(appPricing.gstRate) - HL_EXPECTED_GST_RATE) > 0.0001) {
-    pricingProblems.push(`app_settings/pricing gstRate is ${appPricing?.gstRate}, expected ${HL_EXPECTED_GST_RATE}`);
+  const appGst = Number(appPricing?.gstRate);
+  if (!Number.isFinite(appGst) || Math.abs(appGst - HL_EXPECTED_GST_RATE) > 0.0001) {
+    pricingProblems.push(`app_settings/pricing gstRate is ${String(appPricing?.gstRate)}, expected ${HL_EXPECTED_GST_RATE}`);
   }
   checks.push(
     pricingProblems.length === 0
@@ -383,25 +472,29 @@ export function evaluateFirestoreReadiness(snapshot) {
       : makeCheck("firestore.storefront_pricing", "HL Road data", "BLOCK", pricingProblems.join("; ")),
   );
 
-  // Branch secret binding
+  // Branch secret binding. Stored ids may be numbers (ops wrote numeric
+  // restaurant ids), so compare the same normalised form every runtime reader
+  // uses (normalizeOutletBindingValue) instead of the raw value.
+  const secretStoreId = normalizeBindingValue(secret?.petpoojaStoreId);
+  const secretRestId = normalizeBindingValue(secret?.petpoojaRestId);
   if (!secret) {
     checks.push(makeCheck("firestore.branch_secret", "HL Road data", "BLOCK", "branch_secrets/hl-road missing"));
-  } else if (secret.petpoojaStoreId !== HL_PETPOOJA_STORE_ID) {
+  } else if (secretStoreId !== HL_PETPOOJA_STORE_ID) {
     checks.push(
       makeCheck(
         "firestore.branch_secret",
         "HL Road data",
         "BLOCK",
-        `branch_secrets.petpoojaStoreId is ${String(secret.petpoojaStoreId)}, expected ${HL_PETPOOJA_STORE_ID} (outbound KOT/menu source)`,
+        `branch_secrets.petpoojaStoreId is ${secretStoreId || "(empty)"}, expected ${HL_PETPOOJA_STORE_ID} (outbound KOT/menu source)`,
       ),
     );
-  } else if (secret.petpoojaRestId !== HL_PETPOOJA_ALIAS) {
+  } else if (secretRestId !== HL_PETPOOJA_ALIAS) {
     checks.push(
       makeCheck(
         "firestore.branch_secret",
         "HL Road data",
         "WARN",
-        `petpoojaStoreId=${HL_PETPOOJA_STORE_ID} is correct; numeric alias petpoojaRestId is ${String(secret.petpoojaRestId)}, expected ${HL_PETPOOJA_ALIAS} for reverse lookups`,
+        `petpoojaStoreId=${HL_PETPOOJA_STORE_ID} is correct; numeric alias petpoojaRestId is ${secretRestId || "(empty)"}, expected ${HL_PETPOOJA_ALIAS} for reverse lookups`,
       ),
     );
   } else {
@@ -423,9 +516,9 @@ export function evaluateFirestoreReadiness(snapshot) {
   if (missingItemId > 0) productProblems.push(`${missingItemId} product(s) lack petpoojaItemId`);
   const notExclusive = posProducts.filter((p) => p?.petpoojaTaxInclusive !== false).length;
   if (notExclusive > 0) productProblems.push(`${notExclusive} product(s) are not flagged petpoojaTaxInclusive=false`);
-  if (branch?.petpoojaItemCount !== undefined && Number(branch.petpoojaItemCount) !== posProducts.length) {
-    productProblems.push(`branch.petpoojaItemCount=${branch.petpoojaItemCount} but ${posProducts.length} POS products found`);
-  }
+  // branch.petpoojaItemCount is a monotonic high-water mark maintained by the
+  // POS sync, not a live count: it is deliberately NOT compared with the
+  // products that currently resolve (deleted/merged items keep the mark high).
   if (Number(s.numericRestProductCount || 0) > 0) {
     productProblems.push(`${s.numericRestProductCount} product(s) still carry stale restId ${HL_PETPOOJA_ALIAS}`);
   }
@@ -442,11 +535,17 @@ export function evaluateFirestoreReadiness(snapshot) {
       : makeCheck("firestore.pos_products", "HL Road data", "BLOCK", productProblems.join("; ")),
   );
 
-  // Latest menu sync log
-  const sync = latestSyncLog(s.syncLogs);
+  // Latest menu sync log (scoped to hl-road by the live reader; the pure
+  // selector ignores other stores' and simulated rows).
+  const { row: sync, ignored: ignoredSyncRows } = latestSyncLog(s.syncLogs);
   const syncProblems = [];
-  if (!sync) syncProblems.push("no petpooja_sync_logs row found");
-  else {
+  if (!sync) {
+    syncProblems.push(
+      ignoredSyncRows > 0
+        ? `no real hl-road petpooja_sync_logs row found (ignored ${ignoredSyncRows} row(s) from other stores or simulated)`
+        : "no petpooja_sync_logs row found for hl-road",
+    );
+  } else {
     const d = sync.data || {};
     if (d.status !== "COMPLETED") syncProblems.push(`latest sync status is ${String(d.status)}`);
     if (d.error) syncProblems.push("latest sync carries an error");
@@ -476,13 +575,17 @@ export function evaluateFirestoreReadiness(snapshot) {
       : makeCheck("firestore.vendor_callbacks", "HL Road data", "WARN", "no successful Petpooja callback audit rows observed yet; confirm vendor webhook registration"),
   );
 
-  // Staff access
-  const owners = activeBrandOwnerCount(s.admins);
-  const activeUsers = (s.users || []).filter((u) => u?.data?.active === true).length;
+  // Staff access: admins/{uid} role rows joined to users/{uid} profiles.
+  const owners = activeBrandOwnerCount(s.admins, s.users);
   checks.push(
-    owners > 0 && activeUsers > 0
-      ? makeCheck("firestore.staff_access", "HL Road data", "PASS", `${owners} active brand owner(s), ${activeUsers} active user profile(s)`)
-      : makeCheck("firestore.staff_access", "HL Road data", "BLOCK", `expected an active brand owner + active user; found ${owners} owner(s), ${activeUsers} active user(s)`),
+    owners > 0
+      ? makeCheck("firestore.staff_access", "HL Road data", "PASS", `${owners} active brand owner/developer(s) with an active users/{uid} profile`)
+      : makeCheck(
+          "firestore.staff_access",
+          "HL Road data",
+          "BLOCK",
+          "expected at least one active brand_owner/developer admin whose users/{uid}.active is true; none found",
+        ),
   );
 
   // Pickup pin consistency (advisory)
@@ -563,12 +666,20 @@ export function evaluateEndpointSnapshot(snapshot) {
       : makeCheck("live.checkout_config", "Production API", "BLOCK", `GET /stores/str_001/checkout-config invalid: ${cfgProblems.join("; ")}`),
   );
 
+  // Same facts scripts/verify-live-hosting.mjs asserts on the real terms page:
+  // a non-empty body that states prices EXCLUDE GST and that GST is added at
+  // checkout, with no stale markers. An HTTP 200 with an empty body is not
+  // "fresh" - it proves nothing.
   const legal = snapshot?.legalTerms;
-  const legalText = String(legal?.text ?? legal?.body ?? "");
+  const legalText = String(legal?.text ?? legal?.body ?? "").trim();
   const stale = STALE_LEGAL_MARKERS.filter((re) => re.test(legalText));
+  const statesGstExclusive = /exclude[sd]?\s+GST/i.test(legalText);
+  const statesAddedAtCheckout = /added\s+at\s+checkout/i.test(legalText);
   if (legal?.status !== 200) {
     checks.push(makeCheck("live.hosting_legal", "Production Hosting", "BLOCK", `GET /legal/terms failed (HTTP ${legal?.status ?? "error"})`));
-  } else if (stale.length > 0 || (legalText && !/exclude[sd]?\s+GST/i.test(legalText))) {
+  } else if (!legalText) {
+    checks.push(makeCheck("live.hosting_legal", "Production Hosting", "BLOCK", "GET /legal/terms returned HTTP 200 with an empty body"));
+  } else if (stale.length > 0) {
     checks.push(
       makeCheck(
         "live.hosting_legal",
@@ -577,8 +688,21 @@ export function evaluateEndpointSnapshot(snapshot) {
         "live /legal/terms still serves stale legal content; production hosting redeploy is pending owner APPLE_TEAM_ID + live Customer Razorpay/deploy credentials",
       ),
     );
+  } else if (!statesGstExclusive || !statesAddedAtCheckout) {
+    const missing = [
+      statesGstExclusive ? null : "prices exclude GST",
+      statesAddedAtCheckout ? null : "GST is added at checkout",
+    ].filter(Boolean);
+    checks.push(
+      makeCheck(
+        "live.hosting_legal",
+        "Production Hosting",
+        "BLOCK",
+        `live /legal/terms does not state: ${missing.join(" and ")} (GST-exclusive pricing at checkout is required)`,
+      ),
+    );
   } else {
-    checks.push(makeCheck("live.hosting_legal", "Production Hosting", "PASS", "live /legal/terms has no stale legal markers and states GST-exclusive pricing"));
+    checks.push(makeCheck("live.hosting_legal", "Production Hosting", "PASS", "live /legal/terms has no stale legal markers and states GST-exclusive pricing added at checkout"));
   }
 
   const blockers = checks.filter((c) => c.status === "BLOCK").length;
@@ -594,10 +718,18 @@ function firestoreDecode(value) {
   if (!value || typeof value !== "object") return undefined;
   if ("stringValue" in value) return value.stringValue;
   if ("booleanValue" in value) return value.booleanValue;
-  if ("integerValue" in value) return Number(value.integerValue);
+  if ("integerValue" in value) {
+    // Firestore integers are int64 strings: a value beyond Number.MAX_SAFE_INTEGER
+    // would silently lose precision, so keep the exact string then.
+    const raw = String(value.integerValue);
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) ? parsed : raw;
+  }
   if ("doubleValue" in value) return Number(value.doubleValue);
   if ("timestampValue" in value) return value.timestampValue;
   if ("nullValue" in value) return null;
+  if ("referenceValue" in value) return value.referenceValue;
+  if ("bytesValue" in value) return value.bytesValue;
   if ("geoPointValue" in value) return { lat: value.geoPointValue.latitude, lng: value.geoPointValue.longitude };
   if ("mapValue" in value) return firestoreDecodeFields(value.mapValue?.fields || {});
   if ("arrayValue" in value) return (value.arrayValue.values || []).map(firestoreDecode);
@@ -689,6 +821,27 @@ async function readRestProducts(base, token, restId) {
   return rows.map((row) => row.data);
 }
 
+/**
+ * Newest sync log FOR THIS BRANCH only: the collection is global (every store
+ * writes to petpooja_sync_logs), so listing it and sorting in memory let a
+ * busier store's newer row shadow hl-road's real latest. Server-side where +
+ * orderBy + limit(1) mirrors functions/src/modules/petpooja/status.ts.
+ */
+async function readLatestSyncLog(base, token) {
+  return firestoreQuery(base, token, {
+    from: [{ collectionId: "petpooja_sync_logs" }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: "storeId" },
+        op: "EQUAL",
+        value: { stringValue: HL_BRANCH_ID },
+      },
+    },
+    orderBy: [{ field: { fieldPath: "createdAt" }, direction: "DESCENDING" }],
+    limit: 1,
+  });
+}
+
 export async function readProductionSnapshot() {
   const token = accessTokenFromEnvironment();
   const base = firestoreBase(PRODUCTION_PROJECT);
@@ -705,7 +858,7 @@ export async function readProductionSnapshot() {
     readRestProducts(base, token, HL_PETPOOJA_STORE_ID),
     readRestProducts(base, token, HL_PETPOOJA_ALIAS),
     readRestProducts(base, token, HL_LEGACY_REST_ID),
-    firestoreList(base, token, "petpooja_sync_logs", 50),
+    readLatestSyncLog(base, token),
     firestoreList(base, token, "pos_webhook_audits", 100),
     firestoreList(base, token, "admins", 100),
     firestoreList(base, token, "users", 100),
@@ -768,7 +921,8 @@ async function main() {
   const unknown = args.filter((arg) => arg !== "--live" && arg !== "--json");
   if (unknown.length > 0) {
     console.error("Usage: node scripts/release/hl-road-readiness.mjs [--live] [--json]");
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
   const live = args.includes("--live");
   const json = args.includes("--json");
@@ -811,19 +965,26 @@ async function main() {
       console.log("\nLive Firestore + production API checks skipped (pass --live).");
     }
     const all = [local, firestore, endpoints].filter(Boolean).flatMap((part) => part.checks);
-    const blockers = all.filter((c) => c.status === "BLOCK").length + (liveError ? 1 : 0);
+    const blockChecks = all.filter((c) => c.status === "BLOCK").length;
     const warnings = all.filter((c) => c.status === "WARN").length;
-    console.log(`\nSummary: ${all.length - blockers - warnings} passed, ${warnings} warning(s), ${blockers} blocker(s) - ${blockers === 0 ? "READY" : "NOT READY"}`);
+    // One counter for the summary and the exit code: a live read error is an
+    // extra blocker that has no check object of its own.
+    const blockers = blockChecks + (liveError ? 1 : 0);
+    console.log(`\nSummary: ${all.length - blockChecks - warnings} passed, ${warnings} warning(s), ${blockers} blocker(s) - ${blockers === 0 ? "READY" : "NOT READY"}`);
   }
 
   const blockers = local.blockers + (firestore?.blockers || 0) + (endpoints?.blockers || 0) + (liveError ? 1 : 0);
-  process.exit(blockers === 0 ? 0 : 1);
+  // Set the code and return instead of process.exit(): an exit can truncate
+  // buffered stdout (the --json document) on some platforms.
+  process.exitCode = blockers === 0 ? 0 : 1;
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+// Same main-module guard shape as release/check-release-secrets.mjs: comparing
+// the resolved paths broke under symlinks/case differences on Windows.
+const isMain = process.argv[1]?.endsWith("hl-road-readiness.mjs") ?? false;
 if (isMain) {
   main().catch((error) => {
     console.error(`::error:: HL Road readiness failed: ${error?.message || String(error)}`);
-    process.exit(2);
+    process.exitCode = 2;
   });
 }

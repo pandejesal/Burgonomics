@@ -9,16 +9,16 @@
 | Area | State | Evidence / note |
 |---|---|---|
 | Production API | Petpooja-only `api` healthy | `GET /api/health` HTTP 200; only `api` function deployed, so no scheduler jobs exist yet. |
-| Petpooja credentials | Live outbound keys + production endpoints configured | `PETPOOJA_ENABLED=true`, key/secret/token/webhook secret present; endpoints on `pponlineordercb.petpooja.com`; `BORZO_ENABLED=false`, `SHADOWFAX_ENABLED=false`, `PETPOOJA_ONLY=true`. |
+| Petpooja credentials | Live outbound keys + production endpoints configured | `PETPOOJA_ENABLED=true`, key/secret/token/webhook secret present; endpoints on `pponlineordercb.petpooja.com`; `BORZO_ENABLED=true` (production profile, 2026-12-21), `SHADOWFAX_ENABLED=false`, `PETPOOJA_ONLY=true`. |
 | HL Road binding | Corrected and verified | `branch_secrets/hl-road.petpoojaStoreId=dzk8i3gy` (outbound source); numeric alias `petpoojaRestId=135148` retained for reverse lookups. |
 | Storefront link | Corrected and verified | `stores/str_001` + `admin_stores_private/str_001` -> `hl-road` / `dzk8i3gy`; `isOpen=true`, delivery supported, phone `+917878182109` on branch/store. |
 | Menu catalogue | 47 POS-mapped items under `dzk8i3gy` | All 47 carry `petpoojaItemId` and `petpoojaTaxInclusive=false`; 44 in stock; 56 legacy `rest_navrangpura` products remain untouched but are excluded from storefront scope. |
 | Menu sync | Live sync completed | 2026-12-21 `petpooja_sync_logs`: `COMPLETED`, `updated:47`, `deleted:0`, `catalogueReady:true`, no error. |
 | Pricing | Aligned | Store `gstRate=0.05`, `freeDeliveryThreshold=300`, `app_settings/pricing.freeDeliveryThreshold=300`; branch Petpooja CGST 2.5% + SGST 2.5% = 5%. |
 | Vendor callbacks | Traffic observed | Production `pos_webhook_audits` has successful Petpooja callbacks; 27 successful rows seen in the readiness scan. |
-| Borzo | TEST-host quote path verified; production NOT configured | Read-only quote probe against `robotapitest-in.borzodelivery.com` passed (no booking created). Production env has `BORZO_ENABLED=false` and no production API key/webhook secret. |
-| Shadowfax | Fail-closed; NOT configured | `SHADOWFAX_ENABLED=false`, no production credentials, `SHADOWFAX_CONTRACT_VERIFIED=false`; contract + vendor packet unconfirmed. |
-| Razorpay / full rollout | Blocked | `RAZORPAY_KEY_ID`/`KEY_SECRET` empty and customer `VITE_RAZORPAY_KEY_ID` empty; `PETPOOJA_ONLY=true`; full rollout guard also blocks on the per-outlet FSSAI release fact. |
+| Borzo | Production profile configured 2026-12-21; wallet/callback enablement pending | `BORZO_ENABLED=true`, a production `BORZO_API_KEY` and `BORZO_WEBHOOK_SECRET` are set in `functions/.env.burgonomics-prod` (values never printed), `BORZO_BASE_URL` is absent so the production default `https://robot-in.borzodelivery.com` applies. The production token answered `GET /client` HTTP 200 (`allowed_payment_methods: balance,bank_card`), and a read-only production quote from HL Road (23.0371,72.5484) to the Burgonomics office (A-802, Unicus Shyamal, Shyamal Cross Road, Satellite, Ahmedabad 380015; approx 23.0265,72.5230) returned HTTP 200 `is_successful:true`, `order_price` 69.49 with only the expected contact-phone-required warnings. The cabinet callback URL is set to the production `/api/dispatch/webhooks/borzo` and a callback token is configured. Still pending: the cabinet wallet shows ₹0 (a self-serve top-up path exists under the header balance → Add balance: Pay Online via Razorpay, Pay via PayTM or Invoice; the Razorpay top-up opens with Amount 500.00, but no payment was completed) and `GET /api/business/1.8/bank-cards` returned 0 bound cards (read-only); Payments & bills asks for a GST number for invoices; saving company requisites previously failed on missing bank/IFSC/branch; Borzo has not confirmed company billing/wallet funding, order/delivery callback enablement, or IP whitelist. A follow-up was sent to api.in@borzodelivery.com at 4:19 PM on 2026-12-21; no reply yet. |
+| Shadowfax | Request submitted 2026-12-21; fail-closed; NOT contracted | `SHADOWFAX_ENABLED=false`, no production credentials, `SHADOWFAX_CONTRACT_VERIFIED=false`. The Hyperlocal "Get in touch" form was submitted with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat, Ahmedabad, city list, token/client_code/callback request, static egress 34.180.60.7) and a follow-up email referencing ticket #VJSF-1005282 went to hello@shadowfax.in, website.queries@shadowfax.in and support@shadowfax.in. The vendor has only auto-acknowledged; no human reply, contract, token, client_code or callback secret exists yet. |
+| Razorpay / full rollout | Blocked | `RAZORPAY_KEY_ID`/`KEY_SECRET` empty and customer `VITE_RAZORPAY_KEY_ID` empty; the existing account is in Test Mode with onboarding 10% complete, now blocked at "Upload your Business PAN": a real firm PAN card image/PDF is required after the GST REG-06 certificate PDF was rejected by the OCR ("Provided image is not clear please re-upload clear image"), and KYC/bank/current-account documents are still incomplete; `PETPOOJA_ONLY=true`; full rollout guard also blocks on the per-outlet FSSAI release fact. |
 | Hosting | Stale legal content; blocked | `https://burgonomics.web.app/legal/terms` still serves stale legal content as of 2026-12-21; redeploy needs owner `APPLE_TEAM_ID` + deploy credentials. |
 | Staff access | Ready | 1 active `brand_owner` in `admins` and 1 active `users` profile. |
 | Pin advisory | Confirm on site | Storefront pin and courier pickup pin differ by about 0.72 km; verify the real shop GPS on `branches/hl-road.coordinates` before a live rider booking. |
@@ -38,6 +38,7 @@ Set secret values only in the named gitignored env files or provider dashboard �
 
 ### 2.1 Live Razorpay keys (blocks full backend + Customer production build)
 
+- Account onboarding state 2026-12-21: the existing account is in Test Mode, 10% complete. Website `https://burgonomics.web.app`, channels (Website/Android App/iOS App) and business type (Registered / Partnership) are entered. It is blocked at "Upload your Business PAN": the firm GST REG-06 certificate PDF (PANCHTATVA FOODS, GSTIN 24ABHFP6677N1ZG) was attempted in the Business PAN OCR slot and rejected with "Provided image is not clear please re-upload clear image", so the owner must supply the actual firm PAN card image/PDF. No substitute document was made, and the uploaded temporary copy is not stored in this repository. KYC, bank and current-account documents remain incomplete.
 - `functions/.env.burgonomics-prod`: `RAZORPAY_KEY_ID=rzp_live_...`, `RAZORPAY_KEY_SECRET=...` (the webhook secret is already set; confirm it matches the live Razorpay webhook).
 - `burgonomics-foundation-core/.env.production.local`: `VITE_RAZORPAY_KEY_ID=rzp_live_...` (must equal the server key id).
 - Update GitHub production/mobile build secret `MOBILE_PRODUCTION_ENV` with the same publishable key for CI builds.
@@ -48,24 +49,28 @@ Set secret values only in the named gitignored env files or provider dashboard �
 
 - Supply the real 14-digit licence number for HL Road (and every other live outlet) through owner handover; follow `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.2 and `client-handover/OWNER_INFO_NEEDED.md` A1.
 - Do not put a guessed or placeholder number in code. After the real fact is recorded, run the customer legal gates and regenerate legal HTML before rebuilding/redeploying.
+- The owner has deferred this input for now. It remains the release-blocking legal fact: do not change the FSSAI gate or the legal facts, and the release guard stays in place until the real licence is recorded.
 
-### 2.3 Borzo production credentials + callback (blocks automated delivery)
+### 2.3 Borzo production credentials + callback (configured 2026-12-21; wallet/callback enablement pending)
 
-Add to `functions/.env.burgonomics-prod` (names only here):
+Configured in `functions/.env.burgonomics-prod` on 2026-12-21 (names only here; values never printed):
 
 - `BORZO_ENABLED=true`
 - `BORZO_API_KEY=<production token>` (never the test token from `functions/.env`)
 - `BORZO_WEBHOOK_SECRET=<Callback Secret Key>`
-- Optional `BORZO_CUSTOMER_ID=<production customer id>`; `BORZO_BASE_URL` should stay unset (production default `https://robot-in.borzodelivery.com`) or be that live host. Never use `robotapitest-in.borzodelivery.com` in production.
-- Register the callback after the full API deploy: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`.
-- The production boot refuses an enabled keyed Borzo without `BORZO_WEBHOOK_SECRET`; delivery checkout fails closed without a serviceable quote.
+- `BORZO_BASE_URL` is unset, so the production default `https://robot-in.borzodelivery.com` applies; set it only to that live host. Never use `robotapitest-in.borzodelivery.com` in production.
+- The cabinet callback URL is `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo` with a generated callback token. It is configured in the Borzo cabinet, but Borzo has not confirmed order/delivery callback enablement yet.
+- Verified read-only: `GET /client` HTTP 200 (`allowed_payment_methods: balance,bank_card`); a production quote from HL Road (23.0371,72.5484) to the Burgonomics office (approx 23.0265,72.5230) returned HTTP 200 `is_successful:true`, `order_price` 69.49, with only the expected contact-phone-required warnings. No booking was created.
+- Still pending before automated delivery can be trusted: the cabinet wallet shows ₹0. A self-serve top-up path exists (header balance → Add balance → Pay Online via Razorpay / Pay via PayTM / Invoice; the Razorpay top-up opens with Amount 500.00), but it needs owner payment and none was completed. `GET /api/business/1.8/bank-cards` returned 0 bound cards (read-only). Payments & bills asks for a GST number for invoices; saving company requisites previously failed on missing bank/IFSC/branch; company billing/wallet funding, order/delivery callback enablement and IP whitelist are unconfirmed. A follow-up was sent to api.in@borzodelivery.com at 4:19 PM on 2026-12-21 with no reply yet.
+- These values sit in the production profile only. The production API is still the Petpooja-only `api` and `PETPOOJA_ONLY=true`, so dispatch/webhook routes remain blocked until the full rollout. The production boot refuses an enabled keyed Borzo without `BORZO_WEBHOOK_SECRET`; delivery checkout fails closed without a serviceable quote.
 
 ### 2.4 Shadowfax contract + credentials + callback (second provider; fail-closed)
 
+- Requested 2026-12-21: the Hyperlocal "Get in touch" form was submitted with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat, Ahmedabad, city list, token/client_code/callback request, static egress 34.180.60.7) and a follow-up email was sent to hello@shadowfax.in, website.queries@shadowfax.in and support@shadowfax.in referencing ticket #VJSF-1005282. The vendor has only auto-acknowledged; no human reply, contract, token, client_code or callback secret has arrived yet.
 - Obtain the vendor's official API contract packet and confirm the live payload shape/timestamp field per status (see the exact vendor questions in `PRODUCTION_HANDOFF.md` §4).
 - Only after human verification, add `SHADOWFAX_ENABLED=true`, `SHADOWFAX_API_KEY`, `SHADOWFAX_CLIENT_CODE`, `SHADOWFAX_WEBHOOK_SECRET`, and set `SHADOWFAX_CONTRACT_VERIFIED=true` (conditional on the verified contract; keys alone are never enough). Leave `SHADOWFAX_BASE_URL` unset (live default `https://api.shadowfax.in`) or set that exact host — never the staging host.
 - Register the callback after the full API deploy: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`.
-- Until then Shadowfax stays excluded from the fan-out; Borzo can still carry the delivery if its production credentials are ready.
+- Until then Shadowfax stays excluded from the fan-out; Borzo can still carry the delivery once its wallet/callback items above are confirmed.
 
 ### 2.5 Hosting / app deploy prerequisites
 
@@ -122,17 +127,17 @@ Do this only after the rollout, apps, and provider keys are live. Use a small re
    - Trigger/receive a menu-sync webhook or manual live sync; verify `petpooja_sync_logs` remains `COMPLETED`, `deleted:0`, `catalogueReady:true`.
 
 3. **Real order + payment + KOT**
-   - In the Customer app, sign in with a real staff/customer test identity, place a small delivery order to a real drop pin inside the 7 km zone (use a staff-controlled nearby address; never use a customer's private address).
+   - In the Customer app, sign in with a real staff/customer test identity, place a small delivery order to a real drop pin inside the 7 km zone (use a staff-controlled nearby address; never use a customer's private address). The Burgonomics office (A-802, Unicus Shyamal, Shyamal Cross Road, Satellite, Ahmedabad 380015; approx 23.0265,72.5230) is a suitable staff-controlled drop pin and is also the firm's GST registered principal place of business.
    - Pay via live Razorpay Checkout. Verify payment capture in Firestore/Razorpay and the order appears in Partner KDS with the server-priced exclusive-GST total.
    - Verify the KOT reaches the HL Road Petpooja terminal and physically prints/cooks the ticket with correct item ids, add-ons/variations, `tax_inclusive:false`, CGST/SGST and packaging fields. If `save_order` does not persist/create the ticket, stop and report the exact payload/response; do not claim KOT verified.
    - Mark the order accepted/preparing/ready in Petpooja and verify status callbacks update the Partner/Customer order timeline; check `pos_webhook_audits` for the resulting rows.
 
-4. **Delivery dispatch (Borzo live; Shadowfax if enabled)**
+4. **Delivery dispatch (Borzo once the full rollout and wallet/callback are ready; Shadowfax if enabled)**
    - In Partner order detail, request a fresh delivery quote; confirm a serviceable provider (Borzo, or Shadowfax once verified) with an unexpired fare/ETA and pickup pin from `branches/hl-road`.
    - Book the courier only after owner/manager approval; verify provider booking id, rider details/tracking URL, and that callbacks move the order through dispatched/in-transit/delivered. Confirm the delivery OTP handover flow.
    - Record fare, provider order id, callback timestamps and any fare-confirm prompt; never bypass the server fare-confirm gate.
    - If the provider is unavailable or fails before booking, verify the order parks or offers rebook/in-house according to the server response; do not manually edit order state to fake success.
-   - Test in-house fallback separately with a real staff rider: use Partner manual dispatch (`POST /orders/manualDispatch`, `dispatchType: manual_branch_terminal`, `deliveryStatus: dispatched`) and verify Customer tracking shows a staff rider, never customer pickup/takeaway.
+   - Test in-house fallback separately with a real staff rider: the Partner UI in-house control is currently unreachable because `burgonomics-partner/src/pages/DeliveryQueuePage.tsx` hard-codes `const INHOUSE_RIDERS_ENABLED = false` (around line 136); an owner decision plus a code change is required before the in-house UI can be used. Until then `POST /orders/manualDispatch` (`dispatchType: manual_branch_terminal`, `deliveryStatus: dispatched`) via API tooling is the only path, and Customer tracking must show a staff rider, never customer pickup/takeaway.
    - Cancellation/refund telemetry: test only if owner approves any cancellation fees/real refund; otherwise record as not exercised on the day.
 
 5. **Evidence and close-out**

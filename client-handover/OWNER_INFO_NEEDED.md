@@ -11,13 +11,15 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 
 > **HL Road readiness (2026-12-21):** Petpooja live production keys/endpoints,
 > the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
-> `135148`), the 47 POS-mapped products and a live menu sync are verified. The
-> two-day HL Road real-branch test is still blocked on **live Razorpay keys**
-> (E2), the **real per-outlet FSSAI licence** (A1), and **production Borzo +
-> Shadowfax credentials/contract** (E8). Hosting/app redeploy still needs the
-> production `APPLE_TEAM_ID` and deploy secrets. Full steps and safety gates:
-> `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`; check live state with
-> `node scripts/release/hl-road-readiness.mjs --live`.
+> `135148`), the 47 POS-mapped products and a live menu sync are verified.
+> Borzo production credentials and the callback are configured (read-only quote
+> verified; wallet/callback enablement still pending), and the Shadowfax
+> Hyperlocal request was submitted. The two-day HL Road real-branch test is
+> still blocked on **live Razorpay keys** (E2), the **real per-outlet FSSAI
+> licence** (A1), and **Shadowfax contract/credentials** (E8). Hosting/app
+> redeploy still needs the production `APPLE_TEAM_ID` and deploy secrets. Full
+> steps and safety gates: `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`; check
+> live state with `node scripts/release/hl-road-readiness.mjs --live`.
 
 ---
 
@@ -47,6 +49,9 @@ One real 14-digit licence number **per live outlet**, not per brand. The app's
 `fssaiLicense` constant still holds the masked `1072XXXXXXXXXX` value, so the
 release gate blocks and the Terms page omits the row until supplied.
 `src/core/constants/app.ts` (`fssaiLicense`), `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.2.
+The owner has deferred this input for now; it remains the release-blocking
+legal fact, and the release guard stays unchanged until the real licence is
+recorded.
 
 HL Road (Navrangpura): ___ | other live outlets: ___
 
@@ -117,6 +122,15 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   Functions host, `https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
   (there is no static-function proxy path). The full rollout is refused until
   the live keys exist; `PETPOOJA_ONLY=true` stays until then.
+  Account status 2026-12-21: the existing account is in Test Mode with
+  onboarding 10% complete; the website `https://burgonomics.web.app`, channels
+  (Website/Android App/iOS App) and business type (Registered / Partnership)
+  are entered, and onboarding is blocked at "Upload your Business PAN". The firm
+  GST REG-06 certificate PDF was attempted in the PAN OCR slot and rejected
+  ("Provided image is not clear please re-upload clear image"), so the owner must
+  supply the actual firm PAN card image/PDF; no substitute document was made and
+  the uploaded temporary copy is not stored in this repository. KYC, bank and
+  current-account documents remain incomplete.
   `.env.example`
   Done: ___
 - [ ] **E3. Petpooja merchant keys [LIVE BRIDGE CONFIGURED; SITE VERIFICATION OPEN]**
@@ -156,24 +170,41 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   branch operators as needed).
   `functions/.env.example`
   Done: ___
-- [ ] **E8. Borzo & Shadowfax live delivery [STILL BLOCKED]** — set in
+- [ ] **E8. Borzo & Shadowfax live delivery [BORZO PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET/CALLBACK PENDING; SHADOWFAX REQUESTED]** — set in
   `functions/.env.burgonomics-prod` (values never in chat/docs):
-  - **Borzo:** `BORZO_ENABLED=true`, `BORZO_API_KEY` (production token),
-    `BORZO_WEBHOOK_SECRET` (Callback Secret Key); optional `BORZO_CUSTOMER_ID`
-    and `BORZO_BASE_URL=https://robot-in.borzodelivery.com` (unset defaults to
-    the live host; never use the TEST host here). Register the callback
+  - **Borzo:** `BORZO_ENABLED=true`, a production `BORZO_API_KEY` and
+    `BORZO_WEBHOOK_SECRET` are configured (values never printed); `BORZO_BASE_URL`
+    is unset, so the live host `https://robot-in.borzodelivery.com` applies
+    (never use the TEST host here). The callback
     `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
-    after the full API deploy. The test token already passed a read-only quote
-    probe; production credentials are still absent and `BORZO_ENABLED=false`.
-  - **Shadowfax:** provide the official contract/API packet + one confirmed live
-    payload per status, then set `SHADOWFAX_ENABLED=true`, `SHADOWFAX_API_KEY`,
+    and a callback token are set in the Borzo cabinet. Verified read-only
+    2026-12-21: `GET /client` HTTP 200 and a production quote (HL Road to the
+    Burgonomics office) HTTP 200 `is_successful:true`, `order_price` 69.49, no
+    booking created. Still pending: the cabinet wallet shows ₹0 (a self-serve
+    top-up path exists via the header balance → Add balance with Razorpay,
+    PayTM or Invoice, but no payment was completed) and 0 bank cards are bound
+    (`GET /api/business/1.8/bank-cards`, read-only); Payments & bills asks for a
+    GST number for invoices; saving company requisites previously failed on
+    missing bank/IFSC/branch; company billing/wallet funding, order/delivery
+    callback enablement and IP whitelist are unconfirmed. A follow-up was sent
+    to api.in@borzodelivery.com at 4:19 PM on 2026-12-21; no reply yet.
+  - **Shadowfax:** the Hyperlocal "Get in touch" form was submitted 2026-12-21
+    with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat,
+    Ahmedabad, city list, token/client_code/callback request, static egress
+    `34.180.60.7`), and a follow-up email referencing ticket #VJSF-1005282 was
+    sent to the vendor's published role mailboxes. The vendor has only
+    auto-acknowledged; no human reply, contract, token, client_code or callback
+    secret exists yet. Provide the official contract/API
+    packet + one confirmed live payload per status, then set
+    `SHADOWFAX_ENABLED=true`, `SHADOWFAX_API_KEY`,
     `SHADOWFAX_CLIENT_CODE`, `SHADOWFAX_WEBHOOK_SECRET` and only afterward
     `SHADOWFAX_CONTRACT_VERIFIED=true` (human confirmation; keys alone are not
     enough). Register
     `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`.
-    Shadowfax is fail-closed excluded until then; Borzo can serve delivery.
-  - **Delivery checkout requires at least one live provider quote**; with both
-    disabled the server refuses delivery checkout (`503 NO_SERVICEABLE_PROVIDER`).
+    Shadowfax stays fail-closed excluded until then.
+  - **Delivery checkout requires at least one live provider quote**; if no
+    provider can quote, the server refuses delivery checkout
+    (`503 NO_SERVICEABLE_PROVIDER`).
   Done: ___
 
 ## F. Stores & ops data **[BLOCKING for menu/orders]**

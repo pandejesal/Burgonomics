@@ -8,11 +8,17 @@ is ready. I will deploy/read them through the tooling without printing values.
 > On `burgonomics-prod` the old **Petpooja-only `api` is deployed**; the **full API is
 > NOT**. Petpooja live keys/endpoints, the HL Road binding (`petpoojaStoreId: dzk8i3gy`,
 > numeric alias `135148`), the 47 POS-mapped products and a 2026-12-21 menu sync are
-> verified; `PETPOOJA_STOCK_PUSH_ENABLED=false`. The full-launch deploy path is
+> verified; `PETPOOJA_STOCK_PUSH_ENABLED=false`. Borzo production values and the
+> callback are configured in the production profile (read-only quote verified
+> 2026-12-21; wallet ₹0 with a self-serve top-up path that needs owner payment,
+> and callback enablement pending), Shadowfax has been requested
+> but is not contracted, Razorpay onboarding is blocked at the Business PAN
+> upload, and the per-outlet FSSAI licence remains the release-blocking legal
+> fact. The full-launch deploy path is
 > `scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod` (see
 > "Blocking: put these in `functions/.env.burgonomics-prod`"). The `deploy-production.yml`
 > / `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
-> Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there.
+> Borzo/Shadowfax env, so dispatch stays unconfigured in those lanes and fails closed there.
 > Firestore index counts and "Functions not deployed" statements in the dated
 > sections below are historical and superseded: `firestore.indexes.json` plus
 > `node scripts/verify-firestore-indexes.mjs --project <projectId>` are authoritative.
@@ -322,8 +328,9 @@ assumed.
 
 The file already exists with `BURGONOMICS_ENV=production`, a generated
 `OTP_HMAC_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, the live Petpooja bridge config
-(`PETPOOJA_ENABLED=true`, keys + production endpoints + HL Road binding), and
-Borzo/Shadowfax/Porter disabled. It is currently `PETPOOJA_ONLY=true` (API
+(`PETPOOJA_ENABLED=true`, keys + production endpoints + HL Road binding), Borzo
+production values (`BORZO_ENABLED=true`, production token + webhook secret set,
+`BORZO_BASE_URL` unset), and Shadowfax/Porter disabled. It is currently `PETPOOJA_ONLY=true` (API
 serves only `/health` and `/petpooja/*`). For the full Customer/payments rollout:
 set `PETPOOJA_ONLY=false` (or remove it), add the live Razorpay server
 credentials, and add the live Razorpay publishable key to
@@ -335,17 +342,24 @@ RAZORPAY_KEY_ID=rzp_live_...
 RAZORPAY_KEY_SECRET=...
 ```
 
-For HL Road delivery end-to-end, also add at least Borzo's production values
-in `functions/.env.burgonomics-prod` (and Shadowfax once its contract is
-verified):
+For HL Road delivery end-to-end, Borzo's production values are already set in
+`functions/.env.burgonomics-prod` (2026-12-21; Shadowfax is added only once its
+contract is verified):
 
 ```ini
 BORZO_ENABLED=true
-BORZO_API_KEY=...
-BORZO_WEBHOOK_SECRET=...
-# leave BORZO_BASE_URL unset to use the production default
+BORZO_API_KEY=...          # set; value never printed
+BORZO_WEBHOOK_SECRET=...    # set; value never printed
+# BORZO_BASE_URL stays unset to use the production default
 # https://robot-in.borzodelivery.com
 ```
+
+The production token answered `GET /client` HTTP 200 and a read-only production
+quote from HL Road to the Burgonomics office returned HTTP 200
+`is_successful:true`, `order_price` 69.49 (no booking created). The cabinet
+callback URL is the production `/api/dispatch/webhooks/borzo` with a callback
+token. Still pending: the wallet shows ₹0, and Borzo has not confirmed company
+billing/wallet funding, order/delivery callback enablement, or IP whitelist.
 
 The test-host Borzo token in `functions/.env` is NOT production-ready; never
 place `robotapitest-in.borzodelivery.com` in the production profile. Check the
@@ -388,7 +402,7 @@ are in the coordinated rollout above. Register/confirm these after the deploy
 - Petpooja stock: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook`
 - Petpooja menu sync: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/menu-sync`
 - Borzo: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
-  (contract-gated: register only after the Borzo contract is confirmed)
+  (cabinet callback URL + token set 2026-12-21; contract-gated for order/delivery callback enablement and IP whitelist)
 - Shadowfax: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
   (contract-gated: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first)
 
@@ -455,7 +469,15 @@ closed; I will not bypass that guard.
 3. **Razorpay live KYC/keys** — **[STILL BLOCKED]** production
    `RAZORPAY_KEY_ID` (rzp_live_*), `RAZORPAY_KEY_SECRET` and customer
    `VITE_RAZORPAY_KEY_ID` are absent; the webhook secret is set. *(Dated snapshot
-   2026-12-03: webhook secret open; superseded.)*
+   2026-12-03: webhook secret open; superseded.)* Onboarding 2026-12-21: the
+   existing account is in Test Mode, 10% complete; the website
+   `https://burgonomics.web.app`, channels (Website/Android App/iOS App) and
+   business type (Registered / Partnership) are entered, and it is blocked at
+   the Business PAN upload: the firm GST REG-06 certificate PDF was rejected by
+   the OCR ("Provided image is not clear please re-upload clear image"), so the
+   actual firm PAN card image/PDF is required (no substitute document was made;
+   the temporary upload is not stored in this repository), with
+   KYC/bank/current-account documents incomplete.
 4. **Petpooja** — **[LIVE BRIDGE CONFIGURED 2026-12-21; SITE VERIFICATION OPEN]**
    Live keys/endpoints are set, HL Road is bound to `dzk8i3gy` (numeric alias
    `135148`), 47/1,568 products are POS-mapped under `dzk8i3gy`, and the
@@ -470,10 +492,22 @@ closed; I will not bypass that guard.
    rider_information, update_order_status). *(Dated snapshot 2026-12-03: keys
    and vendor persistence confirmation pending; superseded.)*
 5. **Borzo** production token + callback secret + written contract —
-   **[STILL BLOCKED]**; `BORZO_ENABLED=false` in production, and the test-host
-   quote probe passed read-only with no booking. **Shadowfax** contract, token,
+   **[PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET/CALLBACK PENDING]**:
+   `BORZO_ENABLED=true`, a production token and webhook secret are set, the
+   callback URL/token are in the cabinet, and a read-only production quote
+   passed (no booking). Still pending: wallet funding (₹0; a self-serve top-up
+   path exists via the header balance → Add balance with Razorpay/PayTM/Invoice,
+   but no payment was completed) and 0 bound bank cards
+   (`GET /api/business/1.8/bank-cards`), company requisites (Payments & bills
+   asks for a GST number for invoices; saving requisites previously failed on
+   missing bank/IFSC/branch), order/delivery callback enablement and IP
+   whitelist; a follow-up was sent to api.in@borzodelivery.com at 4:19 PM on
+   2026-12-21 with no reply yet. **Shadowfax** contract, token,
    client code, callback secret and `SHADOWFAX_CONTRACT_VERIFIED` —
-   **[STILL BLOCKED]** (`SHADOWFAX_ENABLED=false`). Delivery checkout requires
+   **[REQUESTED 2026-12-21; STILL BLOCKED]** (`SHADOWFAX_ENABLED=false`; the
+   Hyperlocal form was submitted and a follow-up email referencing ticket
+   #VJSF-1005282 was sent; the vendor has only auto-acknowledged, no human
+   reply yet). Delivery checkout requires
    at least one live provider quote; exact env names and callback URLs are in
    `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.
 6. **Apple APNs auth key** (`.p8`, Key ID, Team ID) for iOS push; Apple

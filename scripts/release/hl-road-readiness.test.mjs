@@ -147,11 +147,24 @@ function validFirestoreSnapshot() {
     numericRestProductCount: 0,
     legacyRestProductCount: 56,
     syncLogs: [
-      { data: { status: "COMPLETED", error: null, deleted: 0, catalogueReady: true, createdAt: "2026-12-21T08:36:32.997Z", created: 0, updated: 2 } },
+      {
+        id: "sync-hl-1",
+        data: {
+          storeId: HL_BRANCH_ID,
+          status: "COMPLETED",
+          error: null,
+          deleted: 0,
+          catalogueReady: true,
+          createdAt: "2026-12-21T08:36:32.997Z",
+          created: 0,
+          updated: 2,
+          simulated: false,
+        },
+      },
     ],
     auditRows: [{ data: { source: "petpooja", outcome: "ok", endpoint: "/petpooja/stockWebhook" } }],
-    admins: [{ data: { role: "brand_owner", active: true } }],
-    users: [{ data: { active: true } }],
+    admins: [{ id: "owner-uid", data: { role: "brand_owner", active: true } }],
+    users: [{ id: "owner-uid", data: { active: true } }],
   };
 }
 
@@ -174,7 +187,7 @@ test("local profile passes readiness when both live couriers and full rollout pr
   }
 });
 
-test("local profile blocks when production courier credentials/contract are absent", () => {
+test("local profile warns (not blocks) on disabled couriers and blocks the aggregate when none is ready", () => {
   const root = makeLocalFixture(
     validServerEnv([
       "BORZO_ENABLED=false",
@@ -189,14 +202,37 @@ test("local profile blocks when production courier credentials/contract are abse
   );
   try {
     const result = evaluateLocalReadiness(root);
-    assert.equal(result.ok, false);
     const byId = Object.fromEntries(result.checks.map((c) => [c.id, c]));
-    assert.equal(byId["borzo.live_ready"].status, "BLOCK");
-    assert.equal(byId["shadowfax.live_ready"].status, "BLOCK");
+    // A deliberately disabled OPTIONAL courier is skipped, never a blocker.
+    assert.equal(byId["borzo.live_ready"].status, "WARN");
+    assert.equal(byId["shadowfax.live_ready"].status, "WARN");
+    assert.match(byId["shadowfax.live_ready"].detail, /SHADOWFAX_ENABLED=false/);
+    // Neither provider is ready, so the delivery path itself still blocks.
     assert.equal(byId["courier.live_path"].status, "BLOCK");
-    assert.match(byId["shadowfax.live_ready"].detail, /SHADOWFAX_CONTRACT_VERIFIED/);
     // The Petpooja server bridge itself remains green.
     assert.equal(byId["petpooja.live_profile"].status, "PASS");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local profile is not blocked by a disabled Shadowfax when Borzo is ready", () => {
+  const root = makeLocalFixture(
+    validServerEnv([
+      "SHADOWFAX_ENABLED=false",
+      "SHADOWFAX_API_KEY=",
+      "SHADOWFAX_CLIENT_CODE=",
+      "SHADOWFAX_WEBHOOK_SECRET=",
+      "SHADOWFAX_CONTRACT_VERIFIED=false",
+    ]),
+  );
+  try {
+    const result = evaluateLocalReadiness(root);
+    const byId = Object.fromEntries(result.checks.map((c) => [c.id, c]));
+    assert.equal(byId["borzo.live_ready"].status, "PASS");
+    assert.equal(byId["shadowfax.live_ready"].status, "WARN");
+    assert.equal(byId["courier.live_path"].status, "PASS");
+    assert.doesNotMatch(byId["shadowfax.live_ready"].detail, /SHADOWFAX_CONTRACT_VERIFIED/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -254,6 +290,105 @@ test("courier evaluator accepts explicit live hosts and Borzo's documented versi
   assert.equal(result.shadowfax.host, "api.shadowfax.in");
 });
 
+function checkById(root) {
+  return Object.fromEntries(evaluateLocalReadiness(root).checks.map((c) => [c.id, c]));
+}
+
+test("local Petpooja profile accepts runtime truthy flags but requires the live host and non-placeholder credentials", () => {
+  const truthy = makeLocalFixture(validServerEnv(["PETPOOJA_ENABLED=1"]));
+  try {
+    // env.ts parsePetpoojaEnabled accepts true/1/yes/on (case-insensitive).
+    assert.equal(checkById(truthy)["petpooja.live_profile"].status, "PASS");
+  } finally {
+    rmSync(truthy, { recursive: true, force: true });
+  }
+
+  const disabled = makeLocalFixture(validServerEnv(["PETPOOJA_ENABLED=no"]));
+  try {
+    const check = checkById(disabled)["petpooja.live_profile"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /PETPOOJA_ENABLED/);
+  } finally {
+    rmSync(disabled, { recursive: true, force: true });
+  }
+
+  const arbitraryHost = makeLocalFixture(
+    validServerEnv(["PETPOOJA_ORDER_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api"]),
+  );
+  try {
+    const check = checkById(arbitraryHost)["petpooja.live_profile"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /documented live host pponlineordercb\.petpooja\.com/);
+  } finally {
+    rmSync(arbitraryHost, { recursive: true, force: true });
+  }
+
+  const devHost = makeLocalFixture(
+    validServerEnv(["PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus"]),
+  );
+  try {
+    const check = checkById(devHost)["petpooja.live_profile"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /staging\/sandbox host/);
+  } finally {
+    rmSync(devHost, { recursive: true, force: true });
+  }
+
+  const placeholder = makeLocalFixture(validServerEnv(["PETPOOJA_APP_KEY=mock-app-key"]));
+  try {
+    const check = checkById(placeholder)["petpooja.live_profile"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /PETPOOJA_APP_KEY looks like a placeholder/);
+  } finally {
+    rmSync(placeholder, { recursive: true, force: true });
+  }
+});
+
+test("stock push follows the exact-string runtime flag and rejects staging stock hosts", () => {
+  const exact = makeLocalFixture(
+    validServerEnv([
+      "PETPOOJA_STOCK_PUSH_ENABLED=true",
+      "PETPOOJA_STOCK_URL=https://pponlineordercb.petpooja.com/update_item_stock",
+    ]),
+  );
+  try {
+    assert.equal(checkById(exact)["petpooja.stock_push"].status, "PASS");
+  } finally {
+    rmSync(exact, { recursive: true, force: true });
+  }
+
+  // env.ts compares the EXACT string: TRUE/1 leave the push disabled.
+  const caseFolded = makeLocalFixture(validServerEnv(["PETPOOJA_STOCK_PUSH_ENABLED=TRUE"]));
+  try {
+    assert.equal(checkById(caseFolded)["petpooja.stock_push"].status, "WARN");
+  } finally {
+    rmSync(caseFolded, { recursive: true, force: true });
+  }
+
+  const staging = makeLocalFixture(
+    validServerEnv([
+      "PETPOOJA_STOCK_PUSH_ENABLED=true",
+      "PETPOOJA_STOCK_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock",
+    ]),
+  );
+  try {
+    const check = checkById(staging)["petpooja.stock_push"];
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /staging\/sandbox host/);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+
+  const notHttps = makeLocalFixture(
+    validServerEnv(["PETPOOJA_STOCK_PUSH_ENABLED=true", "PETPOOJA_STOCK_URL=http://pponlineordercb.petpooja.com/update_item_stock"]),
+  );
+  try {
+    assert.equal(checkById(notHttps)["petpooja.stock_push"].status, "BLOCK");
+  } finally {
+    rmSync(notHttps, { recursive: true, force: true });
+  }
+});
+
 test("Firestore readiness passes the corrected HL Road snapshot", () => {
   const result = evaluateFirestoreReadiness(validFirestoreSnapshot());
   assert.deepEqual(result.checks.filter((c) => c.status === "BLOCK"), []);
@@ -279,9 +414,19 @@ test("Firestore readiness blocks stale restId binding, split numeric products an
   inclusiveTax.posProducts[0].petpoojaTaxInclusive = true;
   assert.ok(evaluateFirestoreReadiness(inclusiveTax).checks.some((c) => c.id === "firestore.pos_products" && c.status === "BLOCK"));
 
-  const wrongCount = validFirestoreSnapshot();
-  wrongCount.branch.petpoojaItemCount = 47;
-  assert.ok(evaluateFirestoreReadiness(wrongCount).checks.some((c) => c.id === "firestore.pos_products" && c.status === "BLOCK"));
+  // branch.petpoojaItemCount is a monotonic high-water mark, not an equality
+  // with the product rows currently resolving: a higher mark must not block.
+  const highWaterMark = validFirestoreSnapshot();
+  highWaterMark.branch.petpoojaItemCount = 47;
+  const highWaterResult = evaluateFirestoreReadiness(highWaterMark);
+  assert.equal(highWaterResult.ok, true);
+  assert.ok(highWaterResult.checks.some((c) => c.id === "firestore.pos_products" && c.status === "PASS"));
+
+  // Stored numeric ids are normalised to strings before comparison (numeric
+  // alias 135148 === "135148"), exactly like normalizeOutletBindingValue.
+  const numericAlias = validFirestoreSnapshot();
+  numericAlias.branchSecrets.petpoojaRestId = Number(HL_PETPOOJA_ALIAS);
+  assert.ok(evaluateFirestoreReadiness(numericAlias).checks.some((c) => c.id === "firestore.branch_secret" && c.status === "PASS"));
 });
 
 test("Firestore readiness blocks pricing/link/sync/staff failures and warns on a divergent pin", () => {
@@ -295,8 +440,8 @@ test("Firestore readiness blocks pricing/link/sync/staff failures and warns on a
 
   const sync = validFirestoreSnapshot();
   sync.syncLogs = [
-    { data: { status: "FAILED", error: "vendor failed", deleted: 0, catalogueReady: false, createdAt: "2026-12-21T09:00:00.000Z" } },
-    { data: { status: "COMPLETED", error: null, deleted: 0, catalogueReady: true, createdAt: "2026-12-21T08:00:00.000Z", updated: 2 } },
+    { data: { storeId: HL_BRANCH_ID, status: "FAILED", error: "vendor failed", deleted: 0, catalogueReady: false, createdAt: "2026-12-21T09:00:00.000Z" } },
+    { data: { storeId: HL_BRANCH_ID, status: "COMPLETED", error: null, deleted: 0, catalogueReady: true, createdAt: "2026-12-21T08:00:00.000Z", updated: 2 } },
   ];
   assert.ok(evaluateFirestoreReadiness(sync).checks.some((c) => c.id === "firestore.menu_sync" && c.status === "BLOCK"));
 
@@ -311,6 +456,106 @@ test("Firestore readiness blocks pricing/link/sync/staff failures and warns on a
   assert.equal(pinResult.ok, true);
   assert.ok(pinResult.checks.some((c) => c.id === "firestore.pickup_pin" && c.status === "WARN"));
   assert.ok(haversineKm({ lat: 23.0371, lng: 72.5484 }, { lat: 23.044, lng: 72.556 }) > 0.25);
+});
+
+test("Firestore menu sync uses the newest real hl-road row, never another store or a simulated row", () => {
+  const interleaved = validFirestoreSnapshot();
+  interleaved.syncLogs = [
+    // Newer, but another store's failed sync must not shadow hl-road.
+    { id: "other-store", data: { storeId: "str_999", status: "FAILED", error: "other store failure", createdAt: "2026-12-21T10:00:00.000Z" } },
+    // Newer and hl-road, but written in mock mode: not real evidence.
+    {
+      id: "simulated",
+      data: {
+        storeId: HL_BRANCH_ID,
+        status: "COMPLETED",
+        error: null,
+        deleted: 0,
+        catalogueReady: true,
+        createdAt: "2026-12-21T09:30:00.000Z",
+        simulated: true,
+      },
+    },
+    {
+      id: "hl-real",
+      data: {
+        storeId: HL_BRANCH_ID,
+        status: "COMPLETED",
+        error: null,
+        deleted: 0,
+        catalogueReady: true,
+        createdAt: "2026-12-21T08:36:32.997Z",
+        created: 0,
+        updated: 2,
+        simulated: false,
+      },
+    },
+  ];
+  const passed = evaluateFirestoreReadiness(interleaved).checks.find((c) => c.id === "firestore.menu_sync");
+  assert.equal(passed.status, "PASS");
+  assert.match(passed.detail, /2026-12-21T08:36:32\.997Z/);
+
+  const untrustedOnly = validFirestoreSnapshot();
+  untrustedOnly.syncLogs = [
+    { data: { storeId: "str_999", status: "COMPLETED", catalogueReady: true, createdAt: "2026-12-21T10:00:00.000Z" } },
+    { data: { storeId: HL_BRANCH_ID, status: "COMPLETED", catalogueReady: true, createdAt: "2026-12-21T09:00:00.000Z", simulated: true } },
+  ];
+  const blocked = evaluateFirestoreReadiness(untrustedOnly).checks.find((c) => c.id === "firestore.menu_sync");
+  assert.equal(blocked.status, "BLOCK");
+  assert.match(blocked.detail, /ignored 2 row/);
+});
+
+test("Firestore staff access joins admin roles to the same user profile", () => {
+  const staffCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.staff_access");
+
+  const inactiveProfile = validFirestoreSnapshot();
+  inactiveProfile.users = [{ id: "owner-uid", data: { active: false } }];
+  assert.equal(staffCheck(inactiveProfile).status, "BLOCK");
+
+  const missingProfile = validFirestoreSnapshot();
+  missingProfile.users = [];
+  assert.equal(staffCheck(missingProfile).status, "BLOCK");
+
+  // An unrelated active user must not satisfy the owner's missing profile.
+  const unrelatedActiveUser = validFirestoreSnapshot();
+  unrelatedActiveUser.users = [{ id: "someone-else", data: { active: true } }];
+  assert.equal(staffCheck(unrelatedActiveUser).status, "BLOCK");
+
+  const developer = validFirestoreSnapshot();
+  developer.admins = [{ id: "dev-uid", data: { role: "developer", active: true } }];
+  developer.users = [{ id: "dev-uid", data: { active: true } }];
+  assert.equal(staffCheck(developer).status, "PASS");
+});
+
+test("Firestore pricing blocks a missing, non-numeric or NaN gstRate in store and app settings", () => {
+  const mutations = [
+    (snapshot) => {
+      delete snapshot.store.pricing.gstRate;
+    },
+    (snapshot) => {
+      snapshot.store.pricing.gstRate = "not-a-number";
+    },
+    (snapshot) => {
+      snapshot.store.pricing.gstRate = Number.NaN;
+    },
+    (snapshot) => {
+      delete snapshot.appSettings.pricing.gstRate;
+    },
+    (snapshot) => {
+      snapshot.appSettings.pricing.gstRate = "abc";
+    },
+    (snapshot) => {
+      snapshot.appSettings.pricing.gstRate = Number.NaN;
+    },
+  ];
+  for (const mutate of mutations) {
+    const snapshot = validFirestoreSnapshot();
+    mutate(snapshot);
+    assert.ok(
+      evaluateFirestoreReadiness(snapshot).checks.some((c) => c.id === "firestore.storefront_pricing" && c.status === "BLOCK"),
+      `expected a BLOCK after mutation ${mutate}`,
+    );
+  }
 });
 
 test("endpoint readiness passes only when full API and fresh hosting are live", () => {
@@ -337,4 +582,28 @@ test("endpoint readiness passes only when full API and fresh hosting are live", 
   assert.match(byId["live.menu_scope"].detail, /PETPOOJA_ONLY/);
   assert.equal(byId["live.checkout_config"].status, "BLOCK");
   assert.equal(byId["live.hosting_legal"].status, "BLOCK");
+});
+
+test("endpoint legal terms must be non-empty and state both GST-exclusive facts", () => {
+  const base = {
+    health: { status: 200, body: { status: "healthy" } },
+    menuScope: { status: 200, body: { restId: "dzk8i3gy" } },
+    checkoutConfig: {
+      status: 200,
+      body: { branchId: "hl-road", acceptsOnline: true, pricing: { freeDeliveryThreshold: 300 } },
+    },
+  };
+  const legalCheck = (text) =>
+    evaluateEndpointSnapshot({ ...base, legalTerms: { status: 200, text } }).checks.find((c) => c.id === "live.hosting_legal");
+
+  assert.equal(legalCheck("Prices exclude GST; GST is added at checkout.").status, "PASS");
+  // HTTP 200 with an empty body proves nothing.
+  assert.equal(legalCheck("").status, "BLOCK");
+  assert.equal(legalCheck("   \n  ").status, "BLOCK");
+  const missingCheckout = legalCheck("Prices exclude GST.");
+  assert.equal(missingCheckout.status, "BLOCK");
+  assert.match(missingCheckout.detail, /added at checkout/);
+  const missingExclusive = legalCheck("GST is added at checkout.");
+  assert.equal(missingExclusive.status, "BLOCK");
+  assert.match(missingExclusive.detail, /exclude GST/);
 });

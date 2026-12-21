@@ -291,11 +291,27 @@ Current verified state on `burgonomics-prod`:
   persistence, physical KOT printout and real POS 86ing; `PETPOOJA_STOCK_PUSH_ENABLED=false`
   and `VITE_PETPOOJA_ENABLED=false` (standby until `save_order` persistence is
   confirmed).
+- **Borzo (2026-12-21):** production values and the callback are configured in
+  `functions/.env.burgonomics-prod` (`BORZO_ENABLED=true`, production token +
+  webhook secret set, `BORZO_BASE_URL` unset so the live host applies). The
+  production token answered `GET /client` HTTP 200 and a read-only production
+  quote from HL Road to the Burgonomics office returned HTTP 200
+  `is_successful:true`, `order_price` 69.49 (no booking). Pending: the wallet
+  shows ₹0 (a self-serve top-up path exists via the header balance → Add
+  balance with Razorpay/PayTM/Invoice, but needs owner payment), 0 bank cards
+  are bound (`GET /api/business/1.8/bank-cards`), and company requisites,
+  order/delivery callback enablement and IP whitelist are unconfirmed; a
+  follow-up was sent to api.in@borzodelivery.com on 2026-12-21 with no reply yet.
 - **Still blocked:** live Razorpay keys (`RAZORPAY_KEY_ID`/`KEY_SECRET` empty;
-  customer publishable key absent), per-outlet FSSAI release fact, production
-  Borzo credentials/callback (`BORZO_ENABLED=false`), Shadowfax contract and
-  credentials (`SHADOWFAX_ENABLED=false`, `SHADOWFAX_CONTRACT_VERIFIED=false`),
-  the full functions rollout (production currently has only the Petpooja-only
+  customer publishable key absent; the account is in Test Mode, onboarding 10%,
+  blocked at the Business PAN upload after the GST REG-06 certificate PDF was
+  rejected by the OCR, so the actual firm PAN card is required), per-outlet
+  FSSAI release fact (deferred by
+  the owner for now; the release guard stays), Shadowfax contract and
+  credentials (`SHADOWFAX_ENABLED=false`, `SHADOWFAX_CONTRACT_VERIFIED=false`;
+  the Hyperlocal form was submitted 2026-12-21 with a follow-up email
+  referencing ticket #VJSF-1005282; only an auto-acknowledgement so far), the
+  full functions rollout (production currently has only the Petpooja-only
   `api`, so no scheduler jobs exist), and hosting/app redeploy with owner
   `APPLE_TEAM_ID` + deploy credentials. Delivery checkout fails closed without
   at least one live provider quote.

@@ -304,3 +304,36 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   regional chat oversight are product decisions (would need a scoped arm).
 - **Next step / owner:** Backend + partner admin — land the lanes, re-run the
   audit, and keep the audit file as the regression checklist.
+
+## 22. Provider onboarding and credentials state (Open 2026-12-21)
+
+- **Status:** Open 2026-12-21.
+- **Borzo:** production profile configured (`BORZO_ENABLED=true`, production
+  token + webhook secret set, callback URL/token in the cabinet; read-only
+  `GET /client` HTTP 200 and a production quote HTTP 200 with no booking).
+  Pending: cabinet wallet ₹0 (a self-serve top-up path exists via the header
+  balance → Add balance with Razorpay/PayTM/Invoice, but no payment was
+  completed) and 0 bound bank cards (`GET /api/business/1.8/bank-cards`),
+  company requisites (GST number needed for invoices; bank/IFSC/branch missing
+  when the requisites save failed), order/delivery callback enablement, IP
+  whitelist, and the full rollout (`PETPOOJA_ONLY=true` still blocks
+  dispatch/webhook routes). A follow-up was sent to api.in@borzodelivery.com on
+  2026-12-21; no reply yet.
+- **Shadowfax:** Hyperlocal request submitted 2026-12-21 (form + follow-up
+  email referencing ticket #VJSF-1005282); the vendor has only
+  auto-acknowledged, with no human reply, contract or credentials. Stays
+  fail-closed (`SHADOWFAX_ENABLED=false`,
+  `SHADOWFAX_CONTRACT_VERIFIED=false`).
+- **Razorpay:** account in Test Mode, onboarding 10% complete, blocked at the
+  Business PAN upload after the GST REG-06 certificate PDF was rejected by the
+  OCR; the actual firm PAN card image/PDF is required (no substitute document
+  was made, and the temporary upload is not stored in this repository).
+  KYC/bank/current-account documents and live keys are still absent.
+- **FSSAI:** deferred by the owner for now; remains the release-blocking legal
+  fact and the release guard is unchanged.
+- **Why deferred:** vendor and owner inputs, not code.
+- **Next step / owner:** arrange Borzo wallet funding (the self-serve top-up
+  path exists but needs owner payment) and company requisites, and confirm
+  callback enablement and IP whitelist; supply the actual firm PAN card,
+  complete Razorpay KYC and supply live keys; await Shadowfax; supply the
+  per-outlet FSSAI licence before release.

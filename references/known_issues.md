@@ -236,3 +236,43 @@ Four gaps the r1 reply fix left open, found in review because they break in real
 - **Low items.** `storeStatusFailure` now carries the right `kind` (GET failures were
   labelled `update`), and `turn_on_time` is capped at 64 chars before it is persisted.
   The audit `itemId` is a capped summary instead of the raw unbounded `itemID` array.
+
+### Update, provider credentials and vendor onboarding, 21 December 2026
+
+- **Borzo (production):** `functions/.env.burgonomics-prod` now has
+  `BORZO_ENABLED=true` plus a production `BORZO_API_KEY` and
+  `BORZO_WEBHOOK_SECRET` (values never printed); `BORZO_BASE_URL` is unset, so
+  the production default `https://robot-in.borzodelivery.com` applies. The
+  production token answered `GET /client` HTTP 200
+  (`allowed_payment_methods: balance,bank_card`), and a read-only production
+  quote from HL Road (23.0371,72.5484) to the Burgonomics office (approx
+  23.0265,72.5230) returned HTTP 200 `is_successful:true`, `order_price` 69.49
+  with only the expected contact-phone-required warnings. The cabinet callback
+  URL is the production `/api/dispatch/webhooks/borzo` with a callback token.
+  Still open: cabinet wallet ₹0 (a self-serve top-up path exists via the header
+  balance → Add balance with Razorpay/PayTM/Invoice, but no payment was
+  completed) and 0 bound bank cards (`GET /api/business/1.8/bank-cards`),
+  company requisites (Payments & bills asks for a GST number for invoices;
+  saving requisites previously failed on missing bank/IFSC/branch),
+  order/delivery callback enablement and IP whitelist; a follow-up was sent to
+  api.in@borzodelivery.com at 4:19 PM on 2026-12-21 with no reply yet;
+  dispatch/webhook routes also stay blocked while `PETPOOJA_ONLY=true`.
+- **Shadowfax (Hyperlocal):** the "Get in touch" form was submitted on
+  2026-12-21 with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat,
+  Ahmedabad, city list, token/client_code/callback request, static egress
+  `34.180.60.7`), and a follow-up email referencing ticket #VJSF-1005282 went to
+  the vendor's published role mailboxes. The vendor has only
+  auto-acknowledged; no human reply, contract, token, client_code or callback
+  secret exists; `SHADOWFAX_ENABLED=false` and
+  `SHADOWFAX_CONTRACT_VERIFIED=false` remain.
+- **Razorpay:** the existing account is in Test Mode with onboarding 10%
+  complete; the website `https://burgonomics.web.app`, channels
+  (Website/Android App/iOS App) and business type (Registered / Partnership)
+  are entered. The firm GST REG-06 certificate PDF was attempted in the Business
+  PAN OCR slot and rejected ("Provided image is not clear please re-upload clear
+  image"), so the actual firm PAN card image/PDF is required (no substitute
+  document was made; the temporary upload is not stored in this repository).
+  KYC/bank/current-account documents and live keys are still absent.
+- **FSSAI:** the owner has deferred the per-outlet licence input for now; it
+  remains the release-blocking legal fact and the release guard is unchanged.
+- No real order, KOT or store-control test has been run yet.
