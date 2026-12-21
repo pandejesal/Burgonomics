@@ -160,14 +160,27 @@ export function buildReport(records) {
   return { lines, denied, counts };
 }
 
+/** Command that prints an ADC access token without a shell where possible. */
+export function adcTokenInvocation(platform = process.platform, env = process.env) {
+  if (platform === "win32") {
+    return {
+      command: env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", "gcloud auth application-default print-access-token"],
+    };
+  }
+  // POSIX (GitHub ubuntu runners, macOS): invoke gcloud directly; cmd.exe does
+  // not exist there and the Windows-only ComSpec fallback would fail closed.
+  return { command: "gcloud", args: ["auth", "application-default", "print-access-token"] };
+}
+
 /** ADC token via the installed gcloud CLI; the token itself is never printed. */
-function adcToken() {
+export function adcToken(exec = execFileSync, platform = process.platform, env = process.env) {
   try {
-    const output = execFileSync(
-      process.env.ComSpec || "cmd.exe",
-      ["/d", "/s", "/c", "gcloud auth application-default print-access-token"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const { command, args } = adcTokenInvocation(platform, env);
+    const output = exec(command, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     const token = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop();
     if (!token || /\s/.test(token)) throw new Error("unexpected ADC output");
     return token;

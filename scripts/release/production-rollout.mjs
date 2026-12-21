@@ -272,6 +272,30 @@ function readText(file) {
   return existsSync(file) ? readFileSync(file, "utf8") : "";
 }
 
+/**
+ * Validate PETPOOJA_WEBHOOK_TOKENS the way functions/src/config/env.ts does:
+ * a non-empty JSON object of unique (after trim) restID -> non-empty string
+ * tokens. Any failure makes the backend deny every callback with 401.
+ */
+function petpoojaWebhookTokenMapProblem(rawValue) {
+  const tokens = (rawValue ?? "").trim();
+  if (!tokens) return null;
+  try {
+    const parsed = JSON.parse(tokens);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "shape";
+    const seen = new Set();
+    for (const [restId, token] of Object.entries(parsed)) {
+      const normalized = restId.trim();
+      if (!normalized || typeof token !== "string" || !token.trim()) return "shape";
+      if (seen.has(normalized)) return "duplicate";
+      seen.add(normalized);
+    }
+  } catch {
+    return "shape";
+  }
+  return null;
+}
+
 function checkServerEnv(problems, env) {
   problems.push(...reservedEnvKeyProblems("functions/.env.burgonomics-prod", env));
   if (!env.BURGONOMICS_ENV) {
@@ -385,24 +409,15 @@ function checkServerEnv(problems, env) {
     }
   }
 
-  // env.ts parsePetpoojaWebhookTokens: a malformed map makes the auth gate
-  // deny every Petpooja callback (401) instead of falling back to the global
-  // token. Validate the shape here without ever printing values.
+  // env.ts parsePetpoojaWebhookTokens: a malformed or duplicate map makes the
+  // auth gate deny every Petpooja callback (401) instead of falling back to the
+  // global token. Validate the shape here without ever printing values.
   const rawWebhookTokens = (env.PETPOOJA_WEBHOOK_TOKENS ?? "").trim();
   if (rawWebhookTokens) {
-    try {
-      const parsed = JSON.parse(rawWebhookTokens);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("not an object");
-      }
-      for (const [restId, token] of Object.entries(parsed)) {
-        if (!restId.trim() || typeof token !== "string" || !token.trim()) {
-          throw new Error("empty outlet id or token");
-        }
-      }
-    } catch {
+    const tokenMapProblem = petpoojaWebhookTokenMapProblem(rawWebhookTokens);
+    if (tokenMapProblem) {
       problems.push(
-        "functions/.env.burgonomics-prod PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty restID -> token entries (malformed map denies every callback)",
+        "functions/.env.burgonomics-prod PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty unique restID -> token entries (malformed/duplicate map denies every callback)",
       );
     }
   }
@@ -541,22 +556,10 @@ export function petpoojaEnvGateProblems(env, label = "deploy env") {
       problems.push(
         `${label} PETPOOJA_WEBHOOK_TOKENS contains a newline or # that would truncate the dotenv value`,
       );
-    } else {
-      try {
-        const parsed = JSON.parse(tokens);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("not an object");
-        }
-        for (const [restId, token] of Object.entries(parsed)) {
-          if (!restId.trim() || typeof token !== "string" || !token.trim()) {
-            throw new Error("empty entry");
-          }
-        }
-      } catch {
-        problems.push(
-          `${label} PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty restID -> token entries`,
-        );
-      }
+    } else if (petpoojaWebhookTokenMapProblem(tokens)) {
+      problems.push(
+        `${label} PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty unique restID -> token entries`,
+      );
     }
   }
   return problems;
@@ -569,39 +572,24 @@ function checkClientBase(problems, label, env) {
   if (env.VITE_FIREBASE_PROJECT_ID !== PRODUCTION_PROJECT) {
     problems.push(`${label} VITE_FIREBASE_PROJECT_ID must be ${PRODUCTION_PROJECT}`);
   }
-  // The other Firebase web values must belong to the same production project
-  // (a staging authDomain/storageBucket under the right project id silently
-  // directs auth/uploads at the wrong project). Conditional so legacy test
-  // fixtures carrying only the project id remain valid; present values are
-  // checked strictly and present-but-empty values fail.
-  const authDomain = env.VITE_FIREBASE_AUTH_DOMAIN;
-  if (authDomain !== undefined) {
-    const value = String(authDomain).trim();
-    if (
-      !value ||
-      !(
-        value === `${PRODUCTION_PROJECT}.firebaseapp.com` ||
-        value === `${PRODUCTION_PROJECT}.web.app`
-      )
-    ) {
-      problems.push(
-        `${label} VITE_FIREBASE_AUTH_DOMAIN must be ${PRODUCTION_PROJECT}.firebaseapp.com or ${PRODUCTION_PROJECT}.web.app`,
-      );
-    }
-  }
-  const storageBucket = env.VITE_FIREBASE_STORAGE_BUCKET;
-  if (storageBucket !== undefined) {
-    const value = String(storageBucket).trim();
-    if (
-      !value ||
-      !(
-        value === `${PRODUCTION_PROJECT}.firebasestorage.app` ||
-        value === `${PRODUCTION_PROJECT}.appspot.com`
-      )
-    ) {
-      problems.push(
-        `${label} VITE_FIREBASE_STORAGE_BUCKET must be ${PRODUCTION_PROJECT}.firebasestorage.app or ${PRODUCTION_PROJECT}.appspot.com`,
-      );
+  // The Firebase web values are required in production and must belong to the
+  // same production project (a staging authDomain/storageBucket under the right
+  // project id silently directs auth/uploads at the wrong project; missing
+  // values fail the app's own config validation at boot).
+  const expectedFirebase = {
+    VITE_FIREBASE_AUTH_DOMAIN: [
+      `${PRODUCTION_PROJECT}.firebaseapp.com`,
+      `${PRODUCTION_PROJECT}.web.app`,
+    ],
+    VITE_FIREBASE_STORAGE_BUCKET: [
+      `${PRODUCTION_PROJECT}.firebasestorage.app`,
+      `${PRODUCTION_PROJECT}.appspot.com`,
+    ],
+  };
+  for (const [key, allowed] of Object.entries(expectedFirebase)) {
+    const value = String(env[key] ?? "").trim();
+    if (!value || !allowed.includes(value)) {
+      problems.push(`${label} ${key} must be ${allowed.join(" or ")}`);
     }
   }
   for (const key of [
@@ -609,8 +597,8 @@ function checkClientBase(problems, label, env) {
     "VITE_FIREBASE_MESSAGING_SENDER_ID",
     "VITE_FIREBASE_APP_ID",
   ]) {
-    if (key in env && !String(env[key] ?? "").trim()) {
-      problems.push(`${label} ${key} is present but empty`);
+    if (!String(env[key] ?? "").trim()) {
+      problems.push(`${label} ${key} is missing or empty`);
     }
   }
 }

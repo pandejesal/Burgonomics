@@ -221,6 +221,7 @@ jobs:
         env:
           RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
           PLAY_APP_SIGNING_CERT_SHA256: ${{ secrets.PLAY_APP_SIGNING_CERT_SHA256 }}
+          PLAY_APP_SIGNING_NOT_ENROLLED: ${{ vars.PLAY_APP_SIGNING_NOT_ENROLLED }}
         run: node scripts/generate-assetlinks.mjs --check --require-release-cert
 
       # A dev-box gradle.properties may pin org.gradle.java.home to a Windows JDK

@@ -967,3 +967,38 @@ test("REGRESSION: script-src-elem/attr unsafe-inline is refused even when script
     auditLiveHosting(attr).some((p) => /script-src-attr still allows 'unsafe-eval'/.test(p)),
   );
 });
+
+test("REGRESSION: CSP keyword-sources are matched case-insensitively", () => {
+  const uppercaseInline = goodSnapshot();
+  uppercaseInline.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": CUSTOMER_CSP.replace(
+        "script-src 'self'",
+        "script-src 'self' 'UNSAFE-INLINE'",
+      ),
+    },
+  });
+  assert.ok(
+    auditLiveHosting(uppercaseInline).some((p) => /script-src still allows 'unsafe-inline'/.test(p)),
+  );
+
+  const mixedElem = goodSnapshot();
+  mixedElem.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": `${CUSTOMER_CSP}; script-src-elem 'Unsafe-Inline'`,
+    },
+  });
+  assert.ok(
+    auditLiveHosting(mixedElem).some((p) => /script-src-elem still allows 'unsafe-inline'/.test(p)),
+  );
+
+  const uppercaseAttr = goodSnapshot();
+  uppercaseAttr.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": `${CUSTOMER_CSP}; script-src-attr 'UNSAFE-EVAL'`,
+    },
+  });
+  const attrProblems = auditLiveHosting(uppercaseAttr);
+  assert.ok(attrProblems.some((p) => /script-src-attr still allows 'unsafe-eval'/.test(p)));
+  assert.ok(attrProblems.some((p) => /still allows 'unsafe-eval' anywhere/.test(p)));
+});

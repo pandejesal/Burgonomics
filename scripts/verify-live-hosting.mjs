@@ -405,23 +405,24 @@ function auditCsp(site, path, problems) {
   }
   const scriptSrc = directives.get("script-src") ?? directives.get("default-src") ?? [];
   for (const token of ["'unsafe-inline'", "'unsafe-eval'"]) {
-    if (scriptSrc.includes(token)) {
+    if (scriptSrc.some((source) => source.toLowerCase() === token)) {
       problems.push(`${site.baseUrl}${path}: script-src still allows ${token}`);
     }
   }
   // A narrower script-src-elem / script-src-attr directive overrides the
   // generic script-src for elements/event-handler attributes; either one
   // admitting unsafe-inline/unsafe-eval is a weakened policy even when the
-  // generic script-src stays strict.
+  // generic script-src stays strict. CSP keyword-sources are ASCII
+  // case-insensitive in browsers, so compare lowercased tokens.
   for (const directiveName of ["script-src-elem", "script-src-attr"]) {
-    const tokens = directives.get(directiveName) ?? [];
+    const tokens = (directives.get(directiveName) ?? []).map((source) => source.toLowerCase());
     for (const token of ["'unsafe-inline'", "'unsafe-eval'"]) {
       if (tokens.includes(token)) {
         problems.push(`${site.baseUrl}${path}: ${directiveName} still allows ${token}`);
       }
     }
   }
-  if ((csp.match(/'unsafe-eval'/g) ?? []).length > 0) {
+  if (/['"]unsafe-eval['"]/i.test(csp)) {
     problems.push(`${site.baseUrl}${path}: CSP still allows 'unsafe-eval' anywhere`);
   }
   if (!directives.has("frame-ancestors")) {

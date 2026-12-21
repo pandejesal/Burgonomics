@@ -1090,3 +1090,50 @@ test("the production lane runs the owner risk acceptance legal gate", () => {
   assert.match(step, /node scripts\/release\/production-rollout\.mjs --check-legal/);
   assert.doesNotMatch(step, /\n\s+if:/, "the legal gate must run for every production dispatch");
 });
+
+// --- rules-scope staff audit + Petpooja env shape gate ----------------------
+
+test("rules-scope production and staging deploys run the staff-access preflight first", () => {
+  for (const [name, text, project] of [
+    ["production", CODE.deployProduction, "burgonomics-prod"],
+    ["staging", CODE.deployStaging, "burgonomics-7faa8"],
+  ]) {
+    const step = stepNamed(text, "Staff access preflight for Firestore rules");
+    assert.ok(step, `${name}: staff-access preflight step missing`);
+    assert.match(
+      step,
+      /if: \$\{\{ inputs\.deploy_scope == 'firestore' \|\| inputs\.deploy_scope == 'both' \}\}/,
+      `${name}: staff-access preflight must run for firestore/both scopes`,
+    );
+    assert.match(
+      step,
+      new RegExp(`node scripts/audit-staff-rule-access\\.mjs --project ${project}`),
+      `${name}: staff-access preflight must target ${project}`,
+    );
+    const deployIndex = text.indexOf("name: Deploy (");
+    const auditIndex = text.indexOf("name: Staff access preflight for Firestore rules");
+    assert.ok(auditIndex > 0, `${name}: staff-access preflight step not found in workflow order`);
+    assert.ok(deployIndex > auditIndex, `${name}: staff-access preflight must run before deploy`);
+  }
+});
+
+test("production env writer validates Petpooja URL/callback/token shapes before writing .env", () => {
+  const writer = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(writer, "production env writer missing");
+  const gateIndex = writer.indexOf("production-rollout.mjs --check-petpooja-env");
+  const writeIndex = writer.indexOf("> functions/.env");
+  assert.ok(gateIndex > 0, "the Petpooja env shape gate must be called");
+  assert.ok(writeIndex > gateIndex, "the Petpooja env shape gate must run before writing functions/.env");
+});
+
+test("hosting deploy decodes the service account only inside the deploy step", () => {
+  assert.doesNotMatch(
+    CODE.deployHosting,
+    /echo\s+["']?GOOGLE_APPLICATION_CREDENTIALS=.*>>\s*"?\$GITHUB_ENV/,
+    "hosting must not export GOOGLE_APPLICATION_CREDENTIALS to earlier app-build steps",
+  );
+  const deploy = stepNamed(CODE.deployHosting, "Deploy hosting only (explicit production project + config)");
+  assert.ok(deploy, "hosting deploy step missing");
+  assert.match(deploy, /GOOGLE_APPLICATION_CREDENTIALS="\$sa_path" firebase deploy --config firebase\.json --project burgonomics-prod --only hosting/);
+  assert.match(deploy, /trap 'rm -f "\$sa_path"' EXIT/);
+});

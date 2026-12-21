@@ -6,12 +6,39 @@ import { fileURLToPath } from "node:url";
 import {
   AuditInputError,
   STAFF_ROLES,
+  adcToken,
+  adcTokenInvocation,
   buildReport,
   classify,
   parseArgs,
   parseClaims,
   shortUidHash,
 } from "./audit-staff-rule-access.mjs";
+
+test("ADC token command uses cmd.exe only on Windows and direct gcloud on POSIX", () => {
+  const posix = adcTokenInvocation("linux", {});
+  assert.equal(posix.command, "gcloud");
+  assert.deepEqual(posix.args, ["auth", "application-default", "print-access-token"]);
+  const mac = adcTokenInvocation("darwin", { ComSpec: "C:\\Windows\\system32\\cmd.exe" });
+  assert.equal(mac.command, "gcloud");
+  const windows = adcTokenInvocation("win32", { ComSpec: "C:\\Windows\\system32\\cmd.exe" });
+  assert.equal(windows.command, "C:\\Windows\\system32\\cmd.exe");
+  assert.deepEqual(windows.args, ["/d", "/s", "/c", "gcloud auth application-default print-access-token"]);
+  const fallback = adcTokenInvocation("win32", {});
+  assert.equal(fallback.command, "cmd.exe");
+});
+
+test("ADC token reads the last non-empty line and never hangs on a missing CLI", () => {
+  let seen;
+  const exec = (command, args, options) => {
+    seen = { command, args, options };
+    return "notice\nunit-token\n";
+  };
+  assert.equal(adcToken(exec, "linux", {}), "unit-token");
+  assert.equal(seen.command, "gcloud");
+  assert.throws(() => adcToken(() => { throw new Error("ENOENT"); }, "linux", {}), AuditInputError);
+  assert.throws(() => adcToken(() => "two words\n", "linux", {}), AuditInputError);
+});
 
 const staff = { role: "developer", isStaff: true };
 const active = {

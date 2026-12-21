@@ -32,6 +32,11 @@ function makeValidFixture() {
   const commonClient = [
     "VITE_APP_ENV=production",
     "VITE_FIREBASE_PROJECT_ID=burgonomics-prod",
+    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey012345678901",
+    "VITE_FIREBASE_AUTH_DOMAIN=burgonomics-prod.firebaseapp.com",
+    "VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app",
+    "VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858",
+    "VITE_FIREBASE_APP_ID=1:411634422858:web:fixture0000000000000000",
     `VITE_API_BASE_URL=${api}`,
     `VITE_PAYMENTS_API_BASE_URL=${api}/payments`,
   ];
@@ -40,6 +45,11 @@ function makeValidFixture() {
   const partnerClient = [
     "VITE_APP_ENV=production",
     "VITE_FIREBASE_PROJECT_ID=burgonomics-prod",
+    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey012345678901",
+    "VITE_FIREBASE_AUTH_DOMAIN=burgonomics-prod.firebaseapp.com",
+    "VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app",
+    "VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858",
+    "VITE_FIREBASE_APP_ID=1:411634422858:web:fixture0000000000000001",
     `VITE_FUNCTIONS_API_URL=${api}`,
     `VITE_API_BASE=${api}`,
   ];
@@ -279,6 +289,10 @@ test("REGRESSION: PETPOOJA_WEBHOOK_TOKENS and PETPOOJA_CALLBACK_URL fail closed 
     ["PETPOOJA_WEBHOOK_TOKENS=not-json", /PETPOOJA_WEBHOOK_TOKENS/],
     ["PETPOOJA_WEBHOOK_TOKENS=[]", /PETPOOJA_WEBHOOK_TOKENS/],
     ['PETPOOJA_WEBHOOK_TOKENS={"dzk8i3gy":""}', /PETPOOJA_WEBHOOK_TOKENS/],
+    [
+      'PETPOOJA_WEBHOOK_TOKENS={"dzk8i3gy":"one"," dzk8i3gy ":"two"}',
+      /PETPOOJA_WEBHOOK_TOKENS/,
+    ],
     ["PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/petpooja/webhook", /PETPOOJA_CALLBACK_URL/],
     ["PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook?x=1", /PETPOOJA_CALLBACK_URL/],
   ]) {
@@ -352,6 +366,55 @@ test("valid full production fixture passes preflight", () => {
     assert.equal(result.ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: production client Firebase web config is required and project-pinned", () => {
+  const customerEnv = "burgonomics-foundation-core/.env.production.local";
+  const partnerEnv = "burgonomics-partner/.env.production.local";
+  const mutate = (root, relativePath, transform) => {
+    const file = path.join(root, relativePath);
+    write(file, transform(readFileSync(file, "utf8")));
+  };
+
+  const missing = makeValidFixture();
+  try {
+    mutate(missing, customerEnv, (text) =>
+      text
+        .split("\n")
+        .filter((line) => !line.startsWith("VITE_FIREBASE_AUTH_DOMAIN=") &&
+                         !line.startsWith("VITE_FIREBASE_API_KEY="))
+        .join("\n"),
+    );
+    const result = auditProductionRollout(missing);
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some((p) => p.includes("VITE_FIREBASE_AUTH_DOMAIN")), result.problems.join("\n"));
+    assert.ok(result.problems.some((p) => p.includes("VITE_FIREBASE_API_KEY")), result.problems.join("\n"));
+  } finally {
+    rmSync(missing, { recursive: true, force: true });
+  }
+
+  const wrongProject = makeValidFixture();
+  try {
+    mutate(wrongProject, customerEnv, (text) =>
+      text.replace("burgonomics-prod.firebaseapp.com", "burgonomics-7faa8.firebaseapp.com"),
+    );
+    mutate(wrongProject, partnerEnv, (text) =>
+      text.replace("VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app",
+                   "VITE_FIREBASE_STORAGE_BUCKET="),
+    );
+    const result = auditProductionRollout(wrongProject);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => p.includes("Customer") && p.includes("VITE_FIREBASE_AUTH_DOMAIN")),
+      result.problems.join("\n"),
+    );
+    assert.ok(
+      result.problems.some((p) => p.includes("Partner") && p.includes("VITE_FIREBASE_STORAGE_BUCKET")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(wrongProject, { recursive: true, force: true });
   }
 });
 
@@ -1328,6 +1391,10 @@ test("Petpooja deploy-env gate validates live URL shapes, callback pin and token
     ],
     [{ PETPOOJA_WEBHOOK_TOKENS: '{"dzk8i3gy":"tok#tail"}' }, /newline or #/],
     [{ PETPOOJA_WEBHOOK_TOKENS: '["not-an-object"]' }, /valid JSON object/],
+    [
+      { PETPOOJA_WEBHOOK_TOKENS: '{"dzk8i3gy":"one"," dzk8i3gy ":"two"}' },
+      /unique restID/,
+    ],
     [{ PETPOOJA_STOCK_PUSH_ENABLED: "true" }, /PETPOOJA_STOCK_URL is missing/],
   ];
   for (const [override, expected] of badCases) {
