@@ -309,6 +309,18 @@ jobs:
         run: npm run cap:sync:android
         working-directory: ${{ matrix.path }}
 
+      # Production Android WebView origin (customer only): Firebase Phone
+      # Auth/reCAPTCHA authorizes burgonomics.web.app, not Capacitor's default
+      # https://localhost. Capacitor 8's server.hostname/androidScheme move the
+      # packaged WebView's origin to the authorized host while the assets stay
+      # bundled and served locally. The script rewrites the cap-sync output and
+      # fails closed on remote-URL mode; the partner app has no such constraint
+      # and must not inherit the step.
+      - name: Set Android WebView origin to the production host (customer)
+        if: ${{ matrix.app == 'customer' }}
+        run: node scripts/apply-android-origin.mjs
+        working-directory: ${{ matrix.path }}
+
       # Release gate (partner): boot budget over the dist/ the mobile build
       # just emitted, before any signing task runs.
       - name: Release gate -- partner boot budget

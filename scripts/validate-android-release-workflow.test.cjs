@@ -748,3 +748,47 @@ test("REGRESSION: a root checkout without persist-credentials: false is rejected
   }
 });
 
+/**
+ * 2026-12-21: Firebase Phone Auth rejects the Capacitor WebView's default
+ * https://localhost origin. The customer leg patches the generated
+ * android/app/src/main/assets/capacitor.config.json to the authorized
+ * production host after cap sync, before signing; the step is matrix-scoped to
+ * customer, so the partner leg (whose app has no such constraint) never runs it.
+ */
+test("root AAB lane applies the production Android WebView origin for the customer only", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const problems = releaseGateProblems(yml, {
+    needle: "node scripts/apply-android-origin.mjs",
+    app: "customer",
+    after: "npm run cap:sync:android",
+    before: "./gradlew bundleRelease",
+  });
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const at = yml.indexOf("node scripts/apply-android-origin.mjs");
+  assert.ok(at !== -1, "the origin step is missing");
+  assert.equal(
+    yml.indexOf("node scripts/apply-android-origin.mjs", at + 1),
+    -1,
+    "exactly one origin step: a second one could run for the partner app",
+  );
+});
+
+test("REGRESSION: an unscoped or misplaced origin step is rejected", () => {
+  const fixture = [
+    "      - name: Set Android WebView origin",
+    "        run: node scripts/apply-android-origin.mjs",
+    "        working-directory: ${{ matrix.path }}",
+    "",
+  ].join("\n");
+  const problems = releaseGateProblems(fixture, {
+    needle: "node scripts/apply-android-origin.mjs",
+    app: "customer",
+    after: "npm run cap:sync:android",
+    before: "./gradlew bundleRelease",
+  });
+  assert.ok(problems.some((problem) => /scoped to matrix\.app/.test(problem)), problems.join("\n"));
+  assert.ok(problems.some((problem) => /must run after/.test(problem)), problems.join("\n"));
+  assert.ok(problems.some((problem) => /must run before/.test(problem)), problems.join("\n"));
+});
+
