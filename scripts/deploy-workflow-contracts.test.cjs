@@ -876,3 +876,93 @@ test("the production writer never logs a Borzo/Shadowfax credential value", () =
     "the writer must state that only variable names are logged",
   );
 });
+
+// --- reserved env prefixes (firebase-tools 15.34.2) -------------------------
+
+/**
+ * firebase-tools refuses a functions/.env that assigns X_GOOGLE_*, FIREBASE_*,
+ * EXT_* or KIT_*: those names belong to the Functions runtime. Both deploy
+ * lanes used to write FIREBASE_PROJECT_ID/FIREBASE_REGION, which turns every
+ * deploy into a CLI failure after the approval gate.
+ */
+const RESERVED_ENV_PREFIXES = ["X_GOOGLE_", "FIREBASE_", "EXT_", "KIT_"];
+
+function reservedEnvPrefix(key) {
+  return RESERVED_ENV_PREFIXES.find((prefix) => key.startsWith(prefix)) ?? "";
+}
+
+/** Keys a workflow run body writes with `printf 'KEY=...'`. */
+function printfEnvKeys(text) {
+  return [...text.matchAll(/printf\s+'([A-Za-z_][A-Za-z0-9_]*)=/g)].map((match) => match[1]);
+}
+
+/** Assignment keys in a dotenv-style file; comment lines are not assignments. */
+function dotenvAssignmentKeys(text) {
+  return [...text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)].map((match) => match[1]);
+}
+
+test("no deploy lane writes a reserved env key into functions/.env", () => {
+  const problems = [];
+  for (const [name, text] of DEPLOY_LANES) {
+    for (const key of printfEnvKeys(text)) {
+      const prefix = reservedEnvPrefix(key);
+      if (prefix) problems.push(`${name}: writes reserved env key ${key} (${prefix}*)`);
+    }
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a FIREBASE_ printf key is rejected", () => {
+  const fixture = "printf 'FIREBASE_PROJECT_ID=burgonomics-prod\\n'";
+  assert.ok(printfEnvKeys(fixture).some((key) => reservedEnvPrefix(key) === "FIREBASE_"));
+});
+
+test("functions/.env.example assigns no reserved env key", () => {
+  const text = fs.readFileSync(path.join(ROOT, "functions", ".env.example"), "utf8");
+  const reserved = dotenvAssignmentKeys(text).filter((key) => reservedEnvPrefix(key));
+  assert.deepEqual(reserved, [], `functions/.env.example assigns reserved keys: ${reserved.join(", ")}`);
+});
+
+// --- shared OTP strength + courier host gates --------------------------------
+
+test("deploy lanes run the shared OTP strength gate; production also validates courier hosts", () => {
+  const productionWriter = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(productionWriter, "production env writer missing");
+  assert.match(
+    productionWriter,
+    /node scripts\/release\/production-rollout\.mjs --check-otp --check-provider-hosts/,
+    "production must run both shared gates before writing functions/.env",
+  );
+  const stagingWriter = stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env");
+  assert.ok(stagingWriter, "staging env writer missing");
+  assert.match(stagingWriter, /node scripts\/release\/production-rollout\.mjs --check-otp/);
+  assert.doesNotMatch(
+    stagingWriter,
+    /--check-provider-hosts/,
+    "staging legitimately uses the vendor staging hosts",
+  );
+});
+
+test("REGRESSION: the courier-host gate the workflow runs rejects the Borzo test host", async () => {
+  const { providerBaseUrlProblems } = await import("./release/production-rollout.mjs");
+  const problems = providerBaseUrlProblems("deploy env", {
+    BORZO_BASE_URL: "https://robotapitest-in.borzodelivery.com",
+  });
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /robot-in\.borzodelivery\.com/);
+  assert.deepEqual(
+    providerBaseUrlProblems("deploy env", {
+      BORZO_BASE_URL: "https://robot-in.borzodelivery.com/api/business/1.8",
+    }),
+    [],
+  );
+});
+
+// --- owner risk acceptance legal gate ---------------------------------------
+
+test("the production lane runs the owner risk acceptance legal gate", () => {
+  const step = stepNamed(CODE.deployProduction, "Owner risk acceptance preflight");
+  assert.ok(step, "the legal preflight step is missing");
+  assert.match(step, /node scripts\/release\/production-rollout\.mjs --check-legal/);
+  assert.doesNotMatch(step, /\n\s+if:/, "the legal gate must run for every production dispatch");
+});

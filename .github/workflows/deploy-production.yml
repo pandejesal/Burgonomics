@@ -16,10 +16,11 @@
 #      for every deploy_scope (firestore/storage deployments need credentials
 #      too).
 #   4. For functions-scoped deploys: OTP_HMAC_SECRET must be present (boot
-#      refuses without it); the written functions/.env also sets
-#      BRANCH_SECRETS_STRICT=true (boot refuses production without it) and ships
-#      Petpooja either with its full key set (keys + live URLs) or explicitly as
-#      PETPOOJA_ENABLED=false.
+#      refuses without it) and 32+ chars, not a placeholder; the written
+#      functions/.env also sets BRANCH_SECRETS_STRICT=true (boot refuses
+#      production without it) and ships Petpooja either with its full key set
+#      (keys + live URLs) or explicitly as PETPOOJA_ENABLED=false. Courier
+#      base URLs, when set, must be the live Borzo/Shadowfax hosts.
 #   5. A `test` job (no secrets) runs the targeted env + workflow-contract
 #      suites first; the approval-gated deploy job `needs` it.
 #   6. Optional dispatch providers (Borzo / Shadowfax) are propagated from
@@ -163,6 +164,14 @@ jobs:
           cache: npm
           cache-dependency-path: functions/package-lock.json
 
+      # The owner risk acceptance is a tracked file with an expiry date and a
+      # 30-day age limit. The local rollout enforces it, but a CI dispatch could
+      # bypass that gate entirely, so run the same check here. --check-legal
+      # reads only the acceptance record (plus the generated legal facts when
+      # the app checkout is present) and needs no production env file.
+      - name: Owner risk acceptance preflight (legal gate)
+        run: node scripts/release/production-rollout.mjs --check-legal
+
       # Gate 2: FAIL LOUD when live keys are absent/test/mock. Runs before the
       # .env is written and long before any deploy command. Applies only when
       # functions are in scope (W5-R7-F9): a firestore/storage rules hotfix does
@@ -212,8 +221,10 @@ jobs:
           esac
 
       # A CI checkout has no functions/.env (gitignored); without this the
-      # deploy would ship zero env vars. Only gated values + project identity
-      # are written — never mock defaults. This step is also the fail-before-
+      # deploy would ship zero env vars. Only gated values are written — never
+      # mock defaults, and never reserved FIREBASE_* keys (firebase-tools
+      # refuses them; the Functions runtime supplies GCLOUD_PROJECT /
+      # FUNCTION_REGION itself). This step is also the fail-before-
       # deploy gate for the remaining boot-required secrets: OTP_HMAC_SECRET
       # (mandatory), BRANCH_SECRETS_STRICT=true (written unconditionally),
       # and Petpooja — either its full key set + live URLs, or an explicit
@@ -238,6 +249,12 @@ jobs:
             echo "::error::OTP_HMAC_SECRET secret is absent in the production environment — refusing to deploy (functions boot requires it)"
             exit 1
           fi
+          # Shared gates (scripts/release/production-rollout.mjs): the OTP
+          # secret must be 32+ chars and not a placeholder (the same rule the
+          # local rollout preflight enforces), and an explicitly configured
+          # courier base URL must be the live vendor host, never a test or
+          # staging one.
+          node scripts/release/production-rollout.mjs --check-otp --check-provider-hosts
           petpooja_keys_present=0
           for v in PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET; do
             if [ -n "${!v:-}" ]; then petpooja_keys_present=$((petpooja_keys_present + 1)); fi
@@ -345,8 +362,6 @@ jobs:
           fi
           {
             printf 'BURGONOMICS_ENV=production\n'
-            printf 'FIREBASE_PROJECT_ID=burgonomics-prod\n'
-            printf 'FIREBASE_REGION=asia-south1\n'
             printf 'BRANCH_SECRETS_STRICT=true\n'
             if [ "$petpooja_only" != "true" ]; then
               printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"

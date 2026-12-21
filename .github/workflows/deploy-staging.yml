@@ -177,6 +177,9 @@ jobs:
             echo "::error::OTP_HMAC_SECRET secret is absent in the staging environment — refusing to deploy (functions boot requires it)"
             exit 1
           fi
+          # Shared strength gate (scripts/release/production-rollout.mjs): a
+          # present OTP secret must be 32+ chars and not a placeholder.
+          node scripts/release/production-rollout.mjs --check-otp
           petpooja_keys_present=0
           for v in PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET; do
             if [ -n "${!v:-}" ]; then petpooja_keys_present=$((petpooja_keys_present + 1)); fi
@@ -239,8 +242,6 @@ jobs:
           fi
           {
             printf 'BURGONOMICS_ENV=staging\n'
-            printf 'FIREBASE_PROJECT_ID=burgonomics-7faa8\n'
-            printf 'FIREBASE_REGION=asia-south1\n'
             printf 'BRANCH_SECRETS_STRICT=true\n'
             if [ "$petpooja_only" != "true" ]; then
               printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"

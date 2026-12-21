@@ -4,13 +4,20 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import {
+  adcCandidatePaths,
   auditEnvSwapState,
+  auditOwnerAcceptances,
   auditProductionRollout,
+  isTruthyEnv,
   OWNER_ACCEPTANCE_SCHEMA_VERSION,
+  otpSecretProblems,
   parseEnvText,
   parseLegalFactMissingSections,
+  providerBaseUrlProblems,
   REPO_ROOT,
   requireAdc,
+  reservedEnvKeyProblems,
+  verifyStoreSurface,
 } from "./production-rollout.mjs";
 
 function write(file, content) {
@@ -91,12 +98,179 @@ function makeValidFixture() {
   return root;
 }
 
-test("parseEnvText handles comments, blank lines and quotes", () => {
-  assert.deepEqual(parseEnvText('A=1\r\n# comment\nB="two words"\nC=\'three\'\n'), {
+test("parseEnvText handles comments, blank lines, export and quotes", () => {
+  const problems = [];
+  const values = parseEnvText(
+    'A=1\r\n# comment\nexport B="two words"\nC=\'three\'\nD=unquoted # comment\nE="hash # kept"\nF=no-space#truncated\n',
+    problems,
+  );
+  assert.deepEqual(problems, []);
+  assert.deepEqual(values, {
     A: "1",
     B: "two words",
     C: "three",
+    D: "unquoted",
+    E: "hash # kept",
+    F: "no-space",
   });
+});
+
+test("parseEnvText reports unparseable non-comment lines instead of silently ignoring them", () => {
+  const problems = [];
+  const values = parseEnvText("GOOD=1\nnot a dotenv line\nBAREFOO\n", problems);
+  assert.deepEqual(values, { GOOD: "1" });
+  assert.equal(problems.length, 2);
+  assert.match(problems[0], /line 2/);
+  assert.match(problems[1], /line 3/);
+  // The line itself may hold a secret: only the line number is reported.
+  assert.ok(problems.every((problem) => !problem.includes("not a dotenv line")));
+});
+
+test("parseEnvText reads a quoted value across lines like dotenv, and flags an unterminated one", () => {
+  const problems = [];
+  const values = parseEnvText('PEM="line one\nline two"\nNEXT=ok\n', problems);
+  assert.deepEqual(problems, []);
+  assert.equal(values.PEM, "line one\nline two");
+  assert.equal(values.NEXT, "ok");
+
+  const broken = [];
+  parseEnvText('BROKEN="never closed\n', broken);
+  assert.equal(broken.length, 1);
+  assert.match(broken[0], /unterminated/);
+});
+
+test("REGRESSION: export PETPOOJA_ONLY=true is parsed and blocks the full rollout", () => {
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) => text.replace("PETPOOJA_ONLY=false", "export PETPOOJA_ONLY=true"));
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((problem) => problem.includes("PETPOOJA_ONLY=true")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: an unparseable line in the production profile blocks the preflight", () => {
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) => `${text}\nthis line is not a dotenv assignment\n`);
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some(
+        (problem) => problem.includes("functions/.env.burgonomics-prod") && problem.includes("not a KEY=value"),
+      ),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: reserved env prefixes in the production profile fail the preflight", () => {
+  // firebase-tools 15.34.2 refuses an env file assigning X_GOOGLE_*, FIREBASE_*,
+  // EXT_* or KIT_*; the runtime supplies the project/region itself.
+  for (const key of ["FIREBASE_PROJECT_ID", "FIREBASE_REGION", "X_GOOGLE_ANALYTICS", "EXT_SOMETHING", "KIT_FOO"]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => `${text}\n${key}=whatever\n`);
+      const result = auditProductionRollout(root);
+      assert.equal(result.ok, false, `${key} must fail`);
+      assert.ok(
+        result.problems.some((problem) => problem.includes(key) && problem.includes("reserves")),
+        `${key}: ${result.problems.join("\n")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  assert.deepEqual(reservedEnvKeyProblems("fixture", { NORMAL_KEY: "1" }), []);
+});
+
+test("PETPOOJA_ENABLED accepts the runtime truthy spellings (true/1/yes/on, case-insensitive)", () => {
+  for (const value of ["true", "1", "yes", "on", "TRUE", " On "]) {
+    assert.equal(isTruthyEnv(value), true, value);
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => text.replace("PETPOOJA_ENABLED=true", `PETPOOJA_ENABLED=${value}`));
+      assert.deepEqual(auditProductionRollout(root).problems, [], value);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  for (const value of ["false", "0", "no", "off", "maybe", ""]) {
+    assert.equal(isTruthyEnv(value), false, value);
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => text.replace("PETPOOJA_ENABLED=true", `PETPOOJA_ENABLED=${value}`));
+      assert.ok(
+        auditProductionRollout(root).problems.some((problem) => problem.includes("PETPOOJA_ENABLED")),
+        value,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("REGRESSION: a courier base URL on a test/staging host fails the preflight", () => {
+  // The vendor's documented live hosts; the test/staging hosts must be refused.
+  assert.deepEqual(
+    providerBaseUrlProblems("fixture", {
+      BORZO_BASE_URL: "https://robot-in.borzodelivery.com/api/business/1.8",
+      SHADOWFAX_BASE_URL: "https://api.shadowfax.in",
+    }),
+    [],
+  );
+  for (const [name, value, expectedHost] of [
+    ["BORZO_BASE_URL", "https://robotapitest-in.borzodelivery.com", "robot-in.borzodelivery.com"],
+    ["SHADOWFAX_BASE_URL", "https://hlbackend.staging.shadowfax.in", "api.shadowfax.in"],
+    ["BORZO_BASE_URL", "http://robot-in.borzodelivery.com", "https"],
+  ]) {
+    const problems = providerBaseUrlProblems("fixture", { [name]: value });
+    assert.equal(problems.length, 1, `${name}=${value}: ${problems.join("\n")}`);
+    assert.ok(problems[0].includes(name));
+    assert.ok(problems[0].includes(expectedHost), problems[0]);
+  }
+});
+
+test("REGRESSION: OTP_HMAC_SECRET must be 32+ chars and not a placeholder", () => {
+  assert.deepEqual(otpSecretProblems("OTP", "0123456789abcdef0123456789abcdef"), []);
+  assert.deepEqual(otpSecretProblems("OTP", "a".repeat(32)), []);
+  // Absent is gated by the caller (the Petpooja-only profile may skip it).
+  assert.deepEqual(otpSecretProblems("OTP", ""), []);
+  assert.match(otpSecretProblems("OTP", "short-secret")[0], /too short/);
+  assert.match(otpSecretProblems("OTP", `${"x".repeat(32)}placeholder`)[0], /placeholder/);
+  assert.match(otpSecretProblems("OTP", "mock-0123456789abcdef0123456789abcdef")[0], /placeholder/);
+});
+
+test("REGRESSION: the Partner VITE_API_BASE must be the API root, not a sub-path", () => {
+  // Partner code appends paths (e.g. /admin/ratings) to VITE_API_BASE, so a
+  // base that already carries a path requests /api/admin/admin/ratings.
+  const root = makeValidFixture();
+  try {
+    write(
+      path.join(root, "burgonomics-partner/.env.production.local"),
+      [
+        "VITE_APP_ENV=production",
+        "VITE_FIREBASE_PROJECT_ID=burgonomics-prod",
+        "VITE_FUNCTIONS_API_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api",
+        "VITE_API_BASE=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/admin",
+      ].join("\n"),
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((problem) => problem.includes("Partner") && problem.includes("VITE_API_BASE")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("valid full production fixture passes preflight", () => {
@@ -481,6 +655,122 @@ test("an explicit readable GOOGLE_APPLICATION_CREDENTIALS passes; unset falls ba
     problems = [];
     requireAdc(problems, { USERPROFILE: home, APPDATA: path.join(root, "nowhere-appdata") });
     assert.deepEqual(problems, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: empty APPDATA/USERPROFILE never yields a relative ADC path", () => {
+  // path.join("", "gcloud", ...) is relative and existsSync would resolve it
+  // against the cwd, so an unrelated ./gcloud file could satisfy the check.
+  assert.deepEqual(adcCandidatePaths({}, "win32"), []);
+  assert.deepEqual(adcCandidatePaths({ APPDATA: "", USERPROFILE: "", HOME: "" }, "win32"), []);
+  assert.deepEqual(adcCandidatePaths({ APPDATA: "C:\\Users\\x\\AppData\\Roaming" }, "win32"), [
+    path.join("C:\\Users\\x\\AppData\\Roaming", "gcloud", "application_default_credentials.json"),
+  ]);
+  // APPDATA is a Windows location: it is ignored on other platforms.
+  assert.deepEqual(adcCandidatePaths({ APPDATA: "/tmp/appdata" }, "linux"), []);
+  assert.deepEqual(adcCandidatePaths({ HOME: "/home/x" }, "linux"), [
+    path.join("/home/x", ".config", "gcloud", "application_default_credentials.json"),
+  ]);
+
+  const problems = [];
+  requireAdc(problems, { USERPROFILE: "", APPDATA: "" }, "win32");
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /Application Default Credentials are missing/);
+});
+
+function fakeResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+  };
+}
+
+test("post-deploy store-surface verification passes only for the full API payloads", async () => {
+  const fullApi = async (url) =>
+    url.endsWith("/menu-scope")
+      ? fakeResponse(200, { restId: "dzk8i3gy" })
+      : fakeResponse(200, { branchId: "hl-road", acceptsOnline: true });
+  assert.equal(await verifyStoreSurface({ fetchImpl: fullApi, attempts: 1, delayMs: 0 }), true);
+
+  // The Petpooja-only profile still answers /health but refuses these routes.
+  const posOnly = async () => fakeResponse(503, { code: "PETPOOJA_ONLY", error: "This deployment serves only the Petpooja bridge." });
+  await assert.rejects(
+    () => verifyStoreSurface({ fetchImpl: posOnly, attempts: 2, delayMs: 0 }),
+    /PETPOOJA_ONLY/,
+  );
+
+  // A bare 503 without the typed body still fails.
+  const bare503 = async () => fakeResponse(503, "upstream unavailable");
+  await assert.rejects(() => verifyStoreSurface({ fetchImpl: bare503, attempts: 1, delayMs: 0 }), /HTTP 503/);
+
+  // A 200 with a malformed payload is not evidence either.
+  const missingRestId = async (url) =>
+    url.endsWith("/menu-scope")
+      ? fakeResponse(200, {})
+      : fakeResponse(200, { branchId: "hl-road", acceptsOnline: true });
+  await assert.rejects(() => verifyStoreSurface({ fetchImpl: missingRestId, attempts: 1, delayMs: 0 }), /restId/);
+
+  const missingAcceptFlag = async (url) =>
+    url.endsWith("/menu-scope")
+      ? fakeResponse(200, { restId: "dzk8i3gy" })
+      : fakeResponse(200, { branchId: "hl-road" });
+  await assert.rejects(
+    () => verifyStoreSurface({ fetchImpl: missingAcceptFlag, attempts: 1, delayMs: 0 }),
+    /acceptsOnline/,
+  );
+});
+
+test("the CI legal gate validates the acceptance record without the local env files", () => {
+  const root = makeValidFixture();
+  try {
+    // A CI checkout has no functions/.env profile and usually no app repo
+    // legal-facts file: the acceptance record alone is still validated.
+    rmSync(path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"), { force: true });
+    write(path.join(root, "_config/owner-risk-acceptances.json"), JSON.stringify({ schemaVersion: 1, acceptances: [ownerAcceptance()] }));
+    const valid = auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW });
+    assert.deepEqual(valid.problems, [], valid.problems.join("\n"));
+    assert.equal(valid.ok, true);
+    assert.equal(valid.warnings.length, 1);
+
+    // When the legal facts ARE present, the acceptance is matched to the
+    // blocking token ids (a valid one still passes, a stale one does not).
+    write(path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"), fssaiLegalFacts());
+    assert.equal(auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW }).ok, true);
+    write(
+      path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"),
+      fssaiLegalFacts({ blockingTokenIds: ["another-fact"] }),
+    );
+    const stale = auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW });
+    assert.equal(stale.ok, false);
+    assert.ok(stale.problems.some((problem) => problem.includes("is stale")), stale.problems.join("\n"));
+
+    // A blocking fact with no acceptance entry at all is refused.
+    write(path.join(root, "_config/owner-risk-acceptances.json"), JSON.stringify({ schemaVersion: 1, acceptances: [] }));
+    const noAcceptance = auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW });
+    assert.equal(noAcceptance.ok, false);
+    assert.ok(
+      noAcceptance.problems.some((problem) => problem.includes("no valid owner risk acceptance")),
+      noAcceptance.problems.join("\n"),
+    );
+
+    write(
+      path.join(root, "_config/owner-risk-acceptances.json"),
+      JSON.stringify({ schemaVersion: 1, acceptances: [ownerAcceptance({ expiresAt: "2026-12-21" })] }),
+    );
+    const expired = auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW });
+    assert.equal(expired.ok, false);
+    assert.ok(expired.problems.some((problem) => /expired on 2026-12-21/.test(problem)), expired.problems.join("\n"));
+
+    write(path.join(root, "_config/owner-risk-acceptances.json"), "{ not json");
+    assert.equal(auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW }).ok, false);
+
+    rmSync(path.join(root, "_config/owner-risk-acceptances.json"), { force: true });
+    const missing = auditOwnerAcceptances(root, { now: ACCEPTANCE_NOW });
+    assert.equal(missing.ok, false);
+    assert.ok(missing.problems.some((problem) => problem.includes("is missing")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

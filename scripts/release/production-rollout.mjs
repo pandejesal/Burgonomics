@@ -93,23 +93,159 @@ export const OWNER_ACCEPTANCE_ALLOWED_FACT_IDS = Object.freeze(["fssai-per-outle
 export const OWNER_ACCEPTANCE_TIME_ZONE = "Asia/Kolkata";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export function parseEnvText(text) {
+/**
+ * Env prefixes firebase-tools (15.34.2) reserves for the Functions runtime.
+ * An env file that assigns one of these is refused at deploy time, so the
+ * preflight must reject it before an operator ever reaches the CLI.
+ */
+export const RESERVED_ENV_PREFIXES = Object.freeze(["X_GOOGLE_", "FIREBASE_", "EXT_", "KIT_"]);
+
+/** The reserved prefix `key` starts with, or "" when it is a normal key. */
+export function reservedEnvKeyPrefix(key) {
+  return RESERVED_ENV_PREFIXES.find((prefix) => String(key).startsWith(prefix)) ?? "";
+}
+
+/** Problems for every reserved-prefix assignment in a parsed env object. */
+export function reservedEnvKeyProblems(label, env) {
+  const problems = [];
+  for (const key of Object.keys(env ?? {})) {
+    const prefix = reservedEnvKeyPrefix(key);
+    if (!prefix) continue;
+    problems.push(
+      `${label} sets ${key}; firebase-tools reserves the ${prefix}* prefix and refuses to deploy an env file containing it (the Functions runtime supplies GCLOUD_PROJECT / FUNCTION_REGION itself)`,
+    );
+  }
+  return problems;
+}
+
+/** Index of the first `quote` not escaped by a backslash, or -1. */
+function closingQuoteIndex(text, quote) {
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== quote) continue;
+    let backslashes = 0;
+    for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) backslashes += 1;
+    if (backslashes % 2 === 0) return index;
+  }
+  return -1;
+}
+
+/**
+ * Parse a dotenv file the way firebase-tools/dotenv reads functions/.env:
+ * `export KEY=value` is accepted, an unquoted value stops at the first `#`,
+ * a quoted value keeps its `#` and may span lines, and blank/comment lines are
+ * skipped. Unlike dotenv's permissive scan, a non-comment line that is not an
+ * assignment is NOT silently ignored: when a `problems` array is supplied it
+ * receives one entry per malformed line. The entry names only the line number
+ * and the reason, never the line text (it may hold a secret).
+ */
+export function parseEnvText(text, problems = null) {
   const values = {};
-  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
-    const line = rawLine.trim();
+  const lines = String(text ?? "").split(/\r?\n/);
+  const report = (lineNumber, message) => {
+    if (Array.isArray(problems)) problems.push(`line ${lineNumber}: ${message}`);
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
     if (!line || line.startsWith("#")) continue;
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) continue;
-    let value = match[2].trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+    const assignment = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!assignment) {
+      report(index + 1, "not a KEY=value assignment (dotenv would silently ignore it)");
+      continue;
     }
-    values[match[1]] = value;
+    const key = assignment[1];
+    const rawValue = assignment[2];
+    const quote = rawValue[0];
+    if (quote === "'" || quote === '"' || quote === "`") {
+      const startLine = index + 1;
+      let collected = rawValue.slice(1);
+      let closing = closingQuoteIndex(collected, quote);
+      while (closing === -1 && index + 1 < lines.length) {
+        index += 1;
+        collected += `\n${lines[index]}`;
+        closing = closingQuoteIndex(collected, quote);
+      }
+      if (closing === -1) {
+        report(startLine, `unterminated ${quote} value for ${key}`);
+        continue;
+      }
+      const trailing = collected.slice(closing + 1).trim();
+      if (trailing && !trailing.startsWith("#")) {
+        report(startLine, `unexpected text after the closing quote of ${key}`);
+      }
+      let value = collected.slice(0, closing);
+      // dotenv only expands escapes in double-quoted values.
+      if (quote === '"') value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+      values[key] = value;
+    } else {
+      values[key] = rawValue.split("#")[0].trim();
+    }
   }
   return values;
+}
+
+/**
+ * Live courier hosts (functions/src/config/env.ts): a production profile that
+ * names a vendor test/staging host would quote or book against the wrong
+ * environment. The path is free-form (documented API version prefixes), so
+ * only the hostname is pinned.
+ */
+export const LIVE_PROVIDER_HOSTS = Object.freeze({
+  BORZO_BASE_URL: "robot-in.borzodelivery.com",
+  SHADOWFAX_BASE_URL: "api.shadowfax.in",
+});
+
+/** Problems for courier base URLs that are not the production host. */
+export function providerBaseUrlProblems(label, env) {
+  const problems = [];
+  for (const [name, liveHost] of Object.entries(LIVE_PROVIDER_HOSTS)) {
+    const raw = String(env?.[name] ?? "").trim();
+    if (!raw) continue;
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      problems.push(`${label} ${name} must be a valid https URL`);
+      continue;
+    }
+    if (url.protocol !== "https:") {
+      problems.push(`${label} ${name} must use https (got ${url.protocol.replace(":", "")})`);
+    } else if (url.hostname !== liveHost) {
+      problems.push(
+        `${label} ${name} points at ${url.hostname}; production must use the live courier host ${liveHost} (test/staging hosts book test or wrong riders)`,
+      );
+    }
+  }
+  return problems;
+}
+
+/** Minimum length for OTP_HMAC_SECRET (an HMAC-SHA256 key, e.g. 32 random bytes). */
+export const OTP_HMAC_MIN_LENGTH = 32;
+
+/** Problems for a non-empty OTP secret; an absent value is gated by the caller. */
+export function otpSecretProblems(label, value) {
+  const secret = String(value ?? "").trim();
+  if (!secret) return [];
+  const problems = [];
+  if (secret.length < OTP_HMAC_MIN_LENGTH) {
+    problems.push(
+      `${label} is too short (${secret.length} chars; need at least ${OTP_HMAC_MIN_LENGTH})`,
+    );
+  }
+  if (MOCKLIKE.test(secret)) {
+    problems.push(`${label} looks like a placeholder (mock/example/placeholder/changeme/xxxx)`);
+  }
+  return problems;
+}
+
+/**
+ * The truthy spellings functions/src/config/env.ts parsePetpoojaEnabled accepts
+ * (trimmed + lowercased), so the preflight and the deploy writer agree with the
+ * runtime instead of rejecting "1"/"yes"/"on".
+ */
+export const TRUTHY_ENV_VALUES = Object.freeze(["true", "1", "yes", "on"]);
+
+export function isTruthyEnv(value) {
+  return TRUTHY_ENV_VALUES.includes(String(value ?? "").trim().toLowerCase());
 }
 
 function readText(file) {
@@ -117,6 +253,7 @@ function readText(file) {
 }
 
 function checkServerEnv(problems, env) {
+  problems.push(...reservedEnvKeyProblems("functions/.env.burgonomics-prod", env));
   if (!env.BURGONOMICS_ENV) {
     problems.push("functions/.env.burgonomics-prod is missing BURGONOMICS_ENV=production");
   } else if (env.BURGONOMICS_ENV !== "production") {
@@ -146,8 +283,10 @@ function checkServerEnv(problems, env) {
     problems.push("functions/.env.burgonomics-prod RAZORPAY_WEBHOOK_SECRET is missing or looks like a placeholder");
   }
   const otpSecret = (env.OTP_HMAC_SECRET ?? "").trim();
-  if (otpSecret.length < 32 || MOCKLIKE.test(otpSecret)) {
+  if (!otpSecret) {
     problems.push("functions/.env.burgonomics-prod OTP_HMAC_SECRET is missing or too short");
+  } else {
+    problems.push(...otpSecretProblems("functions/.env.burgonomics-prod OTP_HMAC_SECRET", otpSecret));
   }
 
   // Boot-fatal runtime contract (functions/src/config/runtimeGuard.ts): in
@@ -163,8 +302,10 @@ function checkServerEnv(problems, env) {
     );
   }
 
-  if ((env.PETPOOJA_ENABLED ?? "").trim().toLowerCase() !== "true") {
-    problems.push("functions/.env.burgonomics-prod PETPOOJA_ENABLED must be true for the live bridge");
+  if (!isTruthyEnv(env.PETPOOJA_ENABLED)) {
+    problems.push(
+      "functions/.env.burgonomics-prod PETPOOJA_ENABLED must be true for the live bridge (accepted: true/1/yes/on)",
+    );
   }
   for (const name of ["PETPOOJA_APP_KEY", "PETPOOJA_APP_SECRET", "PETPOOJA_ACCESS_TOKEN", "PETPOOJA_WEBHOOK_SECRET"]) {
     if (!(env[name] ?? "").trim()) {
@@ -185,6 +326,8 @@ function checkServerEnv(problems, env) {
       problems.push(`functions/.env.burgonomics-prod ${name} still points at a staging/sandbox host`);
     }
   }
+
+  problems.push(...providerBaseUrlProblems("functions/.env.burgonomics-prod", env));
 
   // functions/src/config/env.ts enables the outbound stock push only on the
   // EXACT string "true" (`process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true"`,
@@ -229,13 +372,19 @@ function checkClientBase(problems, label, env) {
   }
 }
 
-/** True when `value` is an https URL on the production Cloud Functions host. */
+/**
+ * True when `value` is an https URL on the production Cloud Functions host
+ * whose path ends at the API root. Callers append their own paths
+ * (`adminRatingsService` builds `${baseUrl}/admin/ratings`), so a base that
+ * already carries a path would silently request `/api/admin/admin/ratings`.
+ */
 function isProductionApiBase(value) {
   const trimmed = (value ?? "").trim();
   if (!trimmed) return false;
   try {
     const url = new URL(trimmed);
-    return url.protocol === "https:" && url.hostname === new URL(PRODUCTION_API).hostname;
+    const path = url.pathname.replace(/\/+$/, "");
+    return url.protocol === "https:" && url.hostname === new URL(PRODUCTION_API).hostname && path === "/api";
   } catch {
     return false;
   }
@@ -287,7 +436,9 @@ function checkPartnerEnv(problems, label, env) {
       `${label} VITE_API_BASE is missing (Partner production builds fail closed without it; expected ${PRODUCTION_API})`,
     );
   } else if (!isProductionApiBase(apiBase)) {
-    problems.push(`${label} VITE_API_BASE must be an https ${PRODUCTION_PROJECT} Cloud Functions URL (got a non-production value)`);
+    problems.push(
+      `${label} VITE_API_BASE must be the https ${PRODUCTION_PROJECT} Cloud Functions API root (${PRODUCTION_API}) with no extra path — Partner code appends paths like /admin/ratings to it`,
+    );
   }
 }
 
@@ -445,7 +596,7 @@ function acceptanceLabel(acceptance) {
  * warning that names the accepted risk. A fact that is no longer blocking
  * makes its acceptance stale: it must be removed, not silently retained.
  */
-export function validateOwnerAcceptance(acceptance, { now = new Date(), blockingIds = [] } = {}) {
+export function validateOwnerAcceptance(acceptance, { now = new Date(), blockingIds = null } = {}) {
   const problems = [];
   const warnings = [];
   if (!acceptance || typeof acceptance !== "object" || Array.isArray(acceptance)) {
@@ -461,7 +612,10 @@ export function validateOwnerAcceptance(acceptance, { now = new Date(), blocking
         `${label}: "${factId}" is not an owner-waivable fact; only ${OWNER_ACCEPTANCE_ALLOWED_FACT_IDS.map((id) => `"${id}"`).join(", ")} may be accepted, every other fact must be supplied and verified`,
       );
     }
-    if (!blockingIds.includes(factId)) {
+    // blockingIds is null when the generated legal facts are not available
+    // (a CI checkout without the app repo): staleness cannot be judged then,
+    // so it is skipped rather than guessed.
+    if (Array.isArray(blockingIds) && !blockingIds.includes(factId)) {
       problems.push(
         `${label} is stale: "${factId}" is not a current release-blocking fact in LEGAL-FACTS-NEEDED.md Part 2; remove it from ${OWNER_RISK_ACCEPTANCES_PATH} or re-justify it when the fact blocks again`,
       );
@@ -645,6 +799,87 @@ function checkLegalFacts(problems, warnings, root, legalFacts, now) {
   }
 }
 
+/**
+ * Owner risk acceptance check for CI (`--check-legal`): validates the tracked
+ * acceptance record without needing the local production profile files. When
+ * the generated legal facts are checked out, each acceptance is also matched
+ * against the release-blocking token ids it reports; in a CI checkout without
+ * the app repo, staleness cannot be judged and is skipped, but an expired,
+ * future-dated, over-age, malformed or out-of-scope acceptance still fails.
+ */
+export function auditOwnerAcceptances(root = REPO_ROOT, options = {}) {
+  const now = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : new Date();
+  const problems = [];
+  const warnings = [];
+  const acceptancesPath = path.join(root, OWNER_RISK_ACCEPTANCES_PATH);
+  if (!existsSync(acceptancesPath)) {
+    problems.push(
+      `${OWNER_RISK_ACCEPTANCES_PATH} is missing; an owner risk acceptance cannot be proven current (restore it, or retire --check-legal deliberately)`,
+    );
+    return { ok: false, problems, warnings };
+  }
+  let record;
+  try {
+    record = JSON.parse(readText(acceptancesPath));
+  } catch {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} is not valid JSON; the owner risk acceptance file must parse`);
+    return { ok: false, problems, warnings };
+  }
+  if (record?.schemaVersion !== OWNER_ACCEPTANCE_SCHEMA_VERSION) {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} schemaVersion must be ${OWNER_ACCEPTANCE_SCHEMA_VERSION}`);
+  }
+  if (!Array.isArray(record?.acceptances)) {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} must contain an acceptances array`);
+    return { ok: false, problems, warnings };
+  }
+  const legalFactsPath = path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md");
+  let blockingIds = null;
+  if (existsSync(legalFactsPath)) {
+    blockingIds = [
+      ...new Set(
+        parseLegalFactSections(readText(legalFactsPath))
+          .filter((section) => isBlockingImpact(section.impact))
+          .map((section) => section.tokenId)
+          .filter(Boolean),
+      ),
+    ];
+  }
+  const acceptedIds = new Set();
+  for (const acceptance of record.acceptances) {
+    const result = validateOwnerAcceptance(acceptance, { now, blockingIds });
+    problems.push(...result.problems);
+    warnings.push(...result.warnings);
+    if (result.problems.length === 0 && typeof acceptance?.factId === "string") {
+      acceptedIds.add(acceptance.factId.trim());
+    }
+  }
+  // A blocking fact with no acceptance at all is the "blocking missing" case:
+  // only judgeable when the legal facts are present.
+  if (Array.isArray(blockingIds)) {
+    for (const factId of blockingIds) {
+      if (!acceptedIds.has(factId)) {
+        problems.push(
+          `Legal fact "${factId}" is release-blocking and has no valid owner risk acceptance in ${OWNER_RISK_ACCEPTANCES_PATH} (supply and verify the fact, or record an explicit, scoped, unexpired acceptance)`,
+        );
+      }
+    }
+  }
+  return { ok: problems.length === 0, problems, warnings };
+}
+
+/**
+ * Read one env file, turning every dotenv parse problem into a labelled
+ * preflight problem. A missing file yields {} (the caller decides whether that
+ * is fatal).
+ */
+function readEnvFile(problems, label, file) {
+  if (!existsSync(file)) return {};
+  const parseProblems = [];
+  const values = parseEnvText(readText(file), parseProblems);
+  for (const problem of parseProblems) problems.push(`${label}: ${problem}`);
+  return values;
+}
+
 export function auditProductionRollout(root = REPO_ROOT, options = {}) {
   const now = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : new Date();
   const problems = [];
@@ -657,17 +892,17 @@ export function auditProductionRollout(root = REPO_ROOT, options = {}) {
     problems.push("functions/.env.burgonomics-prod is missing");
     return { ok: false, problems, warnings };
   }
-  const serverEnv = parseEnvText(readText(serverEnvPath));
+  const serverEnv = readEnvFile(problems, "functions/.env.burgonomics-prod", serverEnvPath);
   checkServerEnv(problems, serverEnv);
 
-  const customerEnv = parseEnvText(readText(customerEnvPath));
+  const customerEnv = readEnvFile(problems, "Customer .env.production.local", customerEnvPath);
   if (!existsSync(customerEnvPath)) problems.push("burgonomics-foundation-core/.env.production.local is missing");
   checkCustomerEnv(problems, "Customer .env.production.local", customerEnv);
   if (customerEnv.VITE_RAZORPAY_KEY_ID && serverEnv.RAZORPAY_KEY_ID && customerEnv.VITE_RAZORPAY_KEY_ID.trim() !== serverEnv.RAZORPAY_KEY_ID.trim()) {
     problems.push("Customer VITE_RAZORPAY_KEY_ID does not match functions RAZORPAY_KEY_ID");
   }
 
-  const partnerEnv = parseEnvText(readText(partnerEnvPath));
+  const partnerEnv = readEnvFile(problems, "Partner .env.production.local", partnerEnvPath);
   if (!existsSync(partnerEnvPath)) problems.push("burgonomics-partner/.env.production.local is missing");
   checkPartnerEnv(problems, "Partner .env.production.local", partnerEnv);
   checkNativeConfigs(problems, root);
@@ -725,6 +960,23 @@ function run(command, args, options = {}) {
 }
 
 /**
+ * Absolute well-known ADC paths for `env`, in the order gcloud itself uses.
+ *
+ * The Windows APPDATA location is only consulted on Windows and only when
+ * APPDATA is non-empty: `path.join("", "gcloud", ...)` yields a RELATIVE path
+ * that existsSync resolves against the current directory, which could silently
+ * accept an unrelated file. USERPROFILE/HOME is likewise skipped when empty.
+ */
+export function adcCandidatePaths(env = process.env, platform = process.platform) {
+  const candidates = [];
+  const home = (env.USERPROFILE || env.HOME || "").trim();
+  if (home) candidates.push(path.join(home, ".config", "gcloud", "application_default_credentials.json"));
+  const appData = platform === "win32" ? (env.APPDATA || "").trim() : "";
+  if (appData) candidates.push(path.join(appData, "gcloud", "application_default_credentials.json"));
+  return candidates;
+}
+
+/**
  * ADC presence check. An explicitly configured GOOGLE_APPLICATION_CREDENTIALS
  * is authoritative: when it points at a missing, non-file or unreadable path we
  * report that exact path and stop. Silently falling back to the default gcloud
@@ -733,7 +985,7 @@ function run(command, args, options = {}) {
  * never read into this process, so no credential content can reach a log.
  * `env` is injectable for tests.
  */
-export function requireAdc(problems, env = process.env) {
+export function requireAdc(problems, env = process.env, platform = process.platform) {
   const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
   if (explicit) {
     let usable = false;
@@ -750,10 +1002,7 @@ export function requireAdc(problems, env = process.env) {
     }
     return;
   }
-  const home = env.USERPROFILE || env.HOME || "";
-  const defaultAdc = path.join(home, ".config", "gcloud", "application_default_credentials.json");
-  const winAdc = path.join(env.APPDATA || "", "gcloud", "application_default_credentials.json");
-  if (!existsSync(defaultAdc) && !existsSync(winAdc)) {
+  if (!adcCandidatePaths(env, platform).some((candidate) => existsSync(candidate))) {
     problems.push("Application Default Credentials are missing; run gcloud auth application-default login before the live rollout");
   }
 }
@@ -774,15 +1023,123 @@ async function verifyHealth(attempts = 6) {
   throw new Error(`production health check failed: ${last}`);
 }
 
+/** One anonymous store route used as post-deploy evidence of the full API. */
+const STORE_SURFACE_PROBES = Object.freeze([
+  {
+    name: "menu-scope",
+    path: "/stores/str_001/menu-scope",
+    expectation: "a non-empty restId",
+    valid: (body) => typeof body?.restId === "string" && body.restId.trim() !== "",
+  },
+  {
+    name: "checkout-config",
+    path: "/stores/str_001/checkout-config",
+    expectation: "a non-empty branchId and a boolean acceptsOnline",
+    valid: (body) =>
+      typeof body?.branchId === "string" &&
+      body.branchId.trim() !== "" &&
+      typeof body?.acceptsOnline === "boolean",
+  },
+]);
+
+async function readProbe(fetchImpl, url) {
+  const response = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+  const text = typeof response.text === "function" ? await response.text() : "";
+  let body = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  return { response, body, text };
+}
+
+/**
+ * Post-deploy store-surface probe: `/health` proves the process is up, but a
+ * PETPOOJA_ONLY boot still answers `/health`. These two anonymous store routes
+ * are the evidence that the FULL API is serving: menu-scope must return the
+ * outlet restId and checkout-config the branch link + acceptsOnline. A 503
+ * (the PETPOOJA_ONLY refusal) or a malformed payload fails the rollout.
+ *
+ * `fetchImpl`/`attempts`/`delayMs` are injectable so tests never touch the
+ * network.
+ */
+export async function verifyStoreSurface({
+  fetchImpl = globalThis.fetch,
+  apiBase = PRODUCTION_API,
+  attempts = 6,
+  delayMs = 5000,
+} = {}) {
+  let last = "";
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      for (const probe of STORE_SURFACE_PROBES) {
+        const url = `${apiBase}${probe.path}`;
+        const { response, body, text } = await readProbe(fetchImpl, url);
+        if (body?.code === "PETPOOJA_ONLY") {
+          throw new Error(
+            `${url} still answers PETPOOJA_ONLY (HTTP ${response.status}): the deployment is the POS-only profile, not the full API`,
+          );
+        }
+        if (response.status === 503) {
+          throw new Error(
+            `${url} answered HTTP 503${body?.code ? ` (${body.code})` : ""}: the API is not serving the store surface`,
+          );
+        }
+        if (!response.ok) throw new Error(`${url} answered HTTP ${response.status}: ${text.slice(0, 200)}`);
+        if (!probe.valid(body)) throw new Error(`${url} did not return ${probe.expectation}: ${text.slice(0, 200)}`);
+      }
+      return true;
+    } catch (error) {
+      last = error?.message ?? String(error);
+    }
+    if (attempt + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new Error(`production store surface verification failed: ${last}`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const checkOnly = args.includes("--check");
+  const checkLegalOnly = args.includes("--check-legal");
+  const checkOtp = args.includes("--check-otp");
+  const checkProviderHosts = args.includes("--check-provider-hosts");
   const confirmIndex = args.indexOf("--confirm");
   const confirm = confirmIndex >= 0 ? args[confirmIndex + 1] : "";
+
+  // Cheap CI gates: validate the values the deploy workflow is about to write
+  // into functions/.env without needing the local production profile files.
+  if (checkOtp || checkProviderHosts) {
+    const gateProblems = [];
+    if (checkOtp) gateProblems.push(...otpSecretProblems("OTP_HMAC_SECRET", process.env.OTP_HMAC_SECRET));
+    if (checkProviderHosts) gateProblems.push(...providerBaseUrlProblems("deploy env", process.env));
+    if (gateProblems.length > 0) {
+      for (const problem of gateProblems) console.error(`::error::ROLLOUT PREFLIGHT: ${problem}`);
+      process.exit(1);
+    }
+    console.log(
+      `environment gate OK:${checkOtp ? " OTP_HMAC_SECRET" : ""}${checkProviderHosts ? " courier base hosts" : ""} (values not printed)`,
+    );
+    return;
+  }
+
+  // CI legal gate: the tracked owner risk acceptance must still be current.
+  // Reads no local production env file, so it is safe in a clean checkout.
+  if (checkLegalOnly) {
+    const legal = auditOwnerAcceptances(REPO_ROOT);
+    for (const warning of legal.warnings) console.warn(warning);
+    if (!legal.ok) {
+      for (const problem of legal.problems) console.error(`::error::ROLLOUT PREFLIGHT: ${problem}`);
+      process.exit(1);
+    }
+    console.log("owner risk acceptance check OK (no expired or malformed acceptance)");
+    return;
+  }
 
   if (!checkOnly && confirm !== PRODUCTION_PROJECT) {
     console.error("Usage: node scripts/release/production-rollout.mjs --check");
     console.error("   or: node scripts/release/production-rollout.mjs --confirm burgonomics-prod");
+    console.error("   CI gates: --check-legal | --check-otp | --check-provider-hosts");
     process.exit(2);
   }
 
@@ -836,7 +1193,10 @@ async function main() {
   }
 
   await verifyHealth();
-  console.log("production rollout complete: functions + firestore deployed and /health is healthy");
+  await verifyStoreSurface();
+  console.log(
+    "production rollout complete: functions + firestore deployed, /health is healthy, and the store surface (menu-scope restId, checkout-config branchId/acceptsOnline) is serving the full API",
+  );
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);

@@ -35,7 +35,7 @@ export function normaliseCertPin(raw) {
  * decode-only validation accepted anything that happened to decode (a
  * truncated text secret included) and then failed later at signing time.
  */
-const JKS_MAGIC = [0xfe, 0xed, 0xfe, 0xed];
+const JKS_MAGIC = [0xfe, 0xed, 0xfa, 0xce];
 
 function looksLikeKeystore(bytes) {
   if (bytes.length === 0) return false;
