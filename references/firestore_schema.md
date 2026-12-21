@@ -31,14 +31,14 @@ this document describes the data shape. The core collections are:
 |---|---|---|
 | `branch_secrets/{branchId}` | brand roles only (`isBrandOwner()`) | Canonical Petpooja outlet binding (`petpoojaStoreId` + `petpoojaRestId`). Supersedes the legacy `branches.petpooja` map. |
 | `admin_stores/{storeId}` / `admin_stores_private/{storeId}` | public read on the discovery doc, brand-owner write; the private doc is brand-owner only | Admin-managed store records. The private doc holds the outlet ids and private fields mirrored to `branch_secrets`. |
-| `rate_limits/{docId}` | server-only (`allow read, write: if false`) | Hashed OTP/quote windows with an `expiresAt` TTL policy. |
+| `rate_limits/{docId}` | server-only (`allow read, write: if false`) | Hashed OTP/quote windows with an `expiresAt` field. The TTL policy is **NOT registered yet** on either project (checked 2026-12-21); enabling it is an owner action (`PRODUCTION_RUNBOOK.md` §10). |
 | `settlement_payments/{docId}` | server-only (`allow read, write: if false`) | One doc per branch+month recording the money actually paid out. |
 | `coupon_redemptions/{redemptionId}` | server-only (`allow read, write: if false`) | Redemption ledger written inside the pricing transaction. |
 | `coupon_stats/{code}`, `coupon_customer_usage/{usageId}`, `coupon_issues/{issueId}` | server-only | Atomic cap/usage counters built from the redemption ledger. |
 | `petpooja_sync_logs/{docId}` | brand-role read, server-only write | Menu/KOT sync diagnostics (first place to look when a push fails). |
 | `dispatch_order_map/{docId}` | server-only (`allow read, write: if false`) | Order ↔ Borzo/Shadowfax dispatch correlation. |
 | `order_ratings/{orderId}` | server-only (`allow read, write: if false`) | Post-order rating, written through the API. |
-| `petpooja_webhook_replays/{docId}` | Admin SDK only — no client rule | Webhook replay ledger with an `expiresAt` TTL. |
+| `petpooja_webhook_replays/{docId}` | Admin SDK only — no client rule | Webhook replay ledger with an `expiresAt` field. The TTL policy is **NOT registered yet** on either project (checked 2026-12-21); enabling it is an owner action (`PRODUCTION_RUNBOOK.md` §10). |
 | `account_pii_anonymisation/{uid}` | Admin SDK only — no client rule | Per-uid erasure ledger (counts scrubbed + `complete` flag) written by account deletion. |
 
 The same file also owns `stores`, `banners`, `categories`, `combos`, `offers`,

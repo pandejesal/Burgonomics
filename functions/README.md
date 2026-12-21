@@ -139,8 +139,10 @@ non-empty**: the payload's `restID` must map to the presented token, and
 not a restID-less payload. The global `PETPOOJA_WEBHOOK_SECRET` authenticates callbacks
 **only while that map is empty**, which is the legacy single-secret deployment.
 A malformed map fails closed: it denies every callback (401) rather than falling back to
-the global secret (`middleware.ts` `verifyPetpoojaAuth`). Add a Firestore TTL policy on
-`petpooja_webhook_replays.expiresAt`: exact
+the global secret (`middleware.ts` `verifyPetpoojaAuth`). A Firestore TTL policy on
+`petpooja_webhook_replays.expiresAt` is **NOT registered yet** on either project
+(checked 2026-12-21; enabling it is an owner action, commands in
+`PRODUCTION_RUNBOOK.md` §10): exact
 duplicate deliveries (raw body + event/timestamp headers) are refused for the dedup
 window. A `x-petpooja-timestamp` header (epoch seconds/ms or ISO) outside ±5 minutes
 is rejected; header-less live callbacks are deduped by body hash and marked

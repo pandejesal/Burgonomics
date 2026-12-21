@@ -388,6 +388,7 @@
 4. Existing `pos_sync_divergences` rows from the prior stock-push era — any rows that would fence vendor `in_stock=1` in vendor-managed mode.
 5. Legacy duplicate product docs sharing branch/restId+`petpoojaItemId`; unmapped `rest_navrangpura` products; legacy orders with `branchId`/store mismatch or `pricing` without snapshot.
 6. `petpooja_webhook_replays.expiresAt` TTL policy actually exists in prod; `petpooja_webhook_logs`, `petpooja_stock_hints`, unmatched queues retention/size.
+   **Correction 2026-12-21:** no TTL policy is registered on `burgonomics-prod` or `burgonomics-7faa8` (`gcloud firestore fields ttls list` returned none), so this check is answered NO; enabling TTL is an owner action (`PRODUCTION_RUNBOOK.md` §10). The rest of this dated record is left as written.
 7. Deployed Cloud Scheduler jobs / triggers for Petpooja retries, cancel retries, pending alerts, hourly sync — confirm they are absent and plan explicit profile deploy.
 8. Deployed Firestore rules revision vs committed hardened rules (known not yet deployed per prior decision; rules-related findings are against committed file).
 

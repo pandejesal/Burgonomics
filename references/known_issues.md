@@ -102,6 +102,12 @@ Added by the full review; earlier entries are left as written. Each statement be
   (Open 2026-12-04)". What is still open is longer retention, off-site/cross-region
   exports, TTL policies and a console-verified budget — not the absence of backups.
 - App Check and Firebase Storage are not enabled. Support photo upload fails honestly.
+  **App Check superseded (pointer added 2026-12-21):** monitor-mode attestation and
+  native wiring have existed since 2026-09-23 (reCAPTCHA v3 on web; Play Integrity /
+  App Attest on native), so App Check is enabled in monitor mode; enforcement
+  remains OFF (`APP_CHECK_ENFORCEMENT=false` in the production functions env).
+  Firebase Storage is still not enabled, so support photo upload still fails
+  honestly.
 
 **Changed behaviour worth knowing**
 - Cash KOT is sent when staff first move an order out of PLACED, not at creation, because `payment.method` is client-written. It relies on the rule that clients cannot write `status`.
@@ -248,7 +254,11 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   quote from HL Road (branch pin since corrected to 23.034362,72.5548094) to
   the Burgonomics office (approx
   23.0265,72.5230) returned HTTP 200 `is_successful:true`, `order_price` 69.49
-  with only the expected contact-phone-required warnings. The cabinet callback
+  with only the expected contact-phone-required warnings. After the pin
+  correction, a read-only production calculate-order with both contact phones
+  returned HTTP 200 `is_successful:true`, `payment_amount` 75.07, route
+  distance 4,203 m and no warnings/errors (the 69.49 quote remains as
+  history); no booking was created. The cabinet callback
   URL is the production `/api/dispatch/webhooks/borzo` with a callback token.
   Borzo API Support (Igor) replied 2026-12-21: the account is registered for
   the Ahmedabad region, both order and delivery callbacks are enabled, and no

@@ -53,8 +53,12 @@ credentials — no secret values belong here.
   `PETPOOJA_WEBHOOK_SECRET` authenticates only while the map is empty (not as a
   per-outlet fallback). A malformed map denies every callback and fails closed.
   Replay keys hash the raw body plus event/timestamp
-  headers into `petpooja_webhook_replays`; create a Firestore TTL policy on
-  `petpooja_webhook_replays.expiresAt`. Vendor callbacks are header-less today:
+  headers into `petpooja_webhook_replays`. **The Firestore TTL policy on
+  `petpooja_webhook_replays.expiresAt` is NOT registered** (checked 2026-12-21:
+  no TTL policy exists on production or staging), so replay documents do not
+  expire until an owner enables it:
+  `gcloud firestore fields ttls update expiresAt --collection-group=petpooja_webhook_replays --enable-ttl --project=burgonomics-prod`
+  (`PRODUCTION_RUNBOOK.md` §10 has the full command set). Vendor callbacks are header-less today:
   they still get body-hash dedup and are marked `replayGuard: "timestamp_absent"`.
   Set `PETPOOJA_REQUIRE_REPLAY_HEADERS=true` only after the vendor actually
   sends those headers.
@@ -186,7 +190,7 @@ on the evening of 2026-12-04.
 - Both projects: PITR enabled (7-day retention), daily backup schedule (7-day
   retention, 7 READY snapshots each), delete protection enabled, single
   region `asia-south1`.
-- No export jobs to Cloud Storage; Firestore TTL is enabled only on `rate_limits` and `petpooja_webhook_replays` (accepted-residuals §11/§18), with no TTL on the audit/snapshot/quote collections.
+- Dated 2026-12-04 record (superseded 2026-12-21): No export jobs to Cloud Storage; Firestore TTL is enabled only on `rate_limits` and `petpooja_webhook_replays` (accepted-residuals §11/§18), with no TTL on the audit/snapshot/quote collections. **Correction:** no TTL policy is registered on either project (checked with `gcloud firestore fields ttls list`) — see `PRODUCTION_RUNBOOK.md` §10 for the enable commands.
 - Unbounded-growth evidence in staging: `dev_error_snapshots` 3106 (oldest
   2026-10-15), `admin_audit_logs` 1964, `petpooja_sync_logs` 1515,
   `delivery_fee_quotes` 441, notifications subcollections 274.
@@ -197,11 +201,17 @@ on the evening of 2026-12-04.
 
 ### 4. Schedulers
 
-- Staging has exactly 19 Cloud Scheduler jobs for the 19 `onSchedule`
-  exports, all in `asia-south1`, 18 ENABLED; `monthlyBranchSettlements` is
-  PAUSED (never attempted) because it writes money statements.
-- Prod has none (Cloud Scheduler/Functions/Run APIs not enabled). First prod
-  functions deploy creates all 19 automatically.
+- Dated snapshot 2026-12-04: staging had exactly 19 Cloud Scheduler jobs for
+  the then-19 `onSchedule` exports, all in `asia-south1`, 18 ENABLED;
+  `monthlyBranchSettlements` is PAUSED (never attempted) because it writes
+  money statements. **Current correction (2026-12-21):** `functions/src/index.ts`
+  exports 25 `onSchedule` functions; read the live staging/prod job list with
+  the `gcloud scheduler jobs list` command in `PRODUCTION_RUNBOOK.md` §1c
+  before quoting counts or states.
+- Dated snapshot 2026-12-04: prod had none (Cloud Scheduler/Functions/Run APIs
+  not enabled at that date); a first prod functions deploy creates the jobs for
+  the scheduled exports automatically. Current prod only has the Petpooja-only
+  `api`, so no scheduler jobs exist there today.
 
 ## Verified state — 2026-12-03 (evening)
 
@@ -364,7 +374,11 @@ BORZO_WEBHOOK_SECRET=...    # set; value never printed
 
 The production token answered `GET /client` HTTP 200 and a read-only production
 quote from HL Road to the Burgonomics office returned HTTP 200
-`is_successful:true`, `order_price` 69.49 (no booking created). The cabinet
+`is_successful:true`, `order_price` 69.49 (no booking created). After the HL Road
+pin correction, a re-run read-only production calculate-order on 2026-12-21 with
+both contact phones supplied returned HTTP 200 `is_successful:true`,
+`payment_amount` 75.07, route distance 4,203 m and no warnings/errors; no booking
+was created (the 69.49 quote remains as history). The cabinet
 callback URL is the production `/api/dispatch/webhooks/borzo` with a callback
 token. Borzo API Support (Igor) confirmed on 2026-12-21 that the account is
 registered for the Ahmedabad region, both order and delivery callbacks are

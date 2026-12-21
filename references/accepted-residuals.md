@@ -143,8 +143,11 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   per window, so availability does not depend on the counter store.
 - **Cost:** 1 read + 1 write per admitted strict request; a denied request costs
   1 read.
-- **TTL:** Enabled (`expiresAt`, ACTIVE) on prod and staging; runbook §10 records
-  the command.
+- **TTL:** NOT registered on prod or staging (checked 2026-12-21:
+  `gcloud firestore fields ttls list` returned no policies on either project).
+  The earlier record claimed TTL was `Enabled` (`expiresAt`, ACTIVE) on prod
+  and staging; that claim is superseded. Expired windows are deleted only once
+  an owner enables TTL (`PRODUCTION_RUNBOOK.md` §10 records the exact commands).
 - **Next step / owner:** Backend — move the general limiter to an external store
   only if a global cap on all traffic is required.
 
@@ -228,17 +231,21 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 18. DR posture — 7-day PITR/backups only (Open 2026-12-04)
 
-- **Status:** Open 2026-12-04.
+- **Status:** Open 2026-12-04; the TTL share was corrected 2026-12-21.
 - **Impact:** Both projects keep 7-day PITR/daily backups only, with no
-  exports to Cloud Storage. Firestore TTL is enabled only on `rate_limits`
+  exports to Cloud Storage. Dated 2026-12-04 record: Firestore TTL is enabled only on `rate_limits`
   (§11) and `petpooja_webhook_replays`; there is no TTL on the
-  audit/snapshot/quote collections. Spend budgets are unverified
-  (billing budgets API disabled/403).
-- **Why deferred:** Needs owner console action (budget, export bucket) plus a
-  retention decision.
+  audit/snapshot/quote collections. **Corrected 2026-12-21:** no TTL policy is
+  registered on either project (checked with `gcloud firestore fields ttls
+  list`), so expired documents accumulate until an owner enables TTL
+  (`PRODUCTION_RUNBOOK.md` §10 records the commands). Spend budgets are
+  unverified (billing budgets API disabled/403).
+- **Why deferred:** Needs owner console action (budget, export bucket, TTL
+  enablement) plus a retention decision.
 - **Next step / owner:** Ops / owner — add a 90-day weekly backup schedule,
-  TTL on the audit/snapshot/quotes collections, an off-site export bucket,
-  and a console-verified budget.
+  enable TTL on the collections that carry `expiresAt` (see §11 and
+  `PRODUCTION_RUNBOOK.md` §10), add an off-site export bucket, and a
+  console-verified budget.
 
 ## 19. Ratings hardening — vocabulary duplication and store visibility (Partly addressed 2026-12-05)
 

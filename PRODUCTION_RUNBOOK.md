@@ -211,8 +211,9 @@ Short addendum; sections above and below are unchanged. More context is in
    restID must map to the presented token, and the global
    `PETPOOJA_WEBHOOK_SECRET` no longer authenticates unmapped or restID-less
    payloads (the global secret applies only while the map is empty). A
-   malformed map denies every callback. Create a Firestore TTL policy on
-   `petpooja_webhook_replays.expiresAt`; header-less callbacks still get
+   malformed map denies every callback. The Firestore TTL policy on
+   `petpooja_webhook_replays.expiresAt` is **NOT registered yet** (§10 has the
+   exact enable command); header-less callbacks still get
    body-hash dedup and are marked `replayGuard: "timestamp_absent"`. Set
    `PETPOOJA_REQUIRE_REPLAY_HEADERS=true` only after the vendor sends
    timestamp/event headers.
@@ -296,7 +297,11 @@ Current verified state on `burgonomics-prod`:
   webhook secret set, `BORZO_BASE_URL` unset so the live host applies). The
   production token answered `GET /client` HTTP 200 and a read-only production
   quote from HL Road to the Burgonomics office returned HTTP 200
-  `is_successful:true`, `order_price` 69.49 (no booking). Borzo API Support
+  `is_successful:true`, `order_price` 69.49 (no booking). After the HL Road pin
+  correction, a re-run read-only production calculate-order with both contact
+  phones supplied returned HTTP 200 `is_successful:true`, `payment_amount`
+  75.07, route distance 4,203 m and no warnings/errors; the 69.49 quote stays
+  as history. No booking was created. Borzo API Support
   (Igor) confirmed on 2026-12-21 that the account is registered for the
   Ahmedabad region, both order and delivery callbacks are enabled, and no IP
   whitelisting is needed (production calls allowed); commercial terms go
@@ -683,9 +688,12 @@ full dispatch-enabled launch path is
 7. ~~Validation + parity~~ DONE: Zod on 10 money/dispatch routes, 20-basket
    parity suite, zod/vitest patch alignment (functions vitest 1.x and TS majors
    intentionally left — major bumps need a dedicated pass).
-8. Admin orders board (`burgonomics-partner` AdminOrdersPage + adminOrdersService)
-   still queries phantom fields (`orderStatus`, `store.id`) — permanently empty
-   board. Migrate it onto the normalized `useOrders` contract instead of patching.
+8. ~~Admin orders board (`burgonomics-partner` AdminOrdersPage + adminOrdersService)
+   queries phantom fields (`orderStatus`, `store.id`)~~ **Superseded 2026-12-21:**
+   the board reads through the normalized order contract
+   (`normalizeOrderDoc` in
+   `burgonomics-partner/src/admin/services/adminOrdersService.ts`), so the
+   phantom-field / permanently-empty-board claim no longer applies.
 9. Audit-lane follow-ups (4 lanes, 2026-09-04 — fixed: KDS topic, Android
    channel, menu re-read path, dead orderService, cancel persistence, webhook
    rest_id resolution, branch-id defaults, combo restId; queued, needs product
@@ -728,10 +736,19 @@ remains authoritative.
 
 Ops:
 
+TTL is **NOT registered** on either project (checked 2026-12-21:
+`gcloud firestore fields ttls list --project burgonomics-prod` and
+`--project burgonomics-7faa8` both returned `[]`). The `expiresAt` fields are
+written, but expired documents are not deleted until an owner enables TTL.
+Enable it once per project (and re-enable after any collection-group TTL
+reset), naming the project explicitly:
+
 ```bash
-# Spent windows self-delete; enable once per project (and re-enable after any
-# collection-group TTL reset):
-gcloud firestore fields ttls update expiresAt --collection-group=rate_limits --enable-ttl
+# rate_limits: production and staging
+gcloud firestore fields ttls update expiresAt --collection-group=rate_limits --enable-ttl --project=burgonomics-prod
+gcloud firestore fields ttls update expiresAt --collection-group=rate_limits --enable-ttl --project=burgonomics-7faa8
+# petpooja_webhook_replays: production
+gcloud firestore fields ttls update expiresAt --collection-group=petpooja_webhook_replays --enable-ttl --project=burgonomics-prod
 ```
 
 Cost: one strict-lane request = 1 transaction = 1 read + 1 write while under
