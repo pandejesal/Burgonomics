@@ -101,9 +101,10 @@ reaches runtime, and a production process then refuses to boot through
 `assertProductionKeys` instead of running mocked). Copy `.env.example`, fill, redeploy:
 
 ```bash
-# Firebase Cloud Functions (asia-south1, production project burgonomics-prod)
-FIREBASE_PROJECT_ID=burgonomics-prod
-FIREBASE_REGION=asia-south1
+# Runtime identity: do NOT set FIREBASE_PROJECT_ID / FIREBASE_REGION (or any
+# FIREBASE_/X_GOOGLE_/EXT_/KIT_ key) in functions/.env. firebase-tools 15.34.2
+# reserves those prefixes and refuses the deploy; the Functions runtime supplies
+# GCLOUD_PROJECT and FUNCTION_REGION itself.
 
 # Gateway Secrets
 RAZORPAY_KEY_ID=rzp_live_xxxxxxxx
@@ -197,7 +198,8 @@ BOTH the config and the project; `.firebaserc` defaults to staging, so a command
 names only a project can borrow the wrong deploy surface.
 
 ```bash
-# Production (project burgonomics-prod, config firebase.json with the prod VPC connector).
+# Production (project burgonomics-prod, config firebase.json; the effective VPC
+# connector is applied in code by functions/src/config/vpcEgress.ts).
 # Run from the repository root; the predeploy hook builds functions, or build it first:
 npm run build --prefix functions
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only functions
@@ -208,12 +210,16 @@ npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7
 ```
 
 The approval-gated lanes (`deploy-production.yml` / `deploy-staging.yml`) are the normal
-path for Petpooja/rules-scoped deploys: they gate and write only the
-Razorpay/OTP/Petpooja set (plus alert webhooks) into `functions/.env` and do **not**
-propagate Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there.
-For a full dispatch-enabled launch, use
-`node scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`
-as the complete profile (see [PRODUCTION_LAUNCH_INPUTS.md](../PRODUCTION_LAUNCH_INPUTS.md)).
+path for Petpooja/rules-scoped deploys. Both write `functions/.env` from gated
+secrets: the Razorpay/OTP/Petpooja set plus alert webhooks. The **production**
+lane (since 2026-12-21) also propagates Borzo/Shadowfax from repository or
+`production`-environment secrets/variables, with fail-closed gating and live-host
+validation, so a configured provider is not silently dropped there; the
+**staging** lane does not propagate dispatch providers. For a full
+dispatch-enabled launch, use `node scripts/release/production-rollout.mjs` with
+`functions/.env.burgonomics-prod` as the complete profile: it also probes the
+store surface (`menu-scope`, `checkout-config`), not just `/health` (see
+[PRODUCTION_LAUNCH_INPUTS.md](../PRODUCTION_LAUNCH_INPUTS.md)).
 See [RELEASE_AND_INTEGRATION_GUIDE.md](../RELEASE_AND_INTEGRATION_GUIDE.md) and
 [PRODUCTION_RUNBOOK.md](../PRODUCTION_RUNBOOK.md) §7a.
 

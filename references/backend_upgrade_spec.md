@@ -353,8 +353,10 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 # defaults only, and every endpoint must be a full clean https URL.
 
 # Firebase Cloud Functions (asia-south1)
-FIREBASE_PROJECT_ID=burgonomics-prod
-FIREBASE_REGION=asia-south1
+# Never set FIREBASE_PROJECT_ID / FIREBASE_REGION (or any FIREBASE_/X_GOOGLE_/
+# EXT_/KIT_ key) in functions/.env: firebase-tools 15.34.2 reserves those
+# prefixes and refuses the deploy, and the runtime supplies GCLOUD_PROJECT and
+# FUNCTION_REGION itself.
 BURGONOMICS_ENV=dev   # REQUIRED, no default: dev | staging | production
 
 # Razorpay (Production / Sandbox)

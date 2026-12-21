@@ -31,9 +31,13 @@ is the `.firebaserc` `default` alias, so every deploy must name `-P production`
 > `burgonomics-prod` as production.
 
 **Deploy config split (do not mix):** production deploys use
-`npx firebase-tools deploy --config firebase.json -P production ...` (that file
-carries the production-only VPC connector + `ALL_TRAFFIC` egress for Petpooja IP
-whitelisting). Staging deploys use
+`npx firebase-tools deploy --config firebase.json -P production ...`. `firebase.json`
+keeps the production-only VPC stanza as a declarative record, but firebase-tools
+15.34.2 does not apply `functions[].vpcConnector` to 2nd-gen functions: the
+connector that actually ships is applied in code by
+`functions/src/config/vpcEgress.ts` (imported first by `functions/src/index.ts`)
+through `setGlobalOptions` for `burgonomics-prod` (`ALL_TRAFFIC`; static egress
+`34.180.60.7`). Staging deploys use
 `npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 ...`
 (no connector). A staging deploy must never reference a production resource;
 the full commands and the rule are in `README.md` §4, enforced by
@@ -279,6 +283,21 @@ inputs, site test script and rollback are in
 
 Current verified state on `burgonomics-prod`:
 
+- **Readiness (2026-12-21 evening, `hl-road-readiness.mjs --live --json`):**
+  Firestore 13/13 PASS (0 blockers). Local profile: 4 blockers (`PETPOOJA_ONLY=true`,
+  non-live/missing Razorpay server keys, non-live customer `VITE_RAZORPAY_KEY_ID`)
+  and 4 warnings (`VITE_PETPOOJA_ENABLED=false` both apps, stock push off,
+  Shadowfax off, owner-accepted FSSAI). Endpoints: 3 blockers (`menu-scope` 503,
+  `checkout-config` 503, stale live legal terms) and `/health` PASS. Deployed
+  runtime: 2 blockers (`api`-only with 0 Cloud Scheduler jobs, `PETPOOJA_ONLY=true`),
+  2 supporting warnings (Razorpay server keys, no courier env) and OTP PASS.
+- **VPC egress (fixed in source 2026-12-21, not yet deployed):** the deployed
+  `api` has no VPC connector. `functions/src/config/vpcEgress.ts`, imported first
+  by `functions/src/index.ts`, now applies `burgonomics-conn` + `ALL_TRAFFIC` via
+  `setGlobalOptions` on `burgonomics-prod` (firebase-tools 15.34.2 ignores the
+  `firebase.json` stanza). It takes effect on the next production functions
+  deploy; static egress is `34.180.60.7`. Verify:
+  `gcloud functions describe api --region asia-south1 --gen2 --project burgonomics-prod --format="value(serviceConfig.vpcConnector)"`.
 - **Petpooja data/bridge:** `branch_secrets/hl-road.petpoojaStoreId` is
   `dzk8i3gy` (numeric alias `petpoojaRestId: 135148` retained for reverse
   lookups); `branches/hl-road.phone` is set; 47/1,568 products are POS-mapped
@@ -340,9 +359,11 @@ Current verified state on `burgonomics-prod`:
   the Hyperlocal form was submitted 2026-12-21 with a follow-up email
   referencing ticket #VJSF-1005282; only an auto-acknowledgement so far), the
   full functions rollout (production currently has only the Petpooja-only
-  `api`, so no scheduler jobs exist), and hosting/app redeploy with owner
-  `APPLE_TEAM_ID` + deploy credentials. Delivery checkout fails closed without
-  at least one live provider quote. `production-rollout.mjs --check` remains
+  `api`: 0 scheduler jobs, no VPC connector, no Razorpay server keys and no
+  courier env in the deployed runtime), and hosting/app redeploy with owner
+  `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT` and `MOBILE_PRODUCTION_ENV`
+  (the live customer site still serves the staging bundle). Delivery checkout
+  fails closed without at least one live provider quote. `production-rollout.mjs --check` remains
   blocked on `PETPOOJA_ONLY=true` plus the missing live Razorpay server keys and
   customer `VITE_RAZORPAY_KEY_ID`, with the owner-accepted FSSAI fact as a
   warning.
@@ -397,7 +418,8 @@ node scripts/release/production-rollout.mjs --check
 | `RAZORPAY_KEY_ID` / `KEY_SECRET` / `WEBHOOK_SECRET` | Razorpay dashboard | `rzp_live_…` | payments; deploy **refuses** to boot in production on mock keys (`assertProductionKeys`) |
 | `OTP_HMAC_SECRET` | `openssl rand -hex 32` — set BEFORE first prod deploy | 64 hex chars | delivery-OTP HMAC. Dedicated secret, no fallback: `assertProductionKeys` refuses to boot in production without it |
 | `PORTER_*` | — | — | **RETIRED, opt-in only** (`PORTER_ENABLED=true` re-arms). Not required at boot and never in the required-key checklist: finishing the retirement (blank keys) must not brick production |
-| `FIREBASE_SERVICE_ACCOUNT` / `FIREBASE_PROJECT_ID` | GCP console | JSON | admin SDK |
+| `FIREBASE_SERVICE_ACCOUNT` | GitHub `production` environment (deploy secret) | JSON | Firebase CLI / Admin SDK at deploy time — it is NOT a `functions/.env` key |
+| Project id / region | Functions runtime | `GCLOUD_PROJECT` / `FUNCTION_REGION` | Never write `FIREBASE_PROJECT_ID` / `FIREBASE_REGION` (or any `FIREBASE_`/`X_GOOGLE_`/`EXT_`/`KIT_` key) into `functions/.env`: firebase-tools 15.34.2 reserves those prefixes and refuses the deploy |
 
 Mock semantics (server): a mock engages **only** on the exact string
 `MOCK_*="true"` (`functions/src/config/env.ts` `explicitMock`). A missing,
@@ -450,12 +472,15 @@ they never mint mock orders/riders.
    ```bash
    firebase deploy --config firebase.json --project burgonomics-prod \
      --only hosting:burgonomics-app,hosting:burgonomics-partner
+   node scripts/verify-live-hosting.mjs
    ```
    The credential-free path is the manual `Deploy hosting (manual)` workflow
    (`.github/workflows/deploy-hosting.yml`): it builds both publish dirs with
    `APPLE_TEAM_ID`, runs `scripts/validate-mobile-hosting.cjs` (AASA +
    assetlinks, fail closed), records each app's resolved commit id in the job
-   summary, and only then runs `--only hosting` against `burgonomics-prod`.
+   summary, runs `--only hosting` against `burgonomics-prod`, and finally runs
+   `scripts/verify-live-hosting.mjs`, which now also asserts the served bundles
+   name `burgonomics-prod` (not `burgonomics-7faa8`).
 6. **Smoke test**: place a test order → KOT prints (Partner Orders), menu sync pulls
    (Partner Dashboard → Petpooja sync), a live dispatch provider (Borzo /
    Shadowfax) or the branch's in-house rider is assigned.
@@ -590,22 +615,24 @@ make private via `gh repo edit <name> --visibility private` if desired.
 
 | Workflow | Target | Inputs | Notes |
 |---|---|---|---|
-| `.github/workflows/deploy-production.yml` | `burgonomics-prod` (`firebase.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | `production` environment approval; typed-target + service-account gates for every scope. Live-key / OTP / Petpooja-URL gates run only when functions are in scope (W5-R7-F9), so a `firestore`/`storage` rules hotfix is not blocked on payment keys; the index preflight runs for functions/both. `storage.rules` only via `deploy_scope=storage` |
+| `.github/workflows/deploy-production.yml` | `burgonomics-prod` (`firebase.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | `production` environment approval; typed-target + service-account gates for every scope. Live-key / OTP / Petpooja-URL gates run only when functions are in scope (W5-R7-F9), so a `firestore`/`storage` rules hotfix is not blocked on payment keys; the index preflight runs for functions/both. Also `--check-legal`, `--check-provider-hosts`, and Borzo/Shadowfax propagation with fail-closed gating. Never writes reserved `FIREBASE_*` keys. `storage.rules` only via `deploy_scope=storage` |
 | `.github/workflows/deploy-staging.yml` | `burgonomics-7faa8` (`firebase.staging.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | refuses `burgonomics-prod`; an enabled Petpooja bridge requires its menu/order/cancel URLs (+ `PETPOOJA_STOCK_URL` when stock push is on) |
-| `.github/workflows/deploy-hosting.yml` | `burgonomics-prod` hosting only | `confirm_project`, `customer_ref`, `partner_ref` (both default `main`) | builds both publish dirs, validates AASA/assetlinks, records the resolved commit ids in the job summary, then `--only hosting`; a post-deploy step (`scripts/verify-live-hosting.mjs`) fails unless the live sites serve the fixed legal copy (exclusive GST), web.app canonical/OG, a CSP without script `unsafe-inline`/`unsafe-eval`, and non-empty AASA/assetlinks |
-| `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | Credential-free `test` job first (the signing job `needs` it); artifact only — never uploads to Play |
+| `.github/workflows/deploy-hosting.yml` | `burgonomics-prod` hosting only | `confirm_project`, `customer_ref`, `partner_ref` (both default `main`) | builds both publish dirs, validates AASA/assetlinks, records the resolved commit ids in the job summary, then `--only hosting`; a post-deploy step (`scripts/verify-live-hosting.mjs`) fails unless the live bundles name `burgonomics-prod` (not `burgonomics-7faa8`) and the sites serve the fixed legal copy (exclusive GST), web.app canonical/OG, a CSP without script `unsafe-inline`/`unsafe-eval`, and non-empty AASA/assetlinks |
+| `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | Credential-free `test` job first (the signing job `needs` it); per-app `android-release-*` environment; customer boot budget, App Links certificate check (`PLAY_APP_SIGNING_CERT_SHA256` takes precedence when set) and production WebView origin patch; artifact only — never uploads to Play |
 | `.github/workflows/root-guards.yml` | none (read-only) | — | `npm test` + `npm test --prefix shared`, credential-free |
 
 Every lane runs a credential-free guard job before any secret-bearing step.
 None of them relies on the `.firebaserc` default.
 
-**Env scope of the functions lanes:** they write only the Razorpay/OTP/Petpooja set
-(plus alert webhooks) into `functions/.env`; they do **not** propagate
-Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there. The
-full dispatch-enabled launch path is
+**Env scope of the functions lanes:** both write the Razorpay/OTP/Petpooja set
+(plus alert webhooks) into `functions/.env`. Since 2026-12-21 the **production**
+lane also propagates Borzo/Shadowfax from repository or `production`-environment
+secrets/variables (fail-closed gating; live-host validation), while the staging
+lane does not. The full dispatch-enabled launch path remains
 `node scripts/release/production-rollout.mjs` with
-`functions/.env.burgonomics-prod` as the complete profile (see
-`PRODUCTION_LAUNCH_INPUTS.md`).
+`functions/.env.burgonomics-prod` as the complete profile, because it also probes
+the store surface after deploy (see `PRODUCTION_LAUNCH_INPUTS.md`). Exact
+secret/variable names are in `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §2.6.
 
 ## 8. Debugging rules (why fallbacks were removed)
 
@@ -771,20 +798,26 @@ required reviewer and holds only `OTP_HMAC_SECRET` and
 
 | Workflow | Trigger | Target | Fail-loud gates |
 |---|---|---|---|
-| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/storage/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1. **Live keys** (functions/both scope only — a firestore/storage rules hotfix skips them, W5-R7-F9): `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1 for every scope. |
+| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/storage/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1. **Live keys** (functions/both scope only — a firestore/storage rules hotfix skips them, W5-R7-F9): `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1 for every scope. Also `--check-legal` (owner risk acceptance), `--check-otp` (32+ chars), `--check-provider-hosts`, and fail-closed Borzo/Shadowfax propagation. Never writes reserved `FIREBASE_*` keys. |
 | `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded; functions/firestore/storage/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
 | `android-release-aab.yml` | manual dispatch (`app`: customer/partner/both, `ref` default `main`) | Signed AAB artifact per app (no Play upload) | Credential-free `test` job first (the signing jobs `needs` it): `node --test scripts/validate-android-release-workflow.test.cjs scripts/release/check-release-secrets.test.mjs`, no secrets. Then `scripts/release/check-release-secrets.mjs` exits 1 naming each absent `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_CERT_SHA256`, and refuses a cert pin that does not normalise to exactly 64 hex chars (non-hex chars stripped), in that app's `android-release-*` environment. No unsigned/debug fallback, no generated keystore. |
 
 Production lane notes: a CI checkout has no `functions/.env` (§2a), so the lane
 writes one from the gated secrets (`BURGONOMICS_ENV=production`,
-`FIREBASE_PROJECT_ID=burgonomics-prod`, the Razorpay trio) before deploying —
-extend that block with further production-environment secrets as needed, never
-with fixture/mock values. Borzo/Shadowfax are deliberately not propagated by
-these lanes: the full dispatch-enabled launch uses
-`scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`. The lane ends with `GET /api/health` on
-`asia-south1-burgonomics-prod`. Staging ends with the same check on
-`burgonomics-7faa8`. The config split is unchanged: `firebase.json` is
-production-only (VPC connector), `firebase.staging.json` is staging-only.
+`BRANCH_SECRETS_STRICT=true`, the Razorpay trio + OTP, or `PETPOOJA_ONLY=true`,
+the Petpooja set, and Borzo/Shadowfax flags + credentials when configured)
+before deploying. It never writes reserved `FIREBASE_*` keys: firebase-tools
+15.34.2 refuses the `FIREBASE_`/`X_GOOGLE_`/`EXT_`/`KIT_` prefixes and the
+Functions runtime supplies `GCLOUD_PROJECT`/`FUNCTION_REGION`. The production
+lane propagates Borzo/Shadowfax (fail-closed; live hosts only); the staging lane
+does not. The full dispatch-enabled launch still uses
+`scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`.
+The lane ends with `GET /api/health` on `asia-south1-burgonomics-prod` only
+the store surface after deploying (`production-rollout.mjs --verify-store-surface`;
+the GitHub lane runs the same probe for a full functions profile). Staging ends with the same
+check on `burgonomics-7faa8`. Config split: `firebase.json` is production-only
+(declarative VPC stanza; the effective connector is applied in code by
+`functions/src/config/vpcEgress.ts`), `firebase.staging.json` is staging-only.
 
 **Petpooja-only profile (`petpooja_only=true` dispatch input, both lanes):**
 brings the POS bridge live before payments KYC. The Razorpay live-key gate and

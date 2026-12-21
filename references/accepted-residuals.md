@@ -368,3 +368,59 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   entity, then supply the per-outlet FSSAI licence before store submission (the
   2026-12-21 owner acceptance covers only the functions rollout and expires
   2027-01-20).
+
+## 23. Production hosting serves a staging bundle with stale legal content (Open 2026-12-21)
+
+- **Severity:** Release blocker (hosting)
+- **Impact:** `https://burgonomics.web.app` serves a `burgonomics-7faa8` bundle
+  (env/firebase chunks; deployment files last modified 2026-12-02) with stale
+  legal copy (placeholders, uncreated mailboxes, Terms that still state
+  GST-inclusive prices — superseded by the 2026-12-16 exclusive-GST decision)
+  and empty customer + partner AASA files. `node scripts/verify-live-hosting.mjs` fails 23 facts.
+  The local `dist/mobile` and the Customer release AAB/APK are staging-targeted
+  too; the Partner AAB is production-shaped.
+- **Why deferred:** Rebuilding/redeploying needs owner `APPLE_TEAM_ID`,
+  `FIREBASE_SERVICE_ACCOUNT` and `MOBILE_PRODUCTION_ENV` in the production
+  GitHub environment, which are absent (2026-12-21).
+- **Next step / owner:** Owner supplies the hosting secrets; operator runs
+  `deploy-hosting.yml` (or the manual hosting deploy) and the live verifier. Do
+  not upload the Customer AAB until it is rebuilt from production env.
+
+## 24. Storage rules deployed one boundary behind the repo (Open 2026-12-21)
+
+- **Severity:** Low (upload-size boundary)
+- **Impact:** The active Storage ruleset (created 2026-12-02) allows attachments
+  strictly `< 5 MB`, while the repo rule is `<= 5 MB`. A file exactly at the
+  limit is refused live but accepted by the repo contract.
+- **Why deferred:** Rules deploys are approval-gated and were not part of
+  today's functions-only work.
+- **Next step / owner:** Ops runs
+  `firebase deploy --config firebase.json --project burgonomics-prod --only storage`
+  after approval (the production lane supports `deploy_scope=storage`).
+
+## 25. Deployed `api` lacks the VPC connector until the next functions deploy (Open 2026-12-21; fixed in source)
+
+- **Severity:** Deployment gap (Petpooja static-egress whitelist)
+- **Impact:** `serviceConfig.vpcConnector` is empty on the deployed `api`, so it
+  does not egress through `burgonomics-conn` / Cloud NAT `34.180.60.7`. The
+  source fix (`functions/src/config/vpcEgress.ts`, imported first by
+  `index.ts`) exists in the repo but is not deployed.
+- **Why deferred:** Production functions deploys are approval-gated.
+- **Next step / owner:** The next approved production functions deploy applies
+  it; verify with the `gcloud` command in
+  `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §3.
+
+## 26. Android production origin needs physical-device verification (Open 2026-12-21)
+
+- **Severity:** Release verification gap (Android auth)
+- **Impact:** `scripts/apply-android-origin.mjs` sets the packaged WebView origin
+  to `burgonomics.web.app` in the Customer release lanes (assets stay local;
+  remote `server.url` is refused), addressing the reCAPTCHA `https://localhost`
+  rejection. No physical-device run has verified it; iOS AASA/Team ID and the
+  `WKAppBoundDomains`/localhost issue remain open.
+- **Why deferred:** Needs a real device and the owner's production signing/env
+  inputs.
+- **Next step / owner:** Install the production build on a physical Android
+  device; test the phone-auth test number + one real SMS, `location.origin`,
+  app links, offline assets and Razorpay; expect a one-time storage scope change
+  on upgrade. Track the iOS items separately.

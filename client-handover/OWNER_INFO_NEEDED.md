@@ -9,20 +9,24 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > Nothing here is a secret — but production keys (section E) must be set in the
 > hosting dashboard / `functions/.env`, NEVER pasted into chat or docs.
 
-> **HL Road readiness (2026-12-21):** Petpooja live production keys/endpoints,
+> **HL Road readiness (2026-12-21 evening):** Petpooja live production keys/endpoints,
 > the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
-> `135148`), the 47 POS-mapped products and a live menu sync are verified.
-> Borzo production credentials and the callback are configured (read-only quote
-> verified; callbacks confirmed enabled, no IP whitelist needed; wallet still
-> pending), and the Shadowfax Hyperlocal request was submitted. The two-day HL Road real-branch test is
-> still blocked on **live Razorpay keys** (E2), the **real per-outlet FSSAI
-> licence** (A1), and **Shadowfax contract/credentials** (E8). Hosting/app
-> redeploy still needs the production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT`
-> and `MOBILE_PRODUCTION_ENV` (the `production` GitHub environment now exists
-> with the owner as required reviewer and holds only `OTP_HMAC_SECRET` and
-> `GOOGLE_SERVICES_JSON_BASE64`). Full
-> steps and safety gates: `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`; check
-> live state with `node scripts/release/hl-road-readiness.mjs --live`.
+> `135148`), the 47 POS-mapped products and a live menu sync are verified, and
+> production Firestore readiness is 13/13 PASS. Borzo production credentials and
+> the callback are configured (read-only quotes: 69.49 before the pin correction,
+> 75.07 after; callbacks confirmed enabled, no IP whitelist needed; wallet still
+> pending), and the Shadowfax Hyperlocal request was submitted. The two-day HL
+> Road real-branch test is still blocked on **live Razorpay keys** (E2), the
+> **real per-outlet FSSAI licence** (A1), and **Shadowfax contract/credentials**
+> (E8). It also needs the full functions rollout: production currently runs only
+> the Petpooja-only `api` (no scheduler jobs, no VPC connector, no Razorpay server
+> keys, no courier env in the deployed runtime). Hosting/app redeploy still needs
+> the production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT` and
+> `MOBILE_PRODUCTION_ENV` (the `production` GitHub environment exists with the
+> owner as required reviewer and holds only `OTP_HMAC_SECRET` and
+> `GOOGLE_SERVICES_JSON_BASE64`); the live customer site still serves a staging
+> bundle. Full steps and safety gates: `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`;
+> check live state with `node scripts/release/hl-road-readiness.mjs --live`.
 
 ---
 
@@ -72,6 +76,8 @@ no record at the HL Road address. Owner/legal must confirm whether the
 franchise outlet's registration may be used/displayed by the app legal entity
 Panchtatva Foods before it is entered in `app.ts` or the legal pages; store
 submission stays blocked meanwhile.
+
+- [ ] **Owner/legal decision:** may the app legal entity Panchtatva Foods display/use the HL Road premises registration `20726033001301`? It is **not** recorded as a legal fact today. Decision: ___
 
 HL Road (Navrangpura): ___ | other live outlets: ___
 
@@ -176,7 +182,11 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   `.env.example`
   VAPID key / web-push decision: ___
 - [ ] **E5. reCAPTCHA / App Check** — site key (web), Play Integrity / App Attest
-  (native).
+  (native). The web site key `VITE_RECAPTCHA_SITE_KEY` is missing, and the current
+  reCAPTCHA key allows `burgonomics-prod.web.app` / `burgonomics-prod.firebaseapp.com`
+  but not `burgonomics.web.app`. App Check stays monitor/unenforced
+  (`APP_CHECK_ENFORCEMENT=false`) until the site key, allowed domains and device
+  tests are done.
   `.env.example`
   Done: ___
 - [ ] **E6. Maps key + API base confirmation**. Current production builds leave
@@ -200,7 +210,10 @@ HL Road (Navrangpura): ___ | other live outlets: ___
     and a callback token are set in the Borzo cabinet. Verified read-only
     2026-12-21: `GET /client` HTTP 200 and a production quote (HL Road to the
     Burgonomics office) HTTP 200 `is_successful:true`, `order_price` 69.49, no
-    booking created. Borzo API Support (Igor) replied 2026-12-21: the account
+    booking created. After the HL Road pin correction, a re-quote with both
+    contact phones returned HTTP 200 `is_successful:true`, `payment_amount`
+    75.07, route distance 4,203 m and no warnings/errors (69.49 is history; no
+    booking was created either time). Borzo API Support (Igor) replied 2026-12-21: the account
     is registered for the Ahmedabad region (confirmed), both order and delivery
     callbacks are enabled (confirmed), no IP whitelisting is needed and
     production API calls are allowed; commercial terms are handled by Sangita
@@ -273,3 +286,18 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   as-is?
   `src/shared/utils/urlSafety.ts`
   Confirmed: ___
+
+## H. GitHub Actions environments & release inputs (2026-12-21)
+
+Set values in GitHub → Settings → Environments (or the repository scope named
+below) with the password-manager console; never in this repository. The deploy
+lanes read exactly these names.
+
+- **`production` (functions deploy):** secrets `OTP_HMAC_SECRET`; `RZP_LIVE_KEY_ID` or `RAZORPAY_KEY_ID`; `RZP_LIVE_KEY_SECRET` or `RAZORPAY_KEY_SECRET`; `RZP_LIVE_WEBHOOK_SECRET` or `RAZORPAY_WEBHOOK_SECRET`; `PETPOOJA_APP_KEY`, `PETPOOJA_APP_SECRET`, `PETPOOJA_ACCESS_TOKEN`, `PETPOOJA_WEBHOOK_SECRET`, optional `PETPOOJA_WEBHOOK_TOKENS`, `PETPOOJA_MENU_URL`, `PETPOOJA_ORDER_URL`, `PETPOOJA_CANCEL_URL`, optional `PETPOOJA_STOCK_URL` / `PETPOOJA_CALLBACK_URL`; `BORZO_API_KEY`, `BORZO_CUSTOMER_ID`, `BORZO_WEBHOOK_SECRET`; `SHADOWFAX_API_KEY`, `SHADOWFAX_CLIENT_CODE`, `SHADOWFAX_WEBHOOK_SECRET`; optional `SLACK_DEV_WEBHOOK_URL` / `DISCORD_DEV_WEBHOOK_URL`. Variables: `PETPOOJA_ENABLED`, `PETPOOJA_STOCK_PUSH_ENABLED`, `PETPOOJA_REQUIRE_REPLAY_HEADERS`, `BORZO_ENABLED`, `BORZO_BASE_URL`, `SHADOWFAX_ENABLED`, `SHADOWFAX_BASE_URL`, `SHADOWFAX_CONTRACT_VERIFIED`.
+- **`production` (hosting deploy):** secrets `FIREBASE_SERVICE_ACCOUNT`, `APPLE_TEAM_ID`, `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICES_JSON_BASE64`. `MOBILE_PRODUCTION_ENV` is one secret used for BOTH apps, so it must carry the union of their required keys, or the lane needs separate per-app secrets.
+- **`android-release-customer` / `android-release-partner` (root signed-AAB lane):** `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_CERT_SHA256`, `PLAY_APP_SIGNING_CERT_SHA256` (customer; needed after Play App Signing enrollment), `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICES_JSON_BASE64`.
+- **Other scopes:** customer repo `android-build.yml` reads the release secrets at repository level (no environment); partner repo `ci.yml` reads them in the `android-release` environment (variable `ANDROID_RELEASE_ENABLED`); customer repo `ios-distribution.yml` uses the `ios-distribution` environment (variable `IOS_DISTRIBUTION_ENABLED` plus `APPLE_TEAM_ID`, `ASC_*`, `IOS_CERTIFICATE_*`, `IOS_PROFILE_BASE64`, `GOOGLE_SERVICE_INFO_PLIST_BASE64`, `MOBILE_PRODUCTION_ENV`). A value set in one scope does not reach the others.
+- [ ] Supply the missing `production` values: `FIREBASE_SERVICE_ACCOUNT`, `APPLE_TEAM_ID`, `MOBILE_PRODUCTION_ENV` (only `OTP_HMAC_SECRET` and `GOOGLE_SERVICES_JSON_BASE64` are present today).
+- [ ] Populate the empty `android-release-customer` / `android-release-partner` environments with each app's keystore secrets.
+- [ ] After Play App Signing enrollment, supply `PLAY_APP_SIGNING_CERT_SHA256`; without it `assetlinks.json` carries only the upload certificate and Play-signed installs fail App Links.
+- [ ] Physical Android device verification (not a GitHub secret): install the rebuilt production app, use the OTP test number plus one real SMS, and check `location.origin`, app links, offline assets and Razorpay.

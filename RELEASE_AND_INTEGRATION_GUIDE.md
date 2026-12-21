@@ -240,19 +240,23 @@ followed.
 `functions/.env.example` is the single source of truth for every variable and
 its comment. The block below is the boot-required profile for a **full** production
 runtime, as enforced by `assertProductionKeys`; values are placeholders, never real
-secrets. It is **not** what the CI deploy lanes write: `deploy-production.yml` /
-`deploy-staging.yml` gate and write only the Razorpay/OTP/Petpooja set (plus alert
-webhooks), and they do **not** propagate Borzo/Shadowfax env. The authoritative
-full-launch path is therefore `node scripts/release/production-rollout.mjs` with
-`functions/.env.burgonomics-prod` as the complete profile. Without provider keys
-the dispatch routes stay unconfigured and fail closed; use the CI lanes for
-Petpooja/rules-scoped deploys, not for enabling dispatch.
+secrets. It is **not** exactly what the CI deploy lanes write. `deploy-production.yml` /
+`deploy-staging.yml` gate and write the Razorpay/OTP/Petpooja set (plus alert
+webhooks); since 2026-12-21 the production lane also propagates
+Borzo/Shadowfax from repository or `production`-environment secrets/variables
+(fail-closed, live-host validated), while the staging lane does not. The
+authoritative full-launch path is still
+`node scripts/release/production-rollout.mjs` with
+`functions/.env.burgonomics-prod` as the complete profile, because it also probes
+the store surface after deploying. Without provider keys the dispatch routes stay
+unconfigured and fail closed; use the CI lanes for Petpooja/rules-scoped deploys.
 
 ```ini
 # Firebase Cloud Functions (asia-south1)
+# Do NOT set FIREBASE_PROJECT_ID / FIREBASE_REGION here: firebase-tools 15.34.2
+# reserves the FIREBASE_/X_GOOGLE_/EXT_/KIT_ prefixes and refuses the deploy.
+# The runtime supplies GCLOUD_PROJECT and FUNCTION_REGION.
 BURGONOMICS_ENV=production
-FIREBASE_PROJECT_ID=burgonomics-prod
-FIREBASE_REGION=asia-south1
 # Production boot refuses without this (run backfill:branch-secrets, confirm zero planned, then set true).
 BRANCH_SECRETS_STRICT=true
 
@@ -319,7 +323,9 @@ connector from `firebase.json` or the staging absence from `firebase.staging.jso
 Production and staging are not interchangeable.
 
 ```bash
-# Production (project burgonomics-prod) — the config carries the prod-only VPC connector.
+# Production (project burgonomics-prod) — firebase.json keeps the declarative VPC
+# stanza, but the connector that ships is applied in code by
+# functions/src/config/vpcEgress.ts (firebase-tools 15.34.2 ignores the JSON stanza).
 # 1. Deploy Firestore Security Rules & Indexes
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only firestore
 
