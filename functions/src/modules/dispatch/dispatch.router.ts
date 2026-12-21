@@ -58,6 +58,7 @@ import {
   isCourierCashDelivery,
 } from "./providers/cashCollection";
 import { borzoAdapter } from "./providers/borzo.adapter";
+import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
 import { shadowfaxAdapter, cancelShadowfaxOrder } from "./providers/shadowfax.adapter";
 import { porterAdapter } from "./providers/porter.adapter";
 import {
@@ -1601,6 +1602,8 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     // instantly and a "manual-required" cancel flag makes the KDS bump refuse
     // a carrier that is actually live.
     dispatchAcceptOverdue: false,
+    dispatchAcceptOverdueAtMs: null,
+    dispatchAcceptOverdueProvider: null,
     dispatchProviderCancel: null,
     dispatchCancelAlert: null,
     updatedAt: FieldValue.serverTimestamp(),
@@ -1829,64 +1832,96 @@ function acceptTimeoutMs(value: any): number {
 }
 
 /**
+ * Pure eligibility check shared by the accept-overdue scan and the
+ * transactional re-check before writing. Returns the provider to stamp, or
+ * null when the order is not an overdue unaccepted booking.
+ */
+function acceptOverdueProviderFor(order: any, nowMs: number): string | null {
+  if (!order) return null;
+  if (order.dispatchAcceptOverdue === true) return null;
+  if (isCancelledOrder(order) || order.status?.terminal === true) return null;
+  if (String(order.deliveryStatus || "") !== "dispatched") return null;
+  if (!order.dispatchOrderId) return null;
+  // A rider may already have ACCEPTED while deliveryStatus stays "dispatched"
+  // (the DRIVER_ALLOCATED webhook writes the rider identity, not a new
+  // deliveryStatus). Marking that booking overdue told staff "no rider
+  // accepted" and invited them to cancel a live, accepted rider.
+  const riderAccepted =
+    String(order.riderName || "").trim() !== "" ||
+    String(order.riderPhone || "").trim() !== "" ||
+    String(order.deliveryStatus || "").toLowerCase() === "driver_allocated" ||
+    order.driverAllocatedAt != null ||
+    order.riderAcceptedAt != null;
+  if (riderAccepted) return null;
+  const provider = String(order.dispatchProvider || "");
+  if (!["borzo", "shadowfax", "porter"].includes(provider)) return null;
+  const bookedAt =
+    acceptTimeoutMs(order.dispatchedAt) || acceptTimeoutMs(order.updatedAt);
+  if (!bookedAt || nowMs - bookedAt < ACCEPT_TIMEOUT_MS) return null;
+  return provider;
+}
+
+/**
  * Marks live carrier bookings whose rider has not been accepted within
  * ACCEPT_TIMEOUT_MS. Stores only `dispatchAcceptOverdue` + provenance so the
  * partner app can offer "Rebook via Porter / best available"; nothing is
  * cancelled or booked here.
+ *
+ * Uses the shared keyset scan (so already-marked / accepted rows cannot starve
+ * a new overdue order out of one fixed page) and re-reads each candidate in a
+ * transaction before writing (so a rider allocation that clears the marker
+ * between the scan and the write is never overwritten with stale evidence).
  */
 export async function markAcceptOverdueDispatches(
   nowMs: number = Date.now()
 ): Promise<AcceptOverdueResult> {
   const result: AcceptOverdueResult = { scanned: 0, marked: 0 };
-  let snap: any;
+  let scanned = 0;
+  let candidates: any[] = [];
   try {
-    snap = await db
-      .collection("orders")
-      .where("dispatchStatus", "==", "dispatched")
-      .limit(ACCEPT_TIMEOUT_SCAN_LIMIT)
-      .get();
+    candidates = await scanActiveDocuments(
+      (startAfterDoc?: any) => {
+        const base = db
+          .collection("orders")
+          .where("dispatchStatus", "==", "dispatched")
+          .limit(ACTIVE_SCAN_PAGE);
+        return startAfterDoc ? (base as any).startAfter(startAfterDoc) : base;
+      },
+      (order: any) => {
+        scanned++;
+        return acceptOverdueProviderFor(order, nowMs) !== null;
+      },
+      ACCEPT_TIMEOUT_SCAN_LIMIT
+    );
   } catch (err: any) {
     console.error("[Dispatch Accept Timeout] query failed:", err?.message || err);
     return result;
   }
+  result.scanned = scanned;
 
-  for (const doc of snap?.docs || []) {
-    const order = (typeof doc.data === "function" ? doc.data() : undefined) as any;
-    if (!order) continue;
-    result.scanned++;
-
-    if (order.dispatchAcceptOverdue === true) continue;
-    if (isCancelledOrder(order) || order.status?.terminal === true) continue;
-    if (String(order.deliveryStatus || "") !== "dispatched") continue;
-    if (!order.dispatchOrderId) continue;
-    // A rider may already have ACCEPTED while deliveryStatus stays "dispatched"
-    // (the DRIVER_ALLOCATED webhook writes the rider identity, not a new
-    // deliveryStatus). Marking that booking overdue told staff "no rider
-    // accepted" and invited them to cancel a live, accepted rider.
-    const riderAccepted =
-      String(order.riderName || "").trim() !== "" ||
-      String(order.riderPhone || "").trim() !== "" ||
-      String(order.deliveryStatus || "").toLowerCase() === "driver_allocated" ||
-      order.driverAllocatedAt != null ||
-      order.riderAcceptedAt != null;
-    if (riderAccepted) continue;
-    const provider = String(order.dispatchProvider || "");
-    if (!["borzo", "shadowfax", "porter"].includes(provider)) continue;
-
-    const bookedAt =
-      acceptTimeoutMs(order.dispatchedAt) || acceptTimeoutMs(order.updatedAt);
-    if (!bookedAt || nowMs - bookedAt < ACCEPT_TIMEOUT_MS) continue;
-
+  for (const doc of candidates) {
     try {
-      await doc.ref.set(
-        {
-          dispatchAcceptOverdue: true,
-          dispatchAcceptOverdueAtMs: nowMs,
-          dispatchAcceptOverdueProvider: provider,
-        },
-        { merge: true }
-      );
-      result.marked++;
+      let marked = false;
+      await db.runTransaction(async (tx: any) => {
+        const freshSnap = await tx.get(doc.ref);
+        const fresh =
+          freshSnap && typeof freshSnap.data === "function"
+            ? freshSnap.data()
+            : undefined;
+        const provider = acceptOverdueProviderFor(fresh, nowMs);
+        if (!provider) return;
+        tx.set(
+          doc.ref,
+          {
+            dispatchAcceptOverdue: true,
+            dispatchAcceptOverdueAtMs: nowMs,
+            dispatchAcceptOverdueProvider: provider,
+          },
+          { merge: true }
+        );
+        marked = true;
+      });
+      if (marked) result.marked++;
     } catch (err: any) {
       console.error(
         `[Dispatch Accept Timeout] failed to mark ${doc.id}:`,
@@ -2368,6 +2403,11 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       dispatchStatus: "dispatched",
       dispatchClaimedAt: null,
       dispatchSource: "manual_paste",
+      // A pasted live booking clears the previous dispatch's accept-overdue
+      // marker, just like a normal API book.
+      dispatchAcceptOverdue: false,
+      dispatchAcceptOverdueAtMs: null,
+      dispatchAcceptOverdueProvider: null,
       dispatchedBy: staffName || "unattributed",
       dispatchedAt: now,
       needsRebook: false,

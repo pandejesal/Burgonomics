@@ -868,10 +868,10 @@ export async function refundLateCaptureOnCancelledOrder(
   try {
     await orderRef.set(
       {
+        // Only the keys this lane owns: Firestore merge is recursive, so a
+        // concurrent refund/status writer on the same payment map survives
+        // instead of being overwritten by this snapshot's stale whole map.
         payment: {
-          ...(order.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
-            ? order.payment
-            : {}),
           razorpayPaymentId,
           status: "completed",
           ...(capturedPaise > 0 ? { capturedAmountPaise: capturedPaise } : {}),
@@ -1342,10 +1342,8 @@ export async function refundUnfulfillableCapture(
   try {
     await orderRef.set(
       {
+        // Owned keys only; merge keeps concurrent payment map fields intact.
         payment: {
-          ...(order.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
-            ? order.payment
-            : {}),
           razorpayPaymentId,
           status: "completed",
           ...(capturedPaise > 0 ? { capturedAmountPaise: capturedPaise } : {}),

@@ -520,4 +520,33 @@ describe("8-minute rider-acceptance timeout marker", () => {
     expect(docOf("ord_accepted").dispatchAcceptOverdue).toBeUndefined();
     expect(docOf("ord_marked").dispatchAcceptOverdue).toBe(true);
   });
+
+  it("does not re-mark an order whose rider is allocated between the scan and the transaction", async () => {
+    const now = Date.now();
+    seedOrder("ord_overdue_race", {
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-OVERDUE-RACE",
+      dispatchStatus: "dispatched",
+      deliveryStatus: "dispatched",
+      dispatchedAt: now - (ACCEPT_TIMEOUT_MS + 60_000),
+    });
+    const original = mockDb.runTransaction.getMockImplementation();
+    mockDb.runTransaction.mockImplementationOnce(async (fn: any) => {
+      // DRIVER_ALLOCATED lands after the scan read, before the write transaction.
+      savedDocs["orders/ord_overdue_race"] = {
+        ...savedDocs["orders/ord_overdue_race"],
+        riderName: "Accepted Rider",
+        riderPhone: "+919800000123",
+      };
+      return original(fn);
+    });
+    try {
+      const result = await markAcceptOverdueDispatches(now);
+      expect(result.marked).toBe(0);
+      expect(docOf("ord_overdue_race").dispatchAcceptOverdue).toBeUndefined();
+      expect(docOf("ord_overdue_race").dispatchAcceptOverdueProvider).toBeUndefined();
+    } finally {
+      mockDb.runTransaction.mockImplementation(original);
+    }
+  });
 });

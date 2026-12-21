@@ -2190,6 +2190,11 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
     needsRebook: false,
     rebookTrigger: null,
     autoRebookAttempts: 0,
+    // An in-house rider is a live allocation: clear any stale accept-overdue
+    // marker left by the previous provider booking.
+    dispatchAcceptOverdue: false,
+    dispatchAcceptOverdueAtMs: null,
+    dispatchAcceptOverdueProvider: null,
   };
 
   const manualWrite = {
@@ -2534,6 +2539,17 @@ export async function pollActivePorterOrdersWorker(): Promise<{
             if (driver.name) updatePayload.riderName = driver.name;
             if (driver.phone) updatePayload.riderPhone = driver.phone;
             if (driver.vehicle_number) updatePayload.riderVehicleNumber = driver.vehicle_number;
+            // A polled rider allocation/identity is a live acceptance: clear
+            // the accept-overdue marker just like the webhook path (except on a
+            // cancel poll, which is a park, not an acceptance).
+            if (
+              !isCancelPoll &&
+              (normalized === "DRIVER_ALLOCATED" || driver.name || driver.phone)
+            ) {
+              updatePayload.dispatchAcceptOverdue = false;
+              updatePayload.dispatchAcceptOverdueAtMs = null;
+              updatePayload.dispatchAcceptOverdueProvider = null;
+            }
 
             if (isCancelPoll) {
               const classified = classifyPorterCancellation(fresh, data, rawPollStatus);
