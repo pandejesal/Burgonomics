@@ -94,20 +94,27 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 8. `@grpc/grpc-js` < 1.13.6 via the Firebase SDK has no upstream fix (PARTIALLY RESOLVED 2026-12-22)
 
-- **Status:** PARTIALLY RESOLVED 2026-12-22. `functions/package-lock.json` now
+- **Status:** PARTIALLY RESOLVED 2026-12-22. `functions/package-lock.json`
   resolves `@grpc/grpc-js` 1.14.7, above the vulnerable < 1.13.6 range, so the
-  Functions backend no longer carries it. The Partner app lock still resolved
-  1.9.16 on the same date; refresh that lockfile before closing this item
-  workspace-wide.
+  Functions backend no longer carries it. Both app lockfiles still resolve
+  1.9.16: their dependency guards (`scripts/customer-dependency-guards.test.mjs`,
+  `scripts/partner-dependency-guards.test.mjs`) explicitly forbid npm overrides
+  outside Firestore's `~1.9.0` pin and require Firebase's version untouched
+  (an override was tried and reverted 2026-12-22). Continue treating this as
+  accepted for the WebView apps: grpc-js is the Node transport only and the
+  browser/Capacitor bundle uses WebChannel (re-verify with a bundle grep on
+  each release).
 - **Original severity:** Dependency (accepted)
 - **Original impact:** `@grpc/grpc-js` < 1.13.6 arrives via the Firebase SDK
   and has no upstream fix; it is not reachable in shipped browser bundles
   (verified by grepping dist).
 - **Why deferred (historical):** No upstream fix existed, and the vulnerable
   path is not shipped to browsers. An override would need a live Firestore
-  integration test to prove it is safe.
-- **Next step / owner:** Functions: none open. Partner: refresh its lockfile so
-  it also resolves >= 1.13.6, then re-verify the browser bundles.
+  integration test to prove it is safe and the app dependency guards reject it.
+- **Next step / owner:** Functions: none open (also pinned protobufjs 7.6.6
+  and semver 7.8.6 on 2026-12-22). Apps: upgrade Firebase when an upstream
+  release raises the grpc pin, then re-verify the browser bundles. Do not add
+  an override outside the guarded parent range.
 
 ## 9. Test infra — partner dynamic `import('...tsx')` in tests
 
