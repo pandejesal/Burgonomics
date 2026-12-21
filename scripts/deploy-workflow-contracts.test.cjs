@@ -68,6 +68,31 @@ test("deploy writers reject newline/carriage-return secret values before writing
   }
 });
 
+test("hosting lane prefers per-app mobile env/secrets and falls back to the shared names", () => {
+  const yml = readWorkflow("deploy-hosting.yml");
+  const customerAt = yml.indexOf("Build customer publish dir");
+  const partnerAt = yml.indexOf("Build partner publish dir");
+  assert.ok(customerAt !== -1 && partnerAt !== -1, "both build steps must exist");
+  const customerBlock = yml.slice(customerAt, partnerAt);
+  assert.match(
+    customerBlock,
+    /MOBILE_PRODUCTION_ENV:\s*\$\{\{\s*secrets\.MOBILE_PRODUCTION_ENV_CUSTOMER\s*\|\|\s*secrets\.MOBILE_PRODUCTION_ENV\s*\}\}/,
+  );
+  assert.match(
+    customerBlock,
+    /GOOGLE_SERVICES_JSON_BASE64:\s*\$\{\{\s*secrets\.GOOGLE_SERVICES_JSON_CUSTOMER\s*\|\|\s*secrets\.GOOGLE_SERVICES_JSON_BASE64\s*\}\}/,
+  );
+  const partnerBlock = yml.slice(partnerAt, yml.indexOf("Validate mobile hosting", partnerAt));
+  assert.match(
+    partnerBlock,
+    /MOBILE_PRODUCTION_ENV:\s*\$\{\{\s*secrets\.MOBILE_PRODUCTION_ENV_PARTNER\s*\|\|\s*secrets\.MOBILE_PRODUCTION_ENV\s*\}\}/,
+  );
+  assert.match(
+    partnerBlock,
+    /GOOGLE_SERVICES_JSON_BASE64:\s*\$\{\{\s*secrets\.GOOGLE_SERVICES_JSON_PARTNER\s*\|\|\s*secrets\.GOOGLE_SERVICES_JSON_BASE64\s*\}\}/,
+  );
+});
+
 test("hosting lane gates both published bundles on the boot budget before deploy", () => {
   const blocks = stepBlocks(CODE.deployHosting);
   const stepIndex = (fragment) =>

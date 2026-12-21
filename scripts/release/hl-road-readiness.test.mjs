@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -187,6 +187,31 @@ test("local profile passes readiness when both live couriers and full rollout pr
     const rendered = JSON.stringify(result.checks);
     for (const secret of ["borzo-live-token-value", "shadowfax-live-token-value", "webhook-secret", "live-secret-value"]) {
       assert.equal(rendered.includes(secret), false, `secret leaked in output: ${secret}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local profile blocks unparseable env lines instead of silently ignoring them", () => {
+  const root = makeLocalFixture(validServerEnv(["THIS IS NOT A DOTENV ASSIGNMENT super-secret-value"]));
+  try {
+    // A second malformed line in the Customer profile: every local env parse
+    // site must fail closed, not just the server one.
+    const customerPath = path.join(root, "burgonomics-foundation-core/.env.production.local");
+    writeFileSync(customerPath, `${readFileSync(customerPath, "utf8")}\nALSO NOT AN ASSIGNMENT other-secret-value\n`);
+
+    const result = evaluateLocalReadiness(root);
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.id === "rollout.env_parse");
+    assert.ok(check, JSON.stringify(result.checks));
+    assert.equal(check.status, "BLOCK");
+    assert.match(check.detail, /functions\/\.env\.burgonomics-prod: line \d+/);
+    assert.match(check.detail, /Customer \.env\.production\.local: line \d+/);
+    // Line numbers and reasons only: never the malformed line or its value.
+    const rendered = JSON.stringify(result.checks);
+    for (const leaked of ["super-secret-value", "other-secret-value", "THIS IS NOT A DOTENV ASSIGNMENT"]) {
+      assert.equal(rendered.includes(leaked), false, `malformed line leaked in output: ${leaked}`);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -444,6 +469,22 @@ test("Firestore readiness passes the corrected HL Road snapshot", () => {
   assert.equal(byId["firestore.storefront_coordinates"].status, "PASS");
 });
 
+test("Firestore readiness blocks an inactive branch or a non-active status", () => {
+  const branchCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.branch");
+
+  const inactive = validFirestoreSnapshot();
+  inactive.branch.active = false;
+  const inactiveCheck = branchCheck(inactive);
+  assert.equal(inactiveCheck.status, "BLOCK");
+  assert.match(inactiveCheck.detail, /branch is not active/);
+
+  const wrongStatus = validFirestoreSnapshot();
+  wrongStatus.branch.status = "suspended";
+  const statusCheck = branchCheck(wrongStatus);
+  assert.equal(statusCheck.status, "BLOCK");
+  assert.match(statusCheck.detail, /branch status is suspended/);
+});
+
 test("Firestore readiness blocks stale restId binding, split numeric products and non-exclusive tax", () => {
   const wrongSecret = validFirestoreSnapshot();
   wrongSecret.branchSecrets.petpoojaStoreId = HL_PETPOOJA_ALIAS;
@@ -573,6 +614,29 @@ test("Firestore menu sync orders createdAt by timestamp, not lexicographically",
     evaluateFirestoreReadiness(unparseable).checks.find((c) => c.id === "firestore.menu_sync").status,
     "PASS",
   );
+});
+
+test("Firestore menu sync freshness is enforced only when now is injected", () => {
+  // Fixture row: createdAt 2026-12-21T08:36:32.997Z.
+  const snapshot = validFirestoreSnapshot();
+  const syncCheck = (result) => result.checks.find((c) => c.id === "firestore.menu_sync");
+
+  const fresh = evaluateFirestoreReadiness(snapshot, { now: new Date("2026-12-21T10:00:00Z") });
+  assert.equal(syncCheck(fresh).status, "PASS");
+
+  const stale = evaluateFirestoreReadiness(snapshot, { now: new Date("2026-12-23T10:00:00Z") });
+  assert.equal(syncCheck(stale).status, "BLOCK");
+  assert.match(syncCheck(stale).detail, /h old \(max 24h\)/);
+
+  const unparseable = validFirestoreSnapshot();
+  unparseable.syncLogs[0].data.createdAt = "not-a-date";
+  const bad = evaluateFirestoreReadiness(unparseable, { now: new Date("2026-12-21T10:00:00Z") });
+  assert.equal(syncCheck(bad).status, "BLOCK");
+  assert.match(syncCheck(bad).detail, /freshness cannot be proven/);
+
+  // Without an injected now the evaluator stays pure: no wall-clock read.
+  assert.equal(syncCheck(evaluateFirestoreReadiness(snapshot)).status, "PASS");
+  assert.equal(syncCheck(evaluateFirestoreReadiness(unparseable)).status, "PASS");
 });
 
 test("Firestore staff access joins admin roles to the same user profile read by uid", () => {

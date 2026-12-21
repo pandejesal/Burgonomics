@@ -92,17 +92,22 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Product — either add the self-serve flow or align
   the refund-policy copy with the ticket path.
 
-## 8. `@grpc/grpc-js` < 1.13.6 via the Firebase SDK has no upstream fix
+## 8. `@grpc/grpc-js` < 1.13.6 via the Firebase SDK has no upstream fix (PARTIALLY RESOLVED 2026-12-22)
 
-- **Severity:** Dependency (accepted)
-- **Impact:** `@grpc/grpc-js` < 1.13.6 arrives via the Firebase SDK and has no
-  upstream fix; it is not reachable in shipped browser bundles (verified by
-  grepping dist).
-- **Why deferred:** No upstream fix exists, and the vulnerable path is not
-  shipped to browsers. An override would need a live Firestore integration
-  test to prove it is safe.
-- **Next step / owner:** Backend — add the override plus a live Firestore
-  integration test when ready.
+- **Status:** PARTIALLY RESOLVED 2026-12-22. `functions/package-lock.json` now
+  resolves `@grpc/grpc-js` 1.14.7, above the vulnerable < 1.13.6 range, so the
+  Functions backend no longer carries it. The Partner app lock still resolved
+  1.9.16 on the same date; refresh that lockfile before closing this item
+  workspace-wide.
+- **Original severity:** Dependency (accepted)
+- **Original impact:** `@grpc/grpc-js` < 1.13.6 arrives via the Firebase SDK
+  and has no upstream fix; it is not reachable in shipped browser bundles
+  (verified by grepping dist).
+- **Why deferred (historical):** No upstream fix existed, and the vulnerable
+  path is not shipped to browsers. An override would need a live Firestore
+  integration test to prove it is safe.
+- **Next step / owner:** Functions: none open. Partner: refresh its lockfile so
+  it also resolves >= 1.13.6, then re-verify the browser bundles.
 
 ## 9. Test infra — partner dynamic `import('...tsx')` in tests
 

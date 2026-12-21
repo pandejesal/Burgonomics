@@ -51,8 +51,22 @@ export function makeCheck(id, area, status, detail) {
   return { id, area, status, detail };
 }
 
-function readEnvFile(file) {
-  return existsSync(file) ? parseEnvText(readFileSync(file, "utf8")) : {};
+/**
+ * Read one local env file, forwarding every dotenv parse problem (malformed
+ * non-comment line, unterminated quote) to `problems` when given. A malformed
+ * line excluded from the parsed object must never be silently ignored: the
+ * readiness checks below would then judge a profile that is not what the file
+ * says. parseEnvText reports line numbers and reasons only, never line text,
+ * so no value can leak through this path.
+ */
+function readEnvFile(file, problems = null, label = "") {
+  if (!existsSync(file)) return {};
+  const parseProblems = [];
+  const values = parseEnvText(readFileSync(file, "utf8"), parseProblems);
+  for (const problem of parseProblems) {
+    if (Array.isArray(problems)) problems.push(`${label ? `${label}: ` : ""}${problem}`);
+  }
+  return values;
 }
 
 function nonEmpty(value) {
@@ -338,9 +352,36 @@ export function evaluateLocalReadiness(root = REPO_ROOT, options = {}) {
     );
   }
 
-  const serverEnv = readEnvFile(path.join(root, "functions/.env.burgonomics-prod"));
-  const customerEnv = readEnvFile(path.join(root, "burgonomics-foundation-core/.env.production.local"));
-  const partnerEnv = readEnvFile(path.join(root, "burgonomics-partner/.env.production.local"));
+  const envParseProblems = [];
+  const serverEnv = readEnvFile(
+    path.join(root, "functions/.env.burgonomics-prod"),
+    envParseProblems,
+    "functions/.env.burgonomics-prod",
+  );
+  const customerEnv = readEnvFile(
+    path.join(root, "burgonomics-foundation-core/.env.production.local"),
+    envParseProblems,
+    "Customer .env.production.local",
+  );
+  const partnerEnv = readEnvFile(
+    path.join(root, "burgonomics-partner/.env.production.local"),
+    envParseProblems,
+    "Partner .env.production.local",
+  );
+  // Fail closed on lines dotenv would silently skip. This is deliberately a
+  // separate check from the rollout audit (which parses the same files): the
+  // readiness profile's own checks must never run against a partially parsed
+  // file, even if the rollout audit changes or returns early.
+  if (envParseProblems.length > 0) {
+    checks.push(
+      makeCheck(
+        "rollout.env_parse",
+        "production profile",
+        "BLOCK",
+        `local production env file(s) have malformed lines that dotenv would silently ignore: ${envParseProblems.join("; ")}`,
+      ),
+    );
+  }
 
   const petpoojaProblems = [];
   if (!petpoojaEnabledValue(serverEnv.PETPOOJA_ENABLED)) {
@@ -501,11 +542,25 @@ function latestSyncLog(syncLogs) {
 }
 
 /**
+ * A menu-sync row older than this is not launch evidence: `hourlyPetpoojaMenuSync`
+ * (functions/src/index.ts, cron `0 * * * *`) rewrites the log every hour, so a
+ * day-old row means the HL Road sync has not been succeeding for a day. Only
+ * enforced when the caller injects `now` into evaluateFirestoreReadiness.
+ */
+export const MENU_SYNC_MAX_AGE_HOURS = 24;
+
+/**
  * Pure Firestore-snapshot evaluator. `snapshot` is the decoded shape returned
  * by readProductionSnapshot (see below); tests build it directly.
+ *
+ * `options.now` is optional and injectable on purpose: when supplied, the
+ * latest real menu-sync row must also be fresh (see MENU_SYNC_MAX_AGE_HOURS).
+ * Without it the evaluator stays a pure function of the snapshot - a hidden
+ * wall-clock read would make every fixture age into a failure.
  */
-export function evaluateFirestoreReadiness(snapshot) {
+export function evaluateFirestoreReadiness(snapshot, options = {}) {
   const s = snapshot || {};
+  const now = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : null;
   const checks = [];
   const branch = s.branch;
   const store = s.store;
@@ -761,6 +816,19 @@ export function evaluateFirestoreReadiness(snapshot) {
     if (d.error) syncProblems.push("latest sync carries an error");
     if (Number(d.deleted || 0) !== 0) syncProblems.push(`latest sync deleted ${d.deleted} product(s)`);
     if (d.catalogueReady !== true) syncProblems.push("latest sync catalogueReady is not true");
+    if (now) {
+      const createdAt = Date.parse(d.createdAt ?? "");
+      if (!Number.isFinite(createdAt)) {
+        syncProblems.push("latest sync createdAt is missing or unparseable, so freshness cannot be proven");
+      } else {
+        const ageHours = (now.getTime() - createdAt) / (60 * 60 * 1000);
+        if (ageHours > MENU_SYNC_MAX_AGE_HOURS) {
+          syncProblems.push(
+            `latest sync is ${Math.round(ageHours)}h old (max ${MENU_SYNC_MAX_AGE_HOURS}h): the hourly menu sync is not succeeding`,
+          );
+        }
+      }
+    }
   }
   checks.push(
     syncProblems.length === 0
@@ -1542,7 +1610,7 @@ async function main() {
   if (live) {
     try {
       const snapshot = await readProductionSnapshot();
-      firestore = evaluateFirestoreReadiness(snapshot);
+      firestore = evaluateFirestoreReadiness(snapshot, { now: new Date() });
     } catch (error) {
       liveError = `Firestore readiness read failed: ${error?.message || String(error)}`;
     }

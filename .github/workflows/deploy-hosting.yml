@@ -21,10 +21,12 @@
 #      [TO BE SUPPLIED/FSSAI placeholder, web.app canonical/OG, a CSP without
 #      script 'unsafe-inline'/'unsafe-eval', and non-empty AASA/assetlinks.
 #      A green deploy is not proof; reviewers read the live site.
-# Artifact secrets: FIREBASE_SERVICE_ACCOUNT + APPLE_TEAM_ID +
-# MOBILE_PRODUCTION_ENV + GOOGLE_SERVICES_JSON_BASE64 (per app) must exist
-# in the `production` environment; every gate fails closed naming the
-# missing secret. Nothing is deployed to functions/firestore here.
+# Artifact secrets: FIREBASE_SERVICE_ACCOUNT + APPLE_TEAM_ID + per-app
+# MOBILE_PRODUCTION_ENV_CUSTOMER / MOBILE_PRODUCTION_ENV_PARTNER and
+# GOOGLE_SERVICES_JSON_CUSTOMER / GOOGLE_SERVICES_JSON_PARTNER (falling back to
+# the shared MOBILE_PRODUCTION_ENV / GOOGLE_SERVICES_JSON_BASE64) must exist
+# in the `production` environment; every gate fails closed naming the missing
+# secret. Nothing is deployed to functions/firestore here.
 #
 # Credential-free `test` job first (round-7 findings W1-R7-F10 / W4-R7-F1 / W6-R7-F10): the
 # hosting validator, the deploy-config contract and the release-secrets gate run
@@ -228,8 +230,8 @@ jobs:
         working-directory: burgonomics-foundation-core
         env:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV }}
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_CUSTOMER || secrets.MOBILE_PRODUCTION_ENV }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_CUSTOMER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
           npm ci --legacy-peer-deps --ignore-scripts
@@ -247,8 +249,8 @@ jobs:
         working-directory: burgonomics-partner
         env:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV }}
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_PARTNER || secrets.MOBILE_PRODUCTION_ENV }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_PARTNER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
           npm ci --ignore-scripts

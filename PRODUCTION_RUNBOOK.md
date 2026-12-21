@@ -792,7 +792,8 @@ the `environment:` key is the approval gate, and secrets below are scoped to
 that environment). Status 2026-12-21: `production` exists with the owner as
 required reviewer and holds only `OTP_HMAC_SECRET` and
 `GOOGLE_SERVICES_JSON_BASE64`; `FIREBASE_SERVICE_ACCOUNT`, `APPLE_TEAM_ID` and
-`MOBILE_PRODUCTION_ENV` are still absent, and `android-release-customer` /
+`MOBILE_PRODUCTION_ENV_CUSTOMER` / `MOBILE_PRODUCTION_ENV_PARTNER` (or shared
+`MOBILE_PRODUCTION_ENV` union) are still absent, and `android-release-customer` /
 `android-release-partner` were created empty. Configure required reviewers on
 `staging` too:
 

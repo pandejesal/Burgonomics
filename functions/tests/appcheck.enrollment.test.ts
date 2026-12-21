@@ -135,8 +135,9 @@ describe("App Check enrollment matches what the clients actually send", () => {
     ]) {
       expect(list).toContain(path);
     }
-    // The new server-only read has no shipped client yet, so it must stay OUT
-    // until the partner console calls it through partnerFunctionsApi.
+    // The Partner console calls this read through partnerFunctionsApi (which
+    // attaches the header), but the route stays OUT until it is deliberately
+    // enrolled; this pin makes that enrollment an explicit change.
     expect(list).not.toContain("/refunds/list");
   });
 

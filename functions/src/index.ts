@@ -1044,10 +1044,11 @@ app.use(productionKeyGuard);
 // its only client posts through `httpClient` with the bearer token and no
 // attestation header. Enrol it in the commit that adds the header client-side.
 //
-// The new server-only `/refunds/list` read stays OUT of the list until the
-// partner console calls it through `partnerFunctionsApi`: today no shipped
-// client sends a header to that path, so enrolling it would 403 the first
-// integration that calls it. Enrol it in the same commit that adds that client.
+// The server-only `/refunds/list` read is called by the Partner console
+// through `partnerFunctionsApi`, which attaches the header on every request,
+// but the route is still not enrolled here: enrolment is a separate deliberate
+// change and `tests/appcheck.enrollment.test.ts` currently pins it OUT. Enrol
+// it in the same commit that updates that pin.
 // `/refunds/recordCashReturn` (delivered-COD cash hand-back) stays OUT for the
 // identical reason: no shipped client calls it yet. Enrol it in the same
 // commit that adds that client through `partnerFunctionsApi`.
