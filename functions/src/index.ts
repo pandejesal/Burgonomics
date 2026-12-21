@@ -1,3 +1,9 @@
+// MUST stay the first import: it applies the production VPC connector through
+// setGlobalOptions, which only reaches functions defined after it runs. Several
+// imported modules define v2 functions at module load, so a call in this file's
+// body would be too late for them. firebase.json's functions[].vpcConnector is
+// NOT honoured by firebase-tools; see src/config/vpcEgress.ts.
+import "./config/vpcEgress";
 import { onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 // v2/identity has no user-delete trigger — v1 auth.user().onDelete is the
