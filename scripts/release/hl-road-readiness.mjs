@@ -137,6 +137,55 @@ function parseClockMinutes(raw) {
   return hour * 60 + minute;
 }
 
+/**
+ * The customer app's numeric coercion (storesService toFiniteNumber): absent
+ * values are null, numeric strings parse, everything else must be finite.
+ */
+function toFiniteNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "string" ? Number(value.trim()) : value;
+  return typeof n === "number" && Number.isFinite(n) ? n : null;
+}
+
+/**
+ * stores/{id} pin exactly as the customer app's mapStoreDoc reads it:
+ * `lat ?? latitude` / `lng ?? longitude` through toFiniteNumber. `??` matters:
+ * an empty-string lat is NOT nullish, so it blocks instead of falling through
+ * to a valid latitude. mapStoreDoc itself accepts 0; this gate is deliberately
+ * stricter (a 0 coordinate is the Gulf of Guinea, never the HL Road outlet), so
+ * zero also counts as an unusable pin.
+ */
+function storefrontPin(store) {
+  const lat = toFiniteNumber(store?.lat ?? store?.latitude);
+  const lng = toFiniteNumber(store?.lng ?? store?.longitude);
+  if (lat === null || lng === null || lat === 0 || lng === 0) return null;
+  return { lat, lng };
+}
+
+/**
+ * The same shape test as the customer app's storesService mapHours: only a
+ * `{open: string, close: string}` object is a mapped window; anything else is
+ * null and triggers the admin_stores fallback read.
+ */
+function mapHoursShape(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const { open, close } = raw;
+  return typeof open === "string" && typeof close === "string" ? { open, close } : null;
+}
+
+/**
+ * Parsed store/admin_stores hours window. `problem` is set when the customer
+ * app could not use it: open/close missing or unparseable, or a zero-length
+ * window (open == close).
+ */
+function hoursWindow(hours) {
+  const open = parseClockMinutes(hours?.open);
+  const close = parseClockMinutes(hours?.close);
+  if (open === null || close === null) return { open, close, problem: "open/close missing or unparseable" };
+  if (open === close) return { open, close, problem: "open equals close (zero-length window)" };
+  return { open, close, problem: null };
+}
+
 export function haversineKm(a, b) {
   const toRad = (deg) => (deg * Math.PI) / 180;
   const dLat = toRad(b.lat - a.lat);
@@ -215,15 +264,24 @@ export function evaluateCourierEnv(env) {
   return { borzo, shadowfax };
 }
 
-export function evaluateLocalReadiness(root = REPO_ROOT) {
+export function evaluateLocalReadiness(root = REPO_ROOT, options = {}) {
   const checks = [];
-  const rollout = auditProductionRollout(root);
+  const rollout = auditProductionRollout(root, options);
   if (rollout.ok) {
     checks.push(makeCheck("rollout.preflight", "production profile", "PASS", "all local full-rollout gates pass"));
   } else {
     for (const [index, problem] of rollout.problems.entries()) {
       checks.push(makeCheck(`rollout.preflight.${index + 1}`, "production profile", "BLOCK", problem));
     }
+  }
+  // Owner-accepted legal risks are warnings in the rollout audit. Surface them
+  // (never as blockers) so the accepted FSSAI risk is visible in
+  // `hl-road-readiness --json`; the `::warning::` workflow prefix is not part
+  // of the message here.
+  for (const [index, warning] of (rollout.warnings ?? []).entries()) {
+    checks.push(
+      makeCheck(`rollout.warning.${index + 1}`, "production profile", "WARN", String(warning).replace(/^::warning::/, "")),
+    );
   }
 
   const serverEnv = readEnvFile(path.join(root, "functions/.env.burgonomics-prod"));
@@ -399,12 +457,15 @@ export function evaluateFirestoreReadiness(snapshot) {
   );
 
   const hours = branch?.operatingHours;
-  const openMin = parseClockMinutes(hours?.open);
-  const closeMin = parseClockMinutes(hours?.close);
+  // A zero-length window (open == close) is not a schedule the customer gate
+  // accepts, so it blocks exactly like an unparseable one.
+  const branchHours = hoursWindow(hours);
+  const openMin = branchHours.open;
+  const closeMin = branchHours.close;
   checks.push(
-    openMin !== null && closeMin !== null
-      ? makeCheck("firestore.branch_hours", "HL Road data", "PASS", `operating hours ${hours.open}-${hours.close}`)
-      : makeCheck("firestore.branch_hours", "HL Road data", "BLOCK", "branch.operatingHours missing or unparseable"),
+    branchHours.problem
+      ? makeCheck("firestore.branch_hours", "HL Road data", "BLOCK", `branch.operatingHours ${branchHours.problem}`)
+      : makeCheck("firestore.branch_hours", "HL Road data", "PASS", `operating hours ${hours.open}-${hours.close}`),
   );
 
   const taxes = Array.isArray(branch?.petpoojaTaxes) ? branch.petpoojaTaxes : [];
@@ -420,6 +481,13 @@ export function evaluateFirestoreReadiness(snapshot) {
   if (!store) linkProblems.push("stores/str_001 missing");
   else {
     if (store.isOpen !== true) linkProblems.push("store is not open");
+    // A staff close beats any hours in the customer gate. A marker stamped by
+    // Petpooja is POS-owned, not a staff close, so only other sources block.
+    if (store.storeStatusOverride === true && store.storeStatusSource !== "petpooja") {
+      linkProblems.push(
+        `store is closed by staff (storeStatusOverride=true, source ${store.storeStatusSource || "unset"})`,
+      );
+    }
     if (store.supports?.delivery !== true) linkProblems.push("store.supports.delivery is not true");
     if (store.partnerBranchId !== HL_BRANCH_ID) linkProblems.push("public store partnerBranchId is not hl-road");
     if (store.petpoojaRestId !== HL_PETPOOJA_STORE_ID) linkProblems.push("public store petpoojaRestId is not dzk8i3gy");
@@ -434,6 +502,10 @@ export function evaluateFirestoreReadiness(snapshot) {
   else {
     if (adminStore.partnerBranchId !== HL_BRANCH_ID) mirrorWarnings.push("admin_stores partnerBranchId mismatch");
     if (adminStore.petpoojaRestId !== HL_PETPOOJA_STORE_ID) mirrorWarnings.push("admin_stores petpoojaRestId mismatch");
+    const adminHours = hoursWindow(adminStore.hours);
+    if (!adminStore.hours) mirrorWarnings.push("admin_stores/str_001.hours missing (customer checkout fallback)");
+    else if (adminHours.problem) mirrorWarnings.push(`admin_stores/str_001.hours ${adminHours.problem}`);
+    if (!storefrontPin(adminStore)) mirrorWarnings.push("admin_stores/str_001 coordinates missing/invalid");
   }
   checks.push(
     linkProblems.length === 0
@@ -443,6 +515,52 @@ export function evaluateFirestoreReadiness(snapshot) {
   if (mirrorWarnings.length > 0) {
     checks.push(makeCheck("firestore.admin_mirror", "HL Road data", "WARN", mirrorWarnings.join("; ")));
   }
+
+  // Storefront hours: the customer checkout hook reads stores/str_001.hours
+  // and falls back to admin_stores/str_001.hours ONLY when storesService's
+  // mapHours returned null (hours absent or not a {open, close} string pair).
+  // A present-but-malformed storefront window never triggers that fallback, so
+  // it blocks with hoursInvalid; a missing one is rescued by a valid mirror.
+  // The hook does NOT read branches.operatingHours. A zero-length window is
+  // equally unusable everywhere.
+  const storeHoursShape = mapHoursShape(store?.hours);
+  const adminHoursShape = mapHoursShape(adminStore?.hours);
+  const storeHours = hoursWindow(storeHoursShape);
+  const adminStoreHours = hoursWindow(adminHoursShape);
+  let hoursStatus = "PASS";
+  let hoursDetail = "";
+  if (storeHoursShape) {
+    if (storeHours.problem) {
+      hoursStatus = "BLOCK";
+      hoursDetail = `stores/str_001.hours hoursInvalid: ${storeHours.problem}; storesService does not read the admin_stores mirror for a present-but-malformed storefront window, so customer checkout fails closed`;
+    } else if (openMin !== null && closeMin !== null && (storeHours.open !== openMin || storeHours.close !== closeMin)) {
+      hoursStatus = "WARN";
+      hoursDetail = `storefront hours ${storeHoursShape.open}-${storeHoursShape.close} differ from branch.operatingHours ${hours.open}-${hours.close}`;
+    } else {
+      hoursDetail = `storefront hours ${storeHoursShape.open}-${storeHoursShape.close}`;
+    }
+  } else if (adminHoursShape && !adminStoreHours.problem) {
+    hoursStatus = "WARN";
+    hoursDetail = `stores/str_001.hours missing; customer checkout falls back to a valid admin_stores/str_001.hours ${adminHoursShape.open}-${adminHoursShape.close}, so ordering still works - backfill the storefront hours`;
+  } else {
+    hoursStatus = "BLOCK";
+    hoursDetail = `stores/str_001.hours missing and admin_stores/str_001.hours ${adminHoursShape ? adminStoreHours.problem : "missing or invalid shape"} - customer checkout fails closed with 'Outlet hours are not configured yet'`;
+  }
+  checks.push(makeCheck("firestore.storefront_hours", "HL Road data", hoursStatus, hoursDetail));
+
+  // Storefront pin: mapStoreDoc drops a store without finite lat/lng (or
+  // latitude/longitude), silently removing the outlet from the customer app.
+  const storePin = storefrontPin(store);
+  checks.push(
+    storePin
+      ? makeCheck("firestore.storefront_coordinates", "HL Road data", "PASS", `storefront pin ${storePin.lat}, ${storePin.lng}`)
+      : makeCheck(
+          "firestore.storefront_coordinates",
+          "HL Road data",
+          "BLOCK",
+          "stores/str_001 lat/lng (or latitude/longitude) missing, non-finite or zero - the customer app drops the store",
+        ),
+  );
 
   // Pricing / threshold. A missing/non-numeric gstRate is NaN, and every
   // `Math.abs(NaN) > x` comparison is false - so it must be rejected with an
@@ -514,6 +632,11 @@ export function evaluateFirestoreReadiness(snapshot) {
   if (posProducts.length === 0) productProblems.push("no products resolve under restId dzk8i3gy");
   const missingItemId = posProducts.filter((p) => !nonEmpty(p?.petpoojaItemId)).length;
   if (missingItemId > 0) productProblems.push(`${missingItemId} product(s) lack petpoojaItemId`);
+  // createOnlineDraft/createCashOrder refuse an item whose branchId differs
+  // from the branch resolved for the store: a POS product mapped elsewhere is
+  // unsellable even though the menu resolves.
+  const wrongBranch = posProducts.filter((p) => String(p?.branchId ?? "") !== HL_BRANCH_ID).length;
+  if (wrongBranch > 0) productProblems.push(`${wrongBranch} product(s) have a missing/other branchId (expected ${HL_BRANCH_ID})`);
   const notExclusive = posProducts.filter((p) => p?.petpoojaTaxInclusive !== false).length;
   if (notExclusive > 0) productProblems.push(`${notExclusive} product(s) are not flagged petpoojaTaxInclusive=false`);
   // branch.petpoojaItemCount is a monotonic high-water mark maintained by the
@@ -590,16 +713,8 @@ export function evaluateFirestoreReadiness(snapshot) {
 
   // Pickup pin consistency (advisory)
   const bCoords = branch?.coordinates;
-  const storeLat = typeof store?.lat === "number" ? store.lat : store?.latitude;
-  const storeLng = typeof store?.lng === "number" ? store.lng : store?.longitude;
-  if (
-    bCoords &&
-    Number.isFinite(bCoords.lat) &&
-    Number.isFinite(bCoords.lng) &&
-    Number.isFinite(storeLat) &&
-    Number.isFinite(storeLng)
-  ) {
-    const delta = haversineKm({ lat: bCoords.lat, lng: bCoords.lng }, { lat: storeLat, lng: storeLng });
+  if (bCoords && Number.isFinite(bCoords.lat) && Number.isFinite(bCoords.lng) && storePin) {
+    const delta = haversineKm({ lat: bCoords.lat, lng: bCoords.lng }, storePin);
     if (delta !== null && delta > 0.25) {
       checks.push(
         makeCheck(

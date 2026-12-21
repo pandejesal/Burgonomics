@@ -245,18 +245,21 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   the production default `https://robot-in.borzodelivery.com` applies. The
   production token answered `GET /client` HTTP 200
   (`allowed_payment_methods: balance,bank_card`), and a read-only production
-  quote from HL Road (23.0371,72.5484) to the Burgonomics office (approx
+  quote from HL Road (branch pin since corrected to 23.034362,72.5548094) to
+  the Burgonomics office (approx
   23.0265,72.5230) returned HTTP 200 `is_successful:true`, `order_price` 69.49
   with only the expected contact-phone-required warnings. The cabinet callback
   URL is the production `/api/dispatch/webhooks/borzo` with a callback token.
-  Still open: cabinet wallet ₹0 (a self-serve top-up path exists via the header
-  balance → Add balance with Razorpay/PayTM/Invoice, but no payment was
-  completed) and 0 bound bank cards (`GET /api/business/1.8/bank-cards`),
-  company requisites (Payments & bills asks for a GST number for invoices;
-  saving requisites previously failed on missing bank/IFSC/branch),
-  order/delivery callback enablement and IP whitelist; a follow-up was sent to
-  api.in@borzodelivery.com at 4:19 PM on 2026-12-21 with no reply yet;
-  dispatch/webhook routes also stay blocked while `PETPOOJA_ONLY=true`.
+  Borzo API Support (Igor) replied 2026-12-21: the account is registered for
+  the Ahmedabad region, both order and delivery callbacks are enabled, and no
+  IP whitelisting is needed (production calls allowed); commercial terms go
+  through Sangita Bhatia. Still open: cabinet wallet ₹0 (a self-serve top-up
+  path exists via the header balance → Add balance with Razorpay/PayTM/Invoice,
+  but no payment was completed) and 0 bound bank cards
+  (`GET /api/business/1.8/bank-cards`), company requisites (Payments & bills
+  asks for a GST number for invoices; saving requisites previously failed on
+  missing bank/IFSC/branch); dispatch/webhook routes also stay blocked while
+  `PETPOOJA_ONLY=true`.
 - **Shadowfax (Hyperlocal):** the "Get in touch" form was submitted on
   2026-12-21 with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat,
   Ahmedabad, city list, token/client_code/callback request, static egress
@@ -275,4 +278,21 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   KYC/bank/current-account documents and live keys are still absent.
 - **FSSAI:** the owner has deferred the per-outlet licence input for now; it
   remains the release-blocking legal fact and the release guard is unchanged.
+  Public FoSCoS candidate 2026-12-21 (not recorded as a legal fact): active
+  Registration `20726033001301` at the HL Road premises under
+  `HIGHSPRIT CREATIONS LLP (BURGONOMICS)`; Panchtatva Foods has only its Motera
+  registration `20726034000103` and no HL Road record. Owner/legal must
+  confirm whether the franchise outlet registration may be used/displayed by
+  the app legal entity; the owner risk acceptance for the functions rollout
+  remains.
+- **HL Road storefront data (2026-12-21):** `stores/str_001.hours` and
+  `admin_stores/str_001.hours` were set to `{open:'11:00 AM', close:'11:30 PM'}`
+  (matching `branches/hl-road.operatingHours`; their absence failed the
+  Customer app closed with "Outlet hours are not configured yet"), and
+  `branches/hl-road.coordinates` was corrected to 23.034362,72.5548094
+  (Navrangpura) from the stale ~23.0371,72.5484 pin, resolving the 0.72 km pin
+  advisory. All 47 POS-mapped products carry `branchId: hl-road`; live
+  readiness reports 0 Firestore blockers/warnings. `store.pricing.packingChargePerItem=5`
+  exists while the branch's Petpooja packaging sync is understood as
+  `applicableOn:NONE, charge:0` (unchanged).
 - No real order, KOT or store-control test has been run yet.

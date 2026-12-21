@@ -124,12 +124,16 @@ function validFirestoreSnapshot() {
       partnerBranchId: HL_BRANCH_ID,
       petpoojaRestId: HL_PETPOOJA_STORE_ID,
       pricing: { gstRate: 0.05, freeDeliveryThreshold: 300 },
+      hours: { open: "11:00 AM", close: "11:30 PM" },
       lat: 23.0371,
       lng: 72.5484,
     },
     adminStore: {
       partnerBranchId: HL_BRANCH_ID,
       petpoojaRestId: HL_PETPOOJA_STORE_ID,
+      hours: { open: "11:00 AM", close: "11:30 PM" },
+      lat: 23.0371,
+      lng: 72.5484,
     },
     adminPrivate: {
       partnerBranchId: HL_BRANCH_ID,
@@ -141,8 +145,8 @@ function validFirestoreSnapshot() {
     },
     appSettings: { pricing: { gstRate: 0.05, freeDeliveryThreshold: 300 } },
     posProducts: [
-      { petpoojaItemId: "1312070306", petpoojaTaxInclusive: false, inStock: true },
-      { petpoojaItemId: "1312070307", petpoojaTaxInclusive: false, inStock: false },
+      { petpoojaItemId: "1312070306", branchId: HL_BRANCH_ID, petpoojaTaxInclusive: false, inStock: true },
+      { petpoojaItemId: "1312070307", branchId: HL_BRANCH_ID, petpoojaTaxInclusive: false, inStock: false },
     ],
     numericRestProductCount: 0,
     legacyRestProductCount: 56,
@@ -399,6 +403,8 @@ test("Firestore readiness passes the corrected HL Road snapshot", () => {
   assert.match(byId["firestore.pos_products"].detail, /2 POS-mapped tax-exclusive products under dzk8i3gy/);
   assert.match(byId["firestore.pos_products"].detail, /56 legacy rest_navrangpura products excluded/);
   assert.equal(byId["firestore.menu_sync"].status, "PASS");
+  assert.equal(byId["firestore.storefront_hours"].status, "PASS");
+  assert.equal(byId["firestore.storefront_coordinates"].status, "PASS");
 });
 
 test("Firestore readiness blocks stale restId binding, split numeric products and non-exclusive tax", () => {
@@ -555,6 +561,245 @@ test("Firestore pricing blocks a missing, non-numeric or NaN gstRate in store an
       evaluateFirestoreReadiness(snapshot).checks.some((c) => c.id === "firestore.storefront_pricing" && c.status === "BLOCK"),
       `expected a BLOCK after mutation ${mutate}`,
     );
+  }
+});
+
+test("Firestore readiness falls back to admin hours only when the storefront hours are absent", () => {
+  const hoursCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.storefront_hours");
+  const mirrorCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.admin_mirror");
+
+  assert.equal(hoursCheck(validFirestoreSnapshot()).status, "PASS");
+
+  // storesService attaches the admin mirror only when mapHours(store.hours)
+  // is null: a missing storefront window is rescued by a valid mirror.
+  const missing = validFirestoreSnapshot();
+  delete missing.store.hours;
+  const rescued = hoursCheck(missing);
+  assert.equal(rescued.status, "WARN");
+  assert.match(rescued.detail, /stores\/str_001\.hours missing/);
+  assert.match(rescued.detail, /falls back to a valid admin_stores\/str_001\.hours/);
+  assert.equal(evaluateFirestoreReadiness(missing).ok, true);
+
+  // Neither source usable: checkout fails closed.
+  const missingBoth = validFirestoreSnapshot();
+  delete missingBoth.store.hours;
+  delete missingBoth.adminStore.hours;
+  assert.equal(hoursCheck(missingBoth).status, "BLOCK");
+  assert.match(hoursCheck(missingBoth).detail, /admin_stores\/str_001\.hours missing or invalid shape/);
+
+  // An invalid-shaped storefront hours map is also treated as absent by
+  // mapHours, so the mirror still applies.
+  const invalidShape = validFirestoreSnapshot();
+  invalidShape.store.hours = { open: 11, close: "11:30 PM" };
+  assert.equal(hoursCheck(invalidShape).status, "WARN");
+  assert.match(hoursCheck(invalidShape).detail, /falls back/);
+
+  // Present-but-unparseable storefront hours are mapped non-null by
+  // storesService, so the admin mirror is never read: BLOCK with hoursInvalid.
+  const malformed = validFirestoreSnapshot();
+  malformed.store.hours = { open: "noon", close: "11:30 PM" };
+  assert.equal(hoursCheck(malformed).status, "BLOCK");
+  assert.match(hoursCheck(malformed).detail, /hoursInvalid/);
+  assert.match(hoursCheck(malformed).detail, /unparseable/);
+
+  // A zero-length window (open == close) is just as unusable as a missing one.
+  const zeroLength = validFirestoreSnapshot();
+  zeroLength.store.hours = { open: "11:00 AM", close: "11:00 AM" };
+  assert.equal(hoursCheck(zeroLength).status, "BLOCK");
+  assert.match(hoursCheck(zeroLength).detail, /hoursInvalid/);
+  assert.match(hoursCheck(zeroLength).detail, /open equals close/);
+
+  // admin_stores is only the checkout fallback: a bad mirror warns.
+  const adminMissing = validFirestoreSnapshot();
+  delete adminMissing.adminStore.hours;
+  assert.equal(mirrorCheck(adminMissing).status, "WARN");
+  assert.match(mirrorCheck(adminMissing).detail, /admin_stores\/str_001\.hours missing/);
+  assert.equal(hoursCheck(adminMissing).status, "PASS");
+
+  const adminMalformed = validFirestoreSnapshot();
+  adminMalformed.adminStore.hours = { open: "11:00 AM", close: "later" };
+  assert.equal(mirrorCheck(adminMalformed).status, "WARN");
+  assert.match(mirrorCheck(adminMalformed).detail, /admin_stores\/str_001\.hours open\/close/);
+
+  // Divergence from the branch record is advisory, not a blocker.
+  const divergent = validFirestoreSnapshot();
+  divergent.store.hours = { open: "10:00 AM", close: "10:00 PM" };
+  const divergentCheck = hoursCheck(divergent);
+  assert.equal(divergentCheck.status, "WARN");
+  assert.match(divergentCheck.detail, /branch\.operatingHours/);
+});
+
+test("Firestore branch hours reject a zero-length operating window", () => {
+  const branchCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.branch_hours");
+
+  assert.equal(branchCheck(validFirestoreSnapshot()).status, "PASS");
+
+  const zeroLength = validFirestoreSnapshot();
+  zeroLength.branch.operatingHours = { open: "11:00 AM", close: "11:00 AM" };
+  const check = branchCheck(zeroLength);
+  assert.equal(check.status, "BLOCK");
+  assert.match(check.detail, /open equals close/);
+});
+
+test("Firestore storefront_link blocks a staff close but not a Petpooja-owned marker", () => {
+  const linkCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.storefront_link");
+
+  const staffClosed = validFirestoreSnapshot();
+  staffClosed.store.storeStatusOverride = true;
+  staffClosed.store.storeStatusSource = "manual";
+  const blocked = linkCheck(staffClosed);
+  assert.equal(blocked.status, "BLOCK");
+  assert.match(blocked.detail, /closed by staff/);
+
+  // No recorded source still counts as a staff close (the customer gate does
+  // the same), while a Petpooja-stamped marker is POS-owned.
+  const noSource = validFirestoreSnapshot();
+  noSource.store.storeStatusOverride = true;
+  assert.equal(linkCheck(noSource).status, "BLOCK");
+
+  const posOwned = validFirestoreSnapshot();
+  posOwned.store.storeStatusOverride = true;
+  posOwned.store.storeStatusSource = "petpooja";
+  assert.equal(linkCheck(posOwned).status, "PASS");
+});
+
+test("Firestore readiness mirrors mapStoreDoc's pin coercion and blocks a dropped store", () => {
+  const coordCheck = (snapshot) =>
+    evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.storefront_coordinates");
+
+  assert.equal(coordCheck(validFirestoreSnapshot()).status, "PASS");
+
+  // mapStoreDoc drops any store without finite lat/lng (or latitude/longitude).
+  const missing = validFirestoreSnapshot();
+  delete missing.store.lat;
+  delete missing.store.lng;
+  assert.equal(coordCheck(missing).status, "BLOCK");
+
+  // Numeric strings are coerced with Number, exactly like toFiniteNumber.
+  const numericStrings = validFirestoreSnapshot();
+  numericStrings.store.lat = "23.0371";
+  numericStrings.store.lng = " 72.5484 ";
+  assert.equal(coordCheck(numericStrings).status, "PASS");
+
+  // `lat ?? latitude`: an empty-string lat is NOT nullish, so it blocks
+  // instead of falling through to a valid latitude.
+  const emptyLat = validFirestoreSnapshot();
+  emptyLat.store.lat = "";
+  emptyLat.store.latitude = 23.0371;
+  assert.equal(coordCheck(emptyLat).status, "BLOCK");
+
+  // Non-numeric and non-finite values block.
+  const notANumber = validFirestoreSnapshot();
+  notANumber.store.lat = "not-a-number";
+  assert.equal(coordCheck(notANumber).status, "BLOCK");
+
+  const nonFinite = validFirestoreSnapshot();
+  nonFinite.store.lng = Number.NaN;
+  assert.equal(coordCheck(nonFinite).status, "BLOCK");
+
+  // Deliberately stricter than mapStoreDoc, which accepts 0: a zero
+  // coordinate is in the Gulf of Guinea, never the HL Road outlet.
+  const zero = validFirestoreSnapshot();
+  zero.store.lat = 0;
+  assert.equal(coordCheck(zero).status, "BLOCK");
+
+  // latitude/longitude is the alternative field pair mapStoreDoc accepts.
+  const alternative = validFirestoreSnapshot();
+  delete alternative.store.lat;
+  delete alternative.store.lng;
+  alternative.store.latitude = 23.0371;
+  alternative.store.longitude = 72.5484;
+  assert.equal(coordCheck(alternative).status, "PASS");
+
+  // The admin mirror pin is advisory only.
+  const adminMissing = validFirestoreSnapshot();
+  delete adminMissing.adminStore.lat;
+  delete adminMissing.adminStore.lng;
+  const mirror = evaluateFirestoreReadiness(adminMissing).checks.find((c) => c.id === "firestore.admin_mirror");
+  assert.equal(mirror.status, "WARN");
+  assert.match(mirror.detail, /coordinates/);
+});
+
+test("Firestore readiness blocks POS products not mapped to the hl-road branch", () => {
+  const productCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.pos_products");
+
+  assert.equal(productCheck(validFirestoreSnapshot()).status, "PASS");
+
+  // createOnlineDraft/createCashOrder refuse an item whose branchId differs
+  // from the resolved branch.
+  const otherBranch = validFirestoreSnapshot();
+  otherBranch.posProducts[0].branchId = "other-branch";
+  assert.equal(productCheck(otherBranch).status, "BLOCK");
+  assert.match(productCheck(otherBranch).detail, /branchId/);
+
+  const missingBranch = validFirestoreSnapshot();
+  delete missingBranch.posProducts[1].branchId;
+  assert.equal(productCheck(missingBranch).status, "BLOCK");
+});
+
+function fssaiBlockingLegalFacts() {
+  return [
+    "**Status today: 0 facts missing, 1 facts unverified (1 release-blocking).**",
+    "",
+    "## Part 1 — missing facts (rendered as `[TO BE SUPPLIED: …]`)",
+    "",
+    "_No missing facts._",
+    "",
+    "## Part 2 — printed but unverified (no mark on the page; 1 release-blocking)",
+    "",
+    "### C1. FSSAI licence number for each outlet",
+    "",
+    "- **Token id:** `fssai-per-outlet`",
+    "- **Release impact:** **BLOCKS store submission until confirmed.**",
+    "",
+  ].join("\n");
+}
+
+function ownerAcceptanceRecord() {
+  return {
+    schemaVersion: 1,
+    acceptances: [
+      {
+        factId: "fssai-per-outlet",
+        scope: ["functions-full-rollout"],
+        excludedScopes: ["store-submission"],
+        acceptedBy: "Jesal Pande (owner)",
+        acceptedAt: "2026-12-21",
+        expiresAt: "2027-01-20",
+        ownerInstruction: "Owner chat instruction 2026-12-21: skip the per-outlet FSSAI licence for now.",
+        reason: "The real per-outlet licence is not available yet.",
+        acknowledgedConsequences: ["Store submission remains blocked until the real licence is recorded."],
+      },
+    ],
+  };
+}
+
+test("local readiness surfaces an owner-accepted legal risk as a WARN, never a blocker", () => {
+  const root = makeLocalFixture();
+  try {
+    write(path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"), fssaiBlockingLegalFacts());
+    write(path.join(root, "_config/owner-risk-acceptances.json"), JSON.stringify(ownerAcceptanceRecord()));
+
+    // 2026-12-22T00:00Z = 2026-12-22 IST, one day after the acceptance.
+    const result = evaluateLocalReadiness(root, { now: new Date("2026-12-22T00:00:00Z") });
+    assert.equal(
+      result.ok,
+      true,
+      JSON.stringify(result.checks.filter((c) => c.status === "BLOCK")),
+    );
+    const warning = result.checks.find((c) => c.id === "rollout.warning.1");
+    assert.ok(warning, JSON.stringify(result.checks));
+    assert.equal(warning.status, "WARN");
+    assert.match(warning.detail, /OWNER-ACCEPTED LEGAL RISK: fssai-per-outlet/);
+    assert.doesNotMatch(warning.detail, /^::warning::/);
+
+    // Summary counters stay consistent with the checks (the warning never
+    // becomes a blocker).
+    assert.equal(result.blockers, result.checks.filter((c) => c.status === "BLOCK").length);
+    assert.equal(result.warnings, result.checks.filter((c) => c.status === "WARN").length);
+    assert.ok(result.warnings >= 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

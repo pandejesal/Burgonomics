@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "acceptances": [
+    {
+      "factId": "fssai-per-outlet",
+      "scope": ["functions-full-rollout"],
+      "excludedScopes": ["store-submission"],
+      "acceptedBy": "Jesal Pande (owner)",
+      "acceptedAt": "2026-12-21",
+      "expiresAt": "2027-01-20",
+      "ownerInstruction": "Owner chat instruction of 2026-12-21: skip the per-outlet FSSAI licence for now and proceed toward the HL Road launch.",
+      "reason": "The real per-outlet FSSAI licence is deferred. A public FoSCoS lookup on 2026-12-21 found an active registration at the HL Road premises, but the candidate is not yet confirmed for the app legal entity (Panchtatva Foods) or for the legal pages. The owner explicitly accepted this single legal-fact risk for the full functions rollout only, so the guarded production rollout can proceed toward the HL Road launch. The fact stays unverified and the legal pages stay unchanged.",
+      "acknowledgedConsequences": [
+        "The customer Terms page omits the per-outlet FSSAI row until the real licence is recorded.",
+        "Store submission remains blocked until the real per-outlet FSSAI licence is recorded and verified."
+      ]
+    }
+  ]
+}

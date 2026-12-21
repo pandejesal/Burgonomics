@@ -10,11 +10,15 @@ is ready. I will deploy/read them through the tooling without printing values.
 > numeric alias `135148`), the 47 POS-mapped products and a 2026-12-21 menu sync are
 > verified; `PETPOOJA_STOCK_PUSH_ENABLED=false`. Borzo production values and the
 > callback are configured in the production profile (read-only quote verified
-> 2026-12-21; wallet ₹0 with a self-serve top-up path that needs owner payment,
-> and callback enablement pending), Shadowfax has been requested
+> 2026-12-21; Borzo confirmed on 2026-12-21 that both order and delivery
+> callbacks are enabled and no IP whitelist is needed; wallet ₹0 with a
+> self-serve top-up path that needs owner payment; commercials via Sangita
+> Bhatia), Shadowfax has been requested
 > but is not contracted, Razorpay onboarding is blocked at the Business PAN
 > upload, and the per-outlet FSSAI licence remains the release-blocking legal
-> fact. The full-launch deploy path is
+> fact (a public FoSCoS candidate at the HL Road premises is not yet confirmed
+> for the app legal entity; covered by the owner's time-boxed risk acceptance
+> for the functions rollout only; store submission stays excluded). The full-launch deploy path is
 > `scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod` (see
 > "Blocking: put these in `functions/.env.burgonomics-prod`"). The `deploy-production.yml`
 > / `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
@@ -335,7 +339,11 @@ serves only `/health` and `/petpooja/*`). For the full Customer/payments rollout
 set `PETPOOJA_ONLY=false` (or remove it), add the live Razorpay server
 credentials, and add the live Razorpay publishable key to
 `burgonomics-foundation-core/.env.production.local` (and the GitHub
-`MOBILE_PRODUCTION_ENV` secret):
+`MOBILE_PRODUCTION_ENV` secret). GitHub environments (2026-12-21): `production`
+exists with the owner as required reviewer and currently holds only
+`OTP_HMAC_SECRET` and `GOOGLE_SERVICES_JSON_BASE64`; `FIREBASE_SERVICE_ACCOUNT`,
+`APPLE_TEAM_ID` and `MOBILE_PRODUCTION_ENV` are still absent
+(`android-release-customer` / `android-release-partner` were created empty):
 
 ```ini
 RAZORPAY_KEY_ID=rzp_live_...
@@ -358,8 +366,11 @@ The production token answered `GET /client` HTTP 200 and a read-only production
 quote from HL Road to the Burgonomics office returned HTTP 200
 `is_successful:true`, `order_price` 69.49 (no booking created). The cabinet
 callback URL is the production `/api/dispatch/webhooks/borzo` with a callback
-token. Still pending: the wallet shows ₹0, and Borzo has not confirmed company
-billing/wallet funding, order/delivery callback enablement, or IP whitelist.
+token. Borzo API Support (Igor) confirmed on 2026-12-21 that the account is
+registered for the Ahmedabad region, both order and delivery callbacks are
+enabled and no IP whitelisting is needed (production API calls are allowed);
+commercial terms go through Sangita Bhatia. Still pending: the wallet shows ₹0
+(self-serve top-up unpaid), 0 bound bank cards and company requisites.
 
 The test-host Borzo token in `functions/.env` is NOT production-ready; never
 place `robotapitest-in.borzodelivery.com` in the production profile. Check the
@@ -378,7 +389,13 @@ node scripts/release/production-rollout.mjs --confirm burgonomics-prod
 ```
 
 `--check` fails closed on any missing live key, `PETPOOJA_ONLY=true`, wrong
-native Firebase config, or unresolved release-blocking FSSAI fact. The
+native Firebase config, or a release-blocking FSSAI fact without a valid owner
+risk acceptance. The per-outlet FSSAI fact is the only one the owner may waive
+(`_config/owner-risk-acceptances.json`): the acceptance must be at most 30 days
+old, still valid through its Asia/Kolkata expiry day, scoped to
+`functions-full-rollout` and exclude `store-submission`, and it produces a
+warning instead of a pass (the fact stays unverified and the legal pages are
+unchanged). Missing facts and every other blocking fact still fail closed. The
 confirmed run performs the staff-rule and index preflights, builds `functions`,
 deploys `functions,firestore` with `firebase.json` to `burgonomics-prod` using
 production env temporarily, and verifies `/api/health`. No hosting deploy is
@@ -402,7 +419,7 @@ are in the coordinated rollout above. Register/confirm these after the deploy
 - Petpooja stock: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook`
 - Petpooja menu sync: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/menu-sync`
 - Borzo: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
-  (cabinet callback URL + token set 2026-12-21; contract-gated for order/delivery callback enablement and IP whitelist)
+  (cabinet callback URL + token set 2026-12-21; Borzo confirmed 2026-12-21 that both order and delivery callbacks are enabled and no IP whitelist is needed; still contract-gated for the final dispatch rollout)
 - Shadowfax: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
   (contract-gated: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first)
 
@@ -457,7 +474,13 @@ closed; I will not bypass that guard.
 1. **FSSAI licence number for every live outlet** (real 14-digit number per
    outlet; the masked constant must be replaced) and the outlet list (name,
    full address, coordinates, opening hours). The customer app must show the
-   licence of the kitchen that cooks the order.
+   licence of the kitchen that cooks the order. Public FoSCoS candidate
+   2026-12-21 (not recorded as a legal fact): active Registration
+   `20726033001301` at the HL Road premises under
+   `HIGHSPRIT CREATIONS LLP (BURGONOMICS)` (older premises records inactive);
+   Panchtatva Foods has only its active Motera registration `20726034000103`
+   and no HL Road record. Owner/legal must confirm whether the franchise
+   outlet registration may be used/displayed by the app legal entity.
 2. **Temporary support contact / mailboxes**: owner decision 2026-12-16 uses
    `support@burgonomics.com` as the temporary printed privacy/grievance/nodal
    contact while dedicated `privacy@burgonomics.com`/`nodal@burgonomics.com`
@@ -492,17 +515,18 @@ closed; I will not bypass that guard.
    rider_information, update_order_status). *(Dated snapshot 2026-12-03: keys
    and vendor persistence confirmation pending; superseded.)*
 5. **Borzo** production token + callback secret + written contract —
-   **[PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET/CALLBACK PENDING]**:
+   **[PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET PENDING, CALLBACKS ENABLED]**:
    `BORZO_ENABLED=true`, a production token and webhook secret are set, the
    callback URL/token are in the cabinet, and a read-only production quote
-   passed (no booking). Still pending: wallet funding (₹0; a self-serve top-up
-   path exists via the header balance → Add balance with Razorpay/PayTM/Invoice,
-   but no payment was completed) and 0 bound bank cards
-   (`GET /api/business/1.8/bank-cards`), company requisites (Payments & bills
-   asks for a GST number for invoices; saving requisites previously failed on
-   missing bank/IFSC/branch), order/delivery callback enablement and IP
-   whitelist; a follow-up was sent to api.in@borzodelivery.com at 4:19 PM on
-   2026-12-21 with no reply yet. **Shadowfax** contract, token,
+   passed (no booking). Borzo API Support (Igor) replied 2026-12-21: the
+   account is registered for the Ahmedabad region, both order and delivery
+   callbacks are enabled, and no IP whitelisting is needed (production calls
+   allowed); commercial terms go through Sangita Bhatia. Still pending: wallet
+   funding (₹0; a self-serve top-up path exists via the header balance → Add
+   balance with Razorpay/PayTM/Invoice, but no payment was completed), 0 bound
+   bank cards (`GET /api/business/1.8/bank-cards`) and company requisites
+   (Payments & bills asks for a GST number for invoices; saving requisites
+   previously failed on missing bank/IFSC/branch). **Shadowfax** contract, token,
    client code, callback secret and `SHADOWFAX_CONTRACT_VERIFIED` —
    **[REQUESTED 2026-12-21; STILL BLOCKED]** (`SHADOWFAX_ENABLED=false`; the
    Hyperlocal form was submitted and a follow-up email referencing ticket

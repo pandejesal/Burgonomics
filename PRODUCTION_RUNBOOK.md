@@ -1,6 +1,6 @@
 # BURGONOMICS — Production Runbook
 
-> Single reference for going live and staying live. Last updated: 2026-12-17.
+> Single reference for going live and staying live. Last updated: 2026-12-21.
 > Rule: **Petpooja is the only POS.** Everything else is a dev fallback.
 
 ## 1. System map
@@ -296,28 +296,55 @@ Current verified state on `burgonomics-prod`:
   webhook secret set, `BORZO_BASE_URL` unset so the live host applies). The
   production token answered `GET /client` HTTP 200 and a read-only production
   quote from HL Road to the Burgonomics office returned HTTP 200
-  `is_successful:true`, `order_price` 69.49 (no booking). Pending: the wallet
-  shows ₹0 (a self-serve top-up path exists via the header balance → Add
-  balance with Razorpay/PayTM/Invoice, but needs owner payment), 0 bank cards
-  are bound (`GET /api/business/1.8/bank-cards`), and company requisites,
-  order/delivery callback enablement and IP whitelist are unconfirmed; a
-  follow-up was sent to api.in@borzodelivery.com on 2026-12-21 with no reply yet.
+  `is_successful:true`, `order_price` 69.49 (no booking). Borzo API Support
+  (Igor) confirmed on 2026-12-21 that the account is registered for the
+  Ahmedabad region, both order and delivery callbacks are enabled, and no IP
+  whitelisting is needed (production calls allowed); commercial terms go
+  through Sangita Bhatia. Pending: the wallet shows ₹0 (a self-serve top-up
+  path exists via the header balance → Add balance with Razorpay/PayTM/Invoice,
+  but needs owner payment), 0 bank cards are bound (`GET
+  /api/business/1.8/bank-cards`), and company requisites remain open. The
+  callback route is still blocked locally by `PETPOOJA_ONLY=true` until the
+  full rollout.
+- **Storefront data repairs (2026-12-21):** `stores/str_001.hours` and
+  `admin_stores/str_001.hours` are `{open:'11:00 AM', close:'11:30 PM'}`
+  matching `branches/hl-road.operatingHours`; their absence made the Customer
+  app fail closed with "Outlet hours are not configured yet" (the server's
+  legacy `isOpen` is not enough for the client). `branches/hl-road.coordinates`
+  was corrected from ~23.0371,72.5484 (Gujarat University/Panjrapole) to
+  23.034362,72.5548094, matching `stores/str_001` and the external Google-place
+  listing (Navrangpura 380009); `stores/str_001` coordinates were unchanged
+  (already finite). All 47 POS-mapped products under `dzk8i3gy` already carry
+  `branchId: hl-road` (44 in stock; 3 unavailable on all three triplet flags)
+  and the 56 legacy `rest_navrangpura` products stay excluded. Live readiness
+  now reports 0 Firestore blockers/warnings. `store.pricing.packingChargePerItem=5`
+  exists, while the branch's Petpooja packaging sync is understood as
+  `applicableOn:NONE, charge:0` (unchanged by this work).
 - **Still blocked:** live Razorpay keys (`RAZORPAY_KEY_ID`/`KEY_SECRET` empty;
   customer publishable key absent; the account is in Test Mode, onboarding 10%,
   blocked at the Business PAN upload after the GST REG-06 certificate PDF was
   rejected by the OCR, so the actual firm PAN card is required), per-outlet
-  FSSAI release fact (deferred by
-  the owner for now; the release guard stays), Shadowfax contract and
+  FSSAI release fact (deferred by the owner; the only waivable fact, accepted
+  2026-12-21 for `functions-full-rollout` only in
+  `_config/owner-risk-acceptances.json` through 2027-01-20 inclusive
+  (Asia/Kolkata) with `store-submission` excluded; the acceptance must stay at
+  most 30 days old, so the preflight warns instead of blocking on it while the
+  fact stays unverified and the legal pages unchanged),
+  Shadowfax contract and
   credentials (`SHADOWFAX_ENABLED=false`, `SHADOWFAX_CONTRACT_VERIFIED=false`;
   the Hyperlocal form was submitted 2026-12-21 with a follow-up email
   referencing ticket #VJSF-1005282; only an auto-acknowledgement so far), the
   full functions rollout (production currently has only the Petpooja-only
   `api`, so no scheduler jobs exist), and hosting/app redeploy with owner
   `APPLE_TEAM_ID` + deploy credentials. Delivery checkout fails closed without
-  at least one live provider quote.
-- **Pin advisory:** the storefront pin and courier pickup pin differ by about
-  0.72 km; confirm the real shop GPS on `branches/hl-road.coordinates` on site
-  before a live rider booking.
+  at least one live provider quote. `production-rollout.mjs --check` remains
+  blocked on `PETPOOJA_ONLY=true` plus the missing live Razorpay server keys and
+  customer `VITE_RAZORPAY_KEY_ID`, with the owner-accepted FSSAI fact as a
+  warning.
+- **Storefront pin (resolved 2026-12-21):** `branches/hl-road.coordinates` is
+  now 23.034362,72.5548094 (was ~23.0371,72.5484), matching the storefront and
+  the external Google-place listing; the earlier ~0.72 km storefront-vs-courier
+  advisory came from that stale branch pin and no longer applies.
 
 Run the read-only readiness gate before changing anything and again after the
 owner inputs land:
@@ -717,8 +744,13 @@ the gate cannot move the Firestore bill on its own.
 No push or PR ever deploys. `functions-ci.yml` is CI-only (build/test/rules
 emulators, no secrets). Deploys run only from these `workflow_dispatch`
 workflows, each behind a GitHub **environment** (Settings → Environments;
-configure required reviewers on `production` and `staging` — the `environment:`
-key is the approval gate, and secrets below are scoped to that environment):
+the `environment:` key is the approval gate, and secrets below are scoped to
+that environment). Status 2026-12-21: `production` exists with the owner as
+required reviewer and holds only `OTP_HMAC_SECRET` and
+`GOOGLE_SERVICES_JSON_BASE64`; `FIREBASE_SERVICE_ACCOUNT`, `APPLE_TEAM_ID` and
+`MOBILE_PRODUCTION_ENV` are still absent, and `android-release-customer` /
+`android-release-partner` were created empty. Configure required reviewers on
+`staging` too:
 
 | Workflow | Trigger | Target | Fail-loud gates |
 |---|---|---|---|

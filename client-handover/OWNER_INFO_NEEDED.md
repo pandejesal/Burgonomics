@@ -13,11 +13,14 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
 > `135148`), the 47 POS-mapped products and a live menu sync are verified.
 > Borzo production credentials and the callback are configured (read-only quote
-> verified; wallet/callback enablement still pending), and the Shadowfax
-> Hyperlocal request was submitted. The two-day HL Road real-branch test is
+> verified; callbacks confirmed enabled, no IP whitelist needed; wallet still
+> pending), and the Shadowfax Hyperlocal request was submitted. The two-day HL Road real-branch test is
 > still blocked on **live Razorpay keys** (E2), the **real per-outlet FSSAI
 > licence** (A1), and **Shadowfax contract/credentials** (E8). Hosting/app
-> redeploy still needs the production `APPLE_TEAM_ID` and deploy secrets. Full
+> redeploy still needs the production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT`
+> and `MOBILE_PRODUCTION_ENV` (the `production` GitHub environment now exists
+> with the owner as required reviewer and holds only `OTP_HMAC_SECRET` and
+> `GOOGLE_SERVICES_JSON_BASE64`). Full
 > steps and safety gates: `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`; check
 > live state with `node scripts/release/hl-road-readiness.mjs --live`.
 
@@ -50,8 +53,25 @@ One real 14-digit licence number **per live outlet**, not per brand. The app's
 release gate blocks and the Terms page omits the row until supplied.
 `src/core/constants/app.ts` (`fssaiLicense`), `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.2.
 The owner has deferred this input for now; it remains the release-blocking
-legal fact, and the release guard stays unchanged until the real licence is
-recorded.
+legal fact for store submission. The owner risk acceptance of 2026-12-21
+(`functions-full-rollout` only, expires 2027-01-20) makes the rollout preflight
+print a warning instead of blocking, while store submission remains blocked
+until the real licence is recorded.
+
+Public-record candidate (2026-12-21, **not recorded as a legal fact**): an
+official FoSCoS read-only lookup found an active FSSAI Registration
+`20726033001301` (14 digits, Registration category, refid `128226797`,
+`licenseactiveflag` true; the public no-captcha response does not expose
+validity dates) at the HL Road premises (Shop-A/2, Neelamber Complex,
+St. Xavier's Corner, Navrangpura, Ahmedabad 380009) under the FBO name
+`YASHKUMAR SHARADBHAI KAKKAD C/O HIGHSPRIT CREATIONS LLP (BURGONOMICS)`.
+Older records at the same premises (`20725034002478`, `20724034001201`,
+`20723034001160`) are inactive. Panchtatva Foods has an active Motera
+registration `20726034000103` (Shop No. 07, Aditya Avenue, Motera 380005) and
+no record at the HL Road address. Owner/legal must confirm whether the
+franchise outlet's registration may be used/displayed by the app legal entity
+Panchtatva Foods before it is entered in `app.ts` or the legal pages; store
+submission stays blocked meanwhile.
 
 HL Road (Navrangpura): ___ | other live outlets: ___
 
@@ -170,7 +190,7 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   branch operators as needed).
   `functions/.env.example`
   Done: ___
-- [ ] **E8. Borzo & Shadowfax live delivery [BORZO PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET/CALLBACK PENDING; SHADOWFAX REQUESTED]** — set in
+- [ ] **E8. Borzo & Shadowfax live delivery [BORZO PRODUCTION PROFILE CONFIGURED 2026-12-21; WALLET PENDING, CALLBACKS ENABLED; SHADOWFAX REQUESTED]** — set in
   `functions/.env.burgonomics-prod` (values never in chat/docs):
   - **Borzo:** `BORZO_ENABLED=true`, a production `BORZO_API_KEY` and
     `BORZO_WEBHOOK_SECRET` are configured (values never printed); `BORZO_BASE_URL`
@@ -180,14 +200,17 @@ HL Road (Navrangpura): ___ | other live outlets: ___
     and a callback token are set in the Borzo cabinet. Verified read-only
     2026-12-21: `GET /client` HTTP 200 and a production quote (HL Road to the
     Burgonomics office) HTTP 200 `is_successful:true`, `order_price` 69.49, no
-    booking created. Still pending: the cabinet wallet shows ₹0 (a self-serve
-    top-up path exists via the header balance → Add balance with Razorpay,
-    PayTM or Invoice, but no payment was completed) and 0 bank cards are bound
+    booking created. Borzo API Support (Igor) replied 2026-12-21: the account
+    is registered for the Ahmedabad region (confirmed), both order and delivery
+    callbacks are enabled (confirmed), no IP whitelisting is needed and
+    production API calls are allowed; commercial terms are handled by Sangita
+    Bhatia. Still pending: the cabinet wallet shows ₹0 (a self-serve top-up
+    path exists via the header balance → Add balance with Razorpay, PayTM or
+    Invoice, but no payment was completed) and 0 bank cards are bound
     (`GET /api/business/1.8/bank-cards`, read-only); Payments & bills asks for a
     GST number for invoices; saving company requisites previously failed on
-    missing bank/IFSC/branch; company billing/wallet funding, order/delivery
-    callback enablement and IP whitelist are unconfirmed. A follow-up was sent
-    to api.in@borzodelivery.com at 4:19 PM on 2026-12-21; no reply yet.
+    missing bank/IFSC/branch. The callback route is still blocked locally by
+    `PETPOOJA_ONLY=true` until the full rollout.
   - **Shadowfax:** the Hyperlocal "Get in touch" form was submitted 2026-12-21
     with the Burgonomics/Panchtatva Foods details (Hyperlocal, Gujarat,
     Ahmedabad, city list, token/client_code/callback request, static egress

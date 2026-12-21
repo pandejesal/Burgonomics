@@ -31,7 +31,13 @@
  *   - Generated legal facts no longer report a release-blocking FSSAI item
  *     (the status line must read 0 facts missing and 0 release-blocking; a
  *     missing or unparseable LEGAL-FACTS-NEEDED.md is a failure, never a
- *     silent pass).
+ *     silent pass), UNLESS the release-blocking Part 2 token id is
+ *     `fssai-per-outlet` and it is covered by an explicit owner risk
+ *     acceptance in _config/owner-risk-acceptances.json that is at most 30
+ *     days old, still valid through its Asia/Kolkata calendar day, scoped to
+ *     functions-full-rollout and excluding store-submission. No other legal
+ *     fact is waivable. Missing facts are never accepted, the accepted fact
+ *     stays unverified, and the legal pages are not changed.
  *
  * The deploy swaps functions/.env for functions/.env.burgonomics-prod for the
  * duration of the firebase command and restores the previous file in finally.
@@ -54,6 +60,38 @@ const MOCK_FLAGS = [
   "MOCK_BORZO_DISPATCH",
   "MOCK_SHADOWFAX_DISPATCH",
 ];
+
+/**
+ * Owner risk acceptance for legal facts.
+ *
+ * A generated LEGAL-FACTS-NEEDED.md can print a release-blocking fact that is
+ * still unverified (today: the per-outlet FSSAI licence). The owner may accept
+ * that specific risk in writing for a limited time and scope, but only for the
+ * full functions rollout: store submission must stay blocked and nothing here
+ * may rewrite the legal facts or the legal pages. The record is a tracked file
+ * so an acceptance is reviewable in git instead of living in chat.
+ *
+ * Only facts on OWNER_ACCEPTANCE_ALLOWED_FACT_IDS may be waived. Dates are
+ * calendar dates compared on the Asia/Kolkata clock: an acceptance is valid
+ * through the whole of its expiresAt IST day, must be at most
+ * OWNER_ACCEPTANCE_MAX_AGE_DAYS old, and may span at most
+ * OWNER_ACCEPTANCE_MAX_WINDOW_DAYS days.
+ */
+export const OWNER_RISK_ACCEPTANCES_PATH = "_config/owner-risk-acceptances.json";
+export const OWNER_ACCEPTANCE_SCHEMA_VERSION = 1;
+export const OWNER_ACCEPTANCE_SCOPE = "functions-full-rollout";
+export const OWNER_ACCEPTANCE_EXCLUDED_SCOPE = "store-submission";
+export const OWNER_ACCEPTANCE_MAX_AGE_DAYS = 30;
+export const OWNER_ACCEPTANCE_MAX_WINDOW_DAYS = 90;
+/**
+ * The ONLY legal facts the owner may waive. Everything else must be supplied
+ * and verified: a generic "accept any blocking fact" door would let an
+ * acceptance silently cover a fact nobody actually assessed.
+ */
+export const OWNER_ACCEPTANCE_ALLOWED_FACT_IDS = Object.freeze(["fssai-per-outlet"]);
+/** Calendar dates in the acceptance and the legal facts are IST dates. */
+export const OWNER_ACCEPTANCE_TIME_ZONE = "Asia/Kolkata";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function parseEnvText(text) {
   const values = {};
@@ -316,15 +354,308 @@ function checkNativeConfigs(problems, root) {
   }
 }
 
-export function auditProductionRollout(root = REPO_ROOT) {
+/**
+ * Strict ISO calendar date (YYYY-MM-DD) at UTC midnight, or null. The
+ * round-trip check rejects shapes like 2026-02-30 that Date would roll over.
+ */
+function parseIsoDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString().slice(0, 10) === value ? date : null;
+}
+
+/**
+ * The Asia/Kolkata calendar date of `now`, returned as a UTC-midnight Date so
+ * it can be compared with parseIsoDate values by day.
+ *
+ * The acceptance record carries calendar dates, not instants. Comparing them
+ * with the UTC date made an acceptance dated today look expired (or
+ * future-dated) around midnight IST, when UTC is still on the previous day.
+ * IST has no DST, so the fixed +05:30 fallback is exact; Intl is used when the
+ * runtime has a timezone database.
+ */
+export function istCalendarDate(now = new Date()) {
+  const instant = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: OWNER_ACCEPTANCE_TIME_ZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(instant);
+    const part = (type) => Number(parts.find((entry) => entry.type === type)?.value);
+    const [year, month, day] = [part("year"), part("month"), part("day")];
+    if (Number.isInteger(year) && Number.isInteger(month) && Number.isInteger(day)) {
+      return new Date(Date.UTC(year, month - 1, day));
+    }
+  } catch {
+    // Fall through to the fixed IST offset.
+  }
+  const shifted = new Date(instant.getTime() + (5 * 60 + 30) * 60 * 1000);
+  return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()));
+}
+
+/**
+ * Part 2 sections of the generated legal-facts file: each `### C…` block with
+ * its Token id and Release impact. Free-text matching was how a file with two
+ * blocking facts passed a gate that only looked for "1", so the gate reads the
+ * same structured lines the generator writes.
+ */
+export function parseLegalFactSections(legalFacts) {
+  const part2 = String(legalFacts ?? "").split(/^## Part 2\b.*$/m)[1] ?? "";
+  const sections = [];
+  for (const block of part2.split(/^### /m).slice(1)) {
+    const heading = block.split(/\r?\n/, 1)[0].trim();
+    const tokenId = /\*\*Token id:\*\*\s*`([^`]+)`/.exec(block)?.[1]?.trim() ?? "";
+    const impact = /\*\*Release impact:\*\*\s*([^\r\n]+)/.exec(block)?.[1]?.trim() ?? "";
+    sections.push({ heading, tokenId, impact });
+  }
+  return sections;
+}
+
+/**
+ * Part 1 sections of the generated legal-facts file: each `### M{n}.` block is
+ * one fact with no printed value. The status line's "N facts missing" counter
+ * must equal this count, or the owner-facing counter and the actual list have
+ * drifted and the gate cannot be trusted.
+ */
+export function parseLegalFactMissingSections(legalFacts) {
+  const part1 = String(legalFacts ?? "").split(/^## Part 1\b.*$/m)[1] ?? "";
+  // Stop at the next `## ` heading (Part 2 / the worker notes).
+  const body = part1.split(/^## /m)[0];
+  return [...body.matchAll(/^### (M\d+)\b/gm)].map((match) => match[1]);
+}
+
+/** True only for a Release impact that blocks; operational notes do not. */
+export function isBlockingImpact(impact) {
+  const text = String(impact ?? "").replace(/\*/g, "");
+  if (/not\s+(?:a\s+)?release[\s-]?blocker/i.test(text)) return false;
+  return /\bblocks?\b/i.test(text) || /release[\s-]blocking/i.test(text);
+}
+
+function acceptanceLabel(acceptance) {
+  const factId = typeof acceptance?.factId === "string" && acceptance.factId.trim() ? acceptance.factId.trim() : "(unknown fact)";
+  return `owner risk acceptance for ${factId}`;
+}
+
+/**
+ * Validate one acceptance against the blocking token ids of Part 2 and `now`.
+ * Any problem makes the acceptance unusable; a clean one yields exactly one
+ * warning that names the accepted risk. A fact that is no longer blocking
+ * makes its acceptance stale: it must be removed, not silently retained.
+ */
+export function validateOwnerAcceptance(acceptance, { now = new Date(), blockingIds = [] } = {}) {
   const problems = [];
+  const warnings = [];
+  if (!acceptance || typeof acceptance !== "object" || Array.isArray(acceptance)) {
+    return { problems: ["owner risk acceptance entry is not an object"], warnings };
+  }
+  const label = acceptanceLabel(acceptance);
+  const factId = typeof acceptance.factId === "string" ? acceptance.factId.trim() : "";
+  if (!factId) {
+    problems.push(`${label}: factId is missing`);
+  } else {
+    if (!OWNER_ACCEPTANCE_ALLOWED_FACT_IDS.includes(factId)) {
+      problems.push(
+        `${label}: "${factId}" is not an owner-waivable fact; only ${OWNER_ACCEPTANCE_ALLOWED_FACT_IDS.map((id) => `"${id}"`).join(", ")} may be accepted, every other fact must be supplied and verified`,
+      );
+    }
+    if (!blockingIds.includes(factId)) {
+      problems.push(
+        `${label} is stale: "${factId}" is not a current release-blocking fact in LEGAL-FACTS-NEEDED.md Part 2; remove it from ${OWNER_RISK_ACCEPTANCES_PATH} or re-justify it when the fact blocks again`,
+      );
+    }
+  }
+
+  const acceptedBy = typeof acceptance.acceptedBy === "string" ? acceptance.acceptedBy.trim() : "";
+  if (!acceptedBy) problems.push(`${label}: acceptedBy is missing (it must name the owner who accepted the risk)`);
+  const ownerInstruction = typeof acceptance.ownerInstruction === "string" ? acceptance.ownerInstruction.trim() : "";
+  if (!ownerInstruction) {
+    problems.push(`${label}: ownerInstruction is missing (quote the owner's instruction and its date)`);
+  }
+  const reason = typeof acceptance.reason === "string" ? acceptance.reason.trim() : "";
+  if (!reason) {
+    problems.push(`${label}: reason is missing (record why the owner accepted this risk)`);
+  }
+  const consequences = acceptance.acknowledgedConsequences;
+  if (!Array.isArray(consequences) || consequences.length === 0) {
+    problems.push(`${label}: acknowledgedConsequences must be a non-empty array of strings`);
+  } else if (consequences.some((entry) => typeof entry !== "string" || !entry.trim())) {
+    problems.push(`${label}: acknowledgedConsequences must contain only non-empty strings`);
+  }
+
+  const acceptedAt = parseIsoDate(acceptance.acceptedAt);
+  const expiresAt = parseIsoDate(acceptance.expiresAt);
+  if (!acceptedAt) problems.push(`${label}: acceptedAt must be a valid ISO date (YYYY-MM-DD)`);
+  if (!expiresAt) problems.push(`${label}: expiresAt must be a valid ISO date (YYYY-MM-DD)`);
+  if (acceptedAt && expiresAt) {
+    if (expiresAt.getTime() <= acceptedAt.getTime()) {
+      problems.push(`${label}: expiresAt must be after acceptedAt`);
+    } else if (expiresAt.getTime() - acceptedAt.getTime() > OWNER_ACCEPTANCE_MAX_WINDOW_DAYS * DAY_MS) {
+      problems.push(
+        `${label}: the acceptance window exceeds ${OWNER_ACCEPTANCE_MAX_WINDOW_DAYS} days (${acceptance.acceptedAt} to ${acceptance.expiresAt})`,
+      );
+    }
+  }
+  // The record carries calendar dates, so compare on the Asia/Kolkata
+  // calendar: an acceptance dated today is not "in the future" just because
+  // UTC is still on yesterday, and expiresAt stays valid through its whole IST
+  // day. acceptedAt exactly MAX_AGE days old is still accepted; one day older
+  // is not.
+  const today = istCalendarDate(now);
+  if (acceptedAt) {
+    if (acceptedAt.getTime() > today.getTime()) {
+      problems.push(`${label}: acceptedAt ${acceptance.acceptedAt} is in the future (Asia/Kolkata)`);
+    } else if (today.getTime() - acceptedAt.getTime() > OWNER_ACCEPTANCE_MAX_AGE_DAYS * DAY_MS) {
+      problems.push(
+        `${label}: acceptedAt ${acceptance.acceptedAt} is older than ${OWNER_ACCEPTANCE_MAX_AGE_DAYS} days; re-confirm it with the owner`,
+      );
+    }
+  }
+  if (expiresAt && expiresAt.getTime() < today.getTime()) {
+    problems.push(`${label}: expired on ${acceptance.expiresAt} (the last valid IST day); the risk is no longer accepted`);
+  }
+
+  const scope = Array.isArray(acceptance.scope) ? acceptance.scope : [];
+  if (!scope.includes(OWNER_ACCEPTANCE_SCOPE)) {
+    problems.push(`${label}: scope must include "${OWNER_ACCEPTANCE_SCOPE}"`);
+  }
+  const excludedScopes = Array.isArray(acceptance.excludedScopes) ? acceptance.excludedScopes : [];
+  if (!excludedScopes.includes(OWNER_ACCEPTANCE_EXCLUDED_SCOPE)) {
+    problems.push(`${label}: excludedScopes must include "${OWNER_ACCEPTANCE_EXCLUDED_SCOPE}" (store submission stays blocked)`);
+  }
+  // An acceptance that both includes and excludes the same scope is
+  // self-contradictory: the exclusion would silently mean nothing.
+  const contradictory = [...new Set(scope.filter((entry) => excludedScopes.includes(entry)))];
+  if (contradictory.length > 0) {
+    problems.push(
+      `${label}: scope and excludedScopes both contain ${contradictory.map((entry) => `"${entry}"`).join(", ")}; an acceptance cannot include a scope it excludes`,
+    );
+  }
+
+  if (problems.length === 0) {
+    warnings.push(
+      `::warning::OWNER-ACCEPTED LEGAL RISK: ${factId} is release-blocking but accepted by ${acceptedBy} for ${scope.join(", ")} through ${acceptance.expiresAt} (Asia/Kolkata); excluded: ${excludedScopes.join(", ")}. The fact remains unverified and the legal pages are unchanged.`,
+    );
+  }
+  return { problems, warnings };
+}
+
+/**
+ * The legal-facts gate. Missing facts are always fatal. A release-blocking
+ * fact is fatal unless every blocking token id in Part 2 has a valid owner
+ * acceptance. The acceptances file must parse when it exists, and an
+ * acceptance for a fact that stopped blocking fails the gate until removed.
+ */
+function checkLegalFacts(problems, warnings, root, legalFacts, now) {
+  // The generator prints exactly one status line:
+  //   Status today: N facts missing, M facts unverified (K release-blocking).
+  // Both counters are parsed; an unparseable file fails closed.
+  const status = /Status today:\s*(\d+)\s+facts? missing,\s*(\d+)\s+facts? unverified\s*\((\d+)\s+release-blocking\)/i.exec(
+    legalFacts,
+  );
+  if (!status) {
+    problems.push(
+      "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md has no 'Status today: N facts missing, M facts unverified (K release-blocking)' line — the FSSAI/legal gate cannot be proven, so the rollout is blocked",
+    );
+    return;
+  }
+  const missing = Number(status[1]);
+  const blocking = Number(status[3]);
+  if (missing > 0) {
+    // Never waivable: a missing fact has no printed value at all.
+    problems.push(
+      `Legal facts still report ${missing} missing fact(s); every fact must be supplied before the full rollout`,
+    );
+  }
+  // The status counter is not trusted on its own: cross-check it against the
+  // actual Part 1 `### M…` sections the generator wrote.
+  const missingSections = parseLegalFactMissingSections(legalFacts);
+  if (missingSections.length !== missing) {
+    problems.push(
+      `Legal facts report ${missing} missing fact(s) but Part 1 lists ${missingSections.length} ### M… section(s); the counter and the list disagree, so the legal gate cannot be trusted`,
+    );
+  }
+
+  const sections = parseLegalFactSections(legalFacts);
+  const blockingSections = sections.filter((section) => isBlockingImpact(section.impact));
+  for (const section of blockingSections) {
+    if (!section.tokenId) {
+      problems.push(
+        `Legal facts Part 2 lists a release-blocking fact ("${section.heading || "untitled"}") without a Token id; an owner acceptance cannot be matched to it`,
+      );
+    }
+  }
+  // Count the raw token ids, not a unique Set: two blocking sections that
+  // repeat one id must not look like one fact. The unique list is kept only
+  // for matching acceptances.
+  const blockingTokenIds = blockingSections.map((section) => section.tokenId).filter(Boolean);
+  const blockingIds = [...new Set(blockingTokenIds)];
+  if (blockingTokenIds.length !== blocking) {
+    problems.push(
+      `Legal facts report ${blocking} release-blocking fact(s) but Part 2 lists ${blockingTokenIds.length} blocking token id(s) (${blockingIds.length} distinct); the owner risk acceptance cannot be matched to every blocking fact`,
+    );
+  }
+  const duplicateBlockingIds = [...new Set(blockingTokenIds.filter((id, index) => blockingTokenIds.indexOf(id) !== index))];
+  if (duplicateBlockingIds.length > 0) {
+    problems.push(
+      `Legal facts Part 2 lists duplicate release-blocking token id(s): ${duplicateBlockingIds.join(", ")}; each blocking fact must have a distinct token id before an owner acceptance can be matched`,
+    );
+  }
+
+  const acceptancesPath = path.join(root, OWNER_RISK_ACCEPTANCES_PATH);
+  if (!existsSync(acceptancesPath)) {
+    if (blocking > 0 || blockingIds.length > 0) {
+      problems.push(
+        `${OWNER_RISK_ACCEPTANCES_PATH} is missing; every release-blocking legal fact needs an explicit owner risk acceptance (none is assumed)`,
+      );
+    }
+    return;
+  }
+
+  let record;
+  try {
+    record = JSON.parse(readText(acceptancesPath));
+  } catch {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} is not valid JSON; the owner risk acceptance file must parse or the rollout stays blocked`);
+    return;
+  }
+  if (record?.schemaVersion !== OWNER_ACCEPTANCE_SCHEMA_VERSION) {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} schemaVersion must be ${OWNER_ACCEPTANCE_SCHEMA_VERSION}`);
+  }
+  if (!Array.isArray(record?.acceptances)) {
+    problems.push(`${OWNER_RISK_ACCEPTANCES_PATH} must contain an acceptances array`);
+    return;
+  }
+
+  const acceptedIds = new Set();
+  for (const acceptance of record.acceptances) {
+    const result = validateOwnerAcceptance(acceptance, { now, blockingIds });
+    problems.push(...result.problems);
+    warnings.push(...result.warnings);
+    if (result.problems.length === 0) acceptedIds.add(acceptance.factId.trim());
+  }
+  for (const factId of blockingIds) {
+    if (!acceptedIds.has(factId)) {
+      problems.push(
+        `Legal fact "${factId}" is release-blocking and has no valid owner risk acceptance in ${OWNER_RISK_ACCEPTANCES_PATH} (supply and verify the fact, or record an explicit, scoped, unexpired acceptance)`,
+      );
+    }
+  }
+}
+
+export function auditProductionRollout(root = REPO_ROOT, options = {}) {
+  const now = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : new Date();
+  const problems = [];
+  const warnings = [];
   const serverEnvPath = path.join(root, "functions/.env.burgonomics-prod");
   const customerEnvPath = path.join(root, "burgonomics-foundation-core/.env.production.local");
   const partnerEnvPath = path.join(root, "burgonomics-partner/.env.production.local");
 
   if (!existsSync(serverEnvPath)) {
     problems.push("functions/.env.burgonomics-prod is missing");
-    return { ok: false, problems };
+    return { ok: false, problems, warnings };
   }
   const serverEnv = parseEnvText(readText(serverEnvPath));
   checkServerEnv(problems, serverEnv);
@@ -347,38 +678,10 @@ export function auditProductionRollout(root = REPO_ROOT) {
       "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md is missing — the FSSAI/legal gate cannot be proven, so the rollout is blocked until the generated file exists",
     );
   } else {
-    const legalFacts = readText(legalFactsPath);
-    // The generator prints exactly one status line:
-    //   Status today: N facts missing, M facts unverified (K release-blocking).
-    // Matching free text ("1 release-blocking") passed a file that said 2
-    // blocking facts, and the "BLOCKS store submission" sentence only ever
-    // existed in a test fixture, so the gate was vacuous on real output. Parse
-    // both counters and require them to be zero; an unparseable file fails
-    // closed instead of silently passing.
-    const status = /Status today:\s*(\d+)\s+facts? missing,\s*(\d+)\s+facts? unverified\s*\((\d+)\s+release-blocking\)/i.exec(
-      legalFacts,
-    );
-    if (!status) {
-      problems.push(
-        "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md has no 'Status today: N facts missing, M facts unverified (K release-blocking)' line — the FSSAI/legal gate cannot be proven, so the rollout is blocked",
-      );
-    } else {
-      const missing = Number(status[1]);
-      const blocking = Number(status[3]);
-      if (missing > 0) {
-        problems.push(
-          `Legal facts still report ${missing} missing fact(s); every fact must be supplied before the full rollout`,
-        );
-      }
-      if (blocking > 0) {
-        problems.push(
-          `Legal facts still report ${blocking} release-blocking fact(s) (currently the per-outlet FSSAI licence); supply and verify it before the full rollout`,
-        );
-      }
-    }
+    checkLegalFacts(problems, warnings, root, readText(legalFactsPath), now);
   }
 
-  return { ok: problems.length === 0, problems };
+  return { ok: problems.length === 0, problems, warnings };
 }
 
 /**
@@ -484,6 +787,9 @@ async function main() {
   }
 
   const audit = auditProductionRollout(REPO_ROOT);
+  // Owner-accepted risks are warnings, never problems: they are printed even
+  // when another, unrelated blocker still stops the rollout.
+  for (const warning of audit.warnings) console.warn(warning);
   if (!audit.ok) {
     for (const problem of audit.problems) console.error(`::error::ROLLOUT PREFLIGHT: ${problem}`);
     console.error("No production deploy was performed.");

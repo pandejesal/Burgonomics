@@ -311,14 +311,15 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Borzo:** production profile configured (`BORZO_ENABLED=true`, production
   token + webhook secret set, callback URL/token in the cabinet; read-only
   `GET /client` HTTP 200 and a production quote HTTP 200 with no booking).
-  Pending: cabinet wallet ₹0 (a self-serve top-up path exists via the header
-  balance → Add balance with Razorpay/PayTM/Invoice, but no payment was
-  completed) and 0 bound bank cards (`GET /api/business/1.8/bank-cards`),
-  company requisites (GST number needed for invoices; bank/IFSC/branch missing
-  when the requisites save failed), order/delivery callback enablement, IP
-  whitelist, and the full rollout (`PETPOOJA_ONLY=true` still blocks
-  dispatch/webhook routes). A follow-up was sent to api.in@borzodelivery.com on
-  2026-12-21; no reply yet.
+  Borzo API Support (Igor) replied 2026-12-21: the account is registered for
+  the Ahmedabad region, both order and delivery callbacks are enabled, and no
+  IP whitelisting is needed (production calls allowed); commercial terms go
+  through Sangita Bhatia. Pending: cabinet wallet ₹0 (a self-serve top-up path
+  exists via the header balance → Add balance with Razorpay/PayTM/Invoice, but
+  no payment was completed) and 0 bound bank cards
+  (`GET /api/business/1.8/bank-cards`), company requisites (GST number needed
+  for invoices; bank/IFSC/branch missing when the requisites save failed), and
+  the full rollout (`PETPOOJA_ONLY=true` still blocks dispatch/webhook routes).
 - **Shadowfax:** Hyperlocal request submitted 2026-12-21 (form + follow-up
   email referencing ticket #VJSF-1005282); the vendor has only
   auto-acknowledged, with no human reply, contract or credentials. Stays
@@ -329,11 +330,34 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   OCR; the actual firm PAN card image/PDF is required (no substitute document
   was made, and the temporary upload is not stored in this repository).
   KYC/bank/current-account documents and live keys are still absent.
-- **FSSAI:** deferred by the owner for now; remains the release-blocking legal
-  fact and the release guard is unchanged.
+- **FSSAI:** deferred by the owner for now and still unverified. On 2026-12-21
+  the owner accepted exactly this legal-fact risk for the full functions
+  rollout only, recorded in `_config/owner-risk-acceptances.json` (factId
+  `fssai-per-outlet`, scope `functions-full-rollout`, excluded
+  `store-submission`, accepted 2026-12-21, expires 2027-01-20). The rollout
+  preflight prints an OWNER-ACCEPTED warning instead of blocking on this fact;
+  store submission stays blocked and the legal pages are unchanged until the
+  real per-outlet licence is recorded.
+- **FSSAI public candidate (2026-12-21; NOT a recorded legal fact):** an
+  official FoSCoS read-only lookup found an active Registration
+  `20726033001301` (14 digits, Registration category, refid `128226797`,
+  `licenseactiveflag` true; validity dates not exposed by the public
+  no-captcha response) at the HL Road premises (Shop-A/2, Neelamber Complex,
+  St. Xavier's Corner, Navrangpura, Ahmedabad 380009) under the FBO name
+  `YASHKUMAR SHARADBHAI KAKKAD C/O HIGHSPRIT CREATIONS LLP (BURGONOMICS)`.
+  Older records at the same premises (`20725034002478`, `20724034001201`,
+  `20723034001160`) are inactive. Panchtatva Foods has an active Motera
+  registration `20726034000103` (Shop No. 07, Aditya Avenue, Motera 380005) and
+  no record at the HL Road address. Owner/legal must confirm whether the
+  franchise outlet registration can be used/displayed by the app legal entity
+  before it is recorded in the legal facts or pages.
 - **Why deferred:** vendor and owner inputs, not code.
 - **Next step / owner:** arrange Borzo wallet funding (the self-serve top-up
-  path exists but needs owner payment) and company requisites, and confirm
-  callback enablement and IP whitelist; supply the actual firm PAN card,
-  complete Razorpay KYC and supply live keys; await Shadowfax; supply the
-  per-outlet FSSAI licence before release.
+  path exists but needs owner payment), company requisites and commercial terms
+  (Sangita Bhatia); callbacks are confirmed enabled and no IP whitelist is
+  required. Supply the actual firm PAN card,
+  complete Razorpay KYC and supply live keys; await Shadowfax; have owner/legal
+  confirm whether the HL Road FoSCoS registration may be used by the app legal
+  entity, then supply the per-outlet FSSAI licence before store submission (the
+  2026-12-21 owner acceptance covers only the functions rollout and expires
+  2027-01-20).
