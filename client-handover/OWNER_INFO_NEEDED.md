@@ -9,7 +9,7 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > Nothing here is a secret — but production keys (section E) must be set in the
 > hosting dashboard / `functions/.env`, NEVER pasted into chat or docs.
 
-> **HL Road readiness (2026-12-21 evening):** Petpooja live production keys/endpoints,
+> **HL Road readiness (2026-12-22):** Petpooja live production keys/endpoints,
 > the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
 > `135148`), the 47 POS-mapped products and a live menu sync are verified, and
 > production Firestore readiness is 13/13 PASS. Borzo production credentials and
@@ -17,10 +17,14 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > 75.07 after; callbacks confirmed enabled, no IP whitelist needed; wallet still
 > pending), and the Shadowfax Hyperlocal request was submitted. The two-day HL
 > Road real-branch test is still blocked on **live Razorpay keys** (E2), the
-> **real per-outlet FSSAI licence** (A1), and **Shadowfax contract/credentials**
-> (E8). It also needs the full functions rollout: production currently runs only
-> the Petpooja-only `api` (no scheduler jobs, no VPC connector, no Razorpay server
-> keys, no courier env in the deployed runtime). Hosting/app redeploy still needs
+> **Borzo wallet** (currently ₹0) if 3PL delivery is tested (E8), and the full
+> functions rollout: production currently runs only the Petpooja-only `api`
+> (no scheduler jobs, no VPC connector, no Razorpay server keys, no courier env
+> in the deployed runtime). The owner has accepted the unverified per-outlet
+> FSSAI fact for `functions-full-rollout` until 2027-01-20 (rollout warning
+> only), but **store submission remains blocked** (A1). Shadowfax (E8) is
+> optional for the test; contract/credentials are absent and it stays
+> fail-closed disabled. Hosting/app redeploy still needs
 > the production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT` and
 > `MOBILE_PRODUCTION_ENV` (the `production` GitHub environment exists with the
 > owner as required reviewer and holds only `OTP_HMAC_SECRET` and

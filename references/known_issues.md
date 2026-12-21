@@ -309,15 +309,16 @@ Four gaps the r1 reply fix left open, found in review because they break in real
 
 ### Update, release hardening and live-state verification, 21 December 2026 (evening)
 
-- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`):**
+- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`, 2026-12-22):**
   Firestore 13/13 PASS, 0 blockers. Local profile 4 blockers (`PETPOOJA_ONLY=true`,
   non-live `RAZORPAY_KEY_ID`, missing `RAZORPAY_KEY_SECRET`, non-live customer
   `VITE_RAZORPAY_KEY_ID`) and 4 warnings (`VITE_PETPOOJA_ENABLED=false` in both
   apps, stock push off, Shadowfax off, owner-accepted FSSAI). Endpoints: 3
   blockers (`menu-scope` 503, `checkout-config` 503, stale live legal terms);
-  `/health` PASS. Deployed runtime: 2 blockers (`api`-only with 0 Cloud
-  Scheduler jobs, `PETPOOJA_ONLY=true`), 2 supporting warnings (Razorpay server
-  keys, no courier env), OTP PASS.
+  `/health` PASS. Deployed runtime: 3 blockers (`api`-only with 0 Cloud
+  Scheduler jobs, `PETPOOJA_ONLY=true`, missing VPC connector `burgonomics-conn`/
+  `ALL_TRAFFIC`), 2 supporting warnings (Razorpay server keys, no courier env),
+  OTP PASS.
 - **Deployed runtime (2026-12-21):** only `api` (GEN2, `asia-south1`). No VPC
   connector, no Razorpay key id/secret (webhook secret present), no
   Borzo/Shadowfax env or credentials, 0 scheduler jobs. The local production
@@ -366,18 +367,29 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   checks customer App Links certificates; partner `prepare-native-config`
   refuses stale env files and the partner mobile preflight merges Vite env in
   order. Local Android release builds need JDK 21 (Android Studio bundled JBR).
-- **Rules/indexes/data (2026-12-21):** Firestore rules deployed match the repo
-  as of 2026-12-20. Storage rules are one boundary character behind: the active
+- **Rules/indexes/data (2026-12-21):** Firestore rules deployed are the
+  2026-12-20 snapshot; repo rules have since advanced (`7a8b58ee`, `3211c31f`,
+  `87e56cc5`) and await an approved deploy (canonical and both app mirrors
+  byte-identical). Storage rules are one boundary character behind: the active
   Storage ruleset (created 2026-12-02) has `< 5 MB`, the repo has `<= 5 MB`;
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
   21/21 backend query shapes answer. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root code `f117179`
-  (this docs snapshot follows on root `main`), customer `39c969e`, partner
-  `abe48bc`. Dispatch webhook production hardening (2026-12-22): Shadowfax
+- **Code fixes landed (repo only until deployed):** root code `87e56cc`
+  (this docs snapshot follows on root `main`), customer `39bda33f`, partner
+  `df17d31`. Dispatch webhook production hardening (2026-12-22): Shadowfax
   static shared-header refused in declared production (raw-body HMAC required);
-  pending-correlation promotion requires exact provider + token match;
-  dispatchBook stamps the attempted provider before POST. Earlier fixes: stock
+  `SHADOWFAX_HMAC_CONFIRMED=true` required by deploy writer, rollout preflight,
+  readiness and runtime eligibility; pending-correlation promotion requires
+  exact token + provider evidence; dispatchBook stamps the attempted provider
+  before POST; rider allocation clears `dispatchAcceptOverdue`. Customer
+  `RIDER_CANCELLED` tracking/timeline stays non-terminal; SVG evidence rejected
+  locally. Partner KDS page sync is mute->unmute only; parked rider-cancelled
+  orders can cancel despite retained ids; OTP modal has synchronous re-entry
+  latch; stale async selected-order patches re-check id; read-only order detail
+  stepper hides write controls. Rules: combo product creation owner-only,
+  dietary/catalog-sync fields masked, admin store pricing bounded,
+  storeStatusSource pinned. Earlier fixes: stock
   field fail-closed/dedup, KOT prep time + reprice totals/receipt, Petpooja
   replay IST pin, legacy delivery-OTP eligibility, canonical ownership,
   refund-cancel obligation, counter-UPI settlement corrections, server-owned
