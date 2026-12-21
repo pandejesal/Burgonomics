@@ -260,9 +260,13 @@ jobs:
               missing_urls="${missing_urls} PETPOOJA_STOCK_URL"
             fi
             if [ -n "$missing_urls" ]; then
-              echo "::error::Petpooja is enabled but URL secret(s) absent:${missing_urls} — set them in the staging environment or set PETPOOJA_ENABLED=false; refusing to deploy"
+              echo "::error::Petpooja is enabled but URL secret(s) absent:${missing_urls} - set them in the staging environment or set PETPOOJA_ENABLED=false; refusing to deploy"
               exit 1
             fi
+            # Shape gate for staging hosts: https/credential-free URLs, no # or
+            # newline truncation, staging callback host, and unique restID keys
+            # in PETPOOJA_WEBHOOK_TOKENS (malformed/duplicate maps 401 every callback).
+            node scripts/release/production-rollout.mjs --check-petpooja-shapes
           fi
           if [ "$petpooja_only" = "true" ] && [ "$petpooja_enabled" != "true" ]; then
             echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys) - refusing a Petpooja-only profile with no bridge"

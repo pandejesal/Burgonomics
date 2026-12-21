@@ -1126,6 +1126,56 @@ test("production env writer validates Petpooja URL/callback/token shapes before 
   assert.ok(writeIndex > gateIndex, "the Petpooja env shape gate must run before writing functions/.env");
 });
 
+test("staging env writer validates Petpooja staging shapes and token uniqueness before writing .env", () => {
+  const writer = stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env");
+  assert.ok(writer, "staging env writer missing");
+  const gateIndex = writer.indexOf("production-rollout.mjs --check-petpooja-shapes");
+  const writeIndex = writer.indexOf("> functions/.env");
+  assert.ok(gateIndex > 0, "the staging Petpooja shape gate must be called");
+  assert.ok(writeIndex > gateIndex, "the staging shape gate must run before writing functions/.env");
+});
+
+test("both deploy writers propagate every Petpooja secret through env bindings", () => {
+  const names = [
+    "PETPOOJA_ENABLED",
+    "PETPOOJA_APP_KEY",
+    "PETPOOJA_APP_SECRET",
+    "PETPOOJA_ACCESS_TOKEN",
+    "PETPOOJA_WEBHOOK_SECRET",
+    "PETPOOJA_WEBHOOK_TOKENS",
+    "PETPOOJA_STOCK_PUSH_ENABLED",
+    "PETPOOJA_REQUIRE_REPLAY_HEADERS",
+    "PETPOOJA_MENU_URL",
+    "PETPOOJA_ORDER_URL",
+    "PETPOOJA_STOCK_URL",
+    "PETPOOJA_CANCEL_URL",
+    "PETPOOJA_CALLBACK_URL",
+  ];
+  for (const [name, stepName] of [
+    ["production", "Write functions/.env from gated production secrets"],
+    ["staging", "Functions env gate + write functions/.env"],
+  ]) {
+    const writer = stepNamed(
+      name === "production" ? CODE.deployProduction : CODE.deployStaging,
+      stepName,
+    );
+    assert.ok(writer, `${name} env writer missing`);
+    const envSection = writer.slice(writer.indexOf("\n        env:\n"));
+    assert.ok(envSection.startsWith("\n        env:\n"), `${name} writer env section missing`);
+    for (const envName of names) {
+      const line = envSection
+        .split("\n")
+        .find((candidate) => new RegExp(`^\\s+${envName}:`).test(candidate));
+      assert.ok(line, `${name} writer must pass ${envName} through env`);
+      assert.match(
+        line,
+        new RegExp(`\\$\\{\\{\\s*(?:secrets|vars)\\.${envName}\\s*\\}\\}`),
+        `${name} writer ${envName} must bind its secret/variable, not a literal`,
+      );
+    }
+  }
+});
+
 test("hosting deploy decodes the service account only inside the deploy step", () => {
   assert.doesNotMatch(
     CODE.deployHosting,

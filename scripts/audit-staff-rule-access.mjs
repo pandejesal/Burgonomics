@@ -23,8 +23,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 
 /** Keep in sync with staffRoles()/brandRoles() in firestore.rules. */
 export const STAFF_ROLES = Object.freeze([
@@ -160,6 +159,42 @@ export function buildReport(records) {
   return { lines, denied, counts };
 }
 
+/** True when argv[1] names this script, regardless of symlink/case spelling. */
+export function isMainEntry(argv1) {
+  return typeof argv1 === "string" && argv1.toLowerCase().endsWith("audit-staff-rule-access.mjs");
+}
+
+/**
+ * Classify ADC credentials without invoking the network: GOOGLE_APPLICATION_CREDENTIALS
+ * pointing at a service_account JSON (GitHub deploy lanes) does not need a user
+ * project header; local gcloud user ADC does. Unknown/malformed files fail
+ * closed to service_account so no extra quota-project permission is demanded.
+ */
+export function adcCredentialKind(env = process.env, read = readFileSync) {
+  const file = env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (!file) return "authorized_user";
+  try {
+    const parsed = JSON.parse(read(file, "utf8"));
+    return parsed?.type === "service_account" ? "service_account" : "authorized_user";
+  } catch {
+    return "service_account";
+  }
+}
+
+/**
+ * Request headers for the GET calls. `x-goog-user-project` is only for user
+ * ADC; sending it with a service-account token requires serviceusage.services.use
+ * on the project and gets identitytoolkit calls denied with USER_PROJECT_DENIED.
+ */
+export function authHeaders(token, project, adcKind = "authorized_user") {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+  };
+  if (adcKind !== "service_account") headers["x-goog-user-project"] = project;
+  return headers;
+}
+
 /** Command that prints an ADC access token without a shell where possible. */
 export function adcTokenInvocation(platform = process.platform, env = process.env) {
   if (platform === "win32") {
@@ -195,17 +230,12 @@ export function adcToken(exec = execFileSync, platform = process.platform, env =
  * NOT_FOUND error; an HTML 404 from a proxy or a wrong path is a hard failure,
  * never an empty (and therefore falsely passing) audit.
  */
-async function getJson(url, token, label, project) {
+async function getJson(url, token, label, project, adcKind) {
   let response;
   try {
     response = await fetch(url, {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        // ADC user credentials need a quota project for identitytoolkit.
-        "x-goog-user-project": project,
-        Accept: "application/json",
-      },
+      headers: authHeaders(token, project, adcKind),
       redirect: "error",
     });
   } catch {
@@ -228,7 +258,7 @@ async function getJson(url, token, label, project) {
   return json;
 }
 
-async function listAuthUsers(project, token) {
+async function listAuthUsers(project, token, adcKind) {
   const users = [];
   let pageToken;
   do {
@@ -239,6 +269,7 @@ async function listAuthUsers(project, token) {
       token,
       "auth accounts:batchGet",
       project,
+      adcKind,
     );
     for (const user of data?.users ?? []) {
       if (typeof user?.localId === "string") {
@@ -254,7 +285,7 @@ async function listAuthUsers(project, token) {
   return users;
 }
 
-async function listAdmins(project, token) {
+async function listAdmins(project, token, adcKind) {
   const admins = new Map();
   const base = firestoreBase(project);
   let pageToken;
@@ -263,7 +294,13 @@ async function listAdmins(project, token) {
     // is a path segment here, not a query parameter.
     const params = new URLSearchParams({ pageSize: "1000" });
     if (pageToken) params.set("pageToken", pageToken);
-    const data = await getJson(`${base}/admins?${params}`, token, "firestore admins list", project);
+    const data = await getJson(
+      `${base}/admins?${params}`,
+      token,
+      "firestore admins list",
+      project,
+      adcKind,
+    );
     for (const doc of data?.documents ?? []) {
       const uid = typeof doc.name === "string" ? doc.name.split("/").pop() : null;
       if (uid) admins.set(uid, doc.fields?.role?.stringValue ?? null);
@@ -276,21 +313,25 @@ async function listAdmins(project, token) {
 const firestoreBase = (project) =>
   `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(project)}/databases/(default)/documents`;
 
-async function readActive(project, token, uid, cache) {
+async function readActive(project, token, uid, cache, adcKind) {
   if (cache.has(uid)) return cache.get(uid);
   const data = await getJson(
     `${firestoreBase(project)}/users/${encodeURIComponent(uid)}?mask.fieldPaths=active`,
     token,
     "firestore users/{uid} active",
     project,
+    adcKind,
   );
   const active = data === null ? null : data.fields?.active?.booleanValue === true;
   cache.set(uid, active);
   return active;
 }
 
-export async function audit(project, token) {
-  const [users, admins] = await Promise.all([listAuthUsers(project, token), listAdmins(project, token)]);
+export async function audit(project, token, adcKind = adcCredentialKind()) {
+  const [users, admins] = await Promise.all([
+    listAuthUsers(project, token, adcKind),
+    listAdmins(project, token, adcKind),
+  ]);
   const usersById = new Map(users.map((user) => [user.uid, user]));
   const activeCache = new Map();
   const records = [];
@@ -308,7 +349,9 @@ export async function audit(project, token) {
       claims,
       hasAdminDoc,
       adminRole,
-      active: needsProfile ? await readActive(project, token, uid, activeCache) : null,
+      active: needsProfile
+        ? await readActive(project, token, uid, activeCache, adcKind)
+        : null,
     });
     if (needsProfile) profilesChecked += 1;
     records.push({ hash: shortUidHash(uid), classification });
@@ -353,7 +396,6 @@ export async function main(argv = process.argv.slice(2)) {
   return result.denied === 0 ? 0 : 1;
 }
 
-const scriptPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-if (scriptPath === fileURLToPath(import.meta.url)) {
+if (isMainEntry(process.argv[1])) {
   process.exitCode = await main();
 }

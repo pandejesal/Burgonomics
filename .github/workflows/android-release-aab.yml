@@ -214,7 +214,10 @@ jobs:
       # Links silently never verified. --require-release-cert fails closed when
       # RELEASE_CERT_SHA256 is absent (the gate above already proved it present);
       # PLAY_APP_SIGNING_CERT_SHA256, when configured, takes precedence because
-      # Play re-signs the installed app. Runs before the keystore is decoded.
+      # Play re-signs the installed app. The check fails closed unless either
+      # PLAY_APP_SIGNING_CERT_SHA256 is set or the explicit repository variable
+      # PLAY_APP_SIGNING_NOT_ENROLLED=true confirms non-enrollment. Runs before
+      # the keystore is decoded.
       - name: Verify customer App Links fingerprints (pre-signing)
         if: ${{ matrix.app == 'customer' }}
         working-directory: ${{ matrix.path }}

@@ -26,8 +26,6 @@
  *
  * Exit codes: 0 every live check passed, 1 a live fact is stale/missing.
  */
-import { pathToFileURL } from "node:url";
-
 export const DEFAULT_CUSTOMER_BASE = "https://burgonomics.web.app";
 export const DEFAULT_PARTNER_BASE = "https://burgonomics-partner-prod.web.app";
 
@@ -396,6 +394,11 @@ function auditCsp(site, path, problems) {
     return;
   }
   const directives = cspDirectives(csp);
+  // Without either directive a page restricts nothing script-side; an absent
+  // both is a missing gate, not a strict policy.
+  if (!directives.has("script-src") && !directives.has("default-src")) {
+    problems.push(`${site.baseUrl}${path}: CSP has neither script-src nor default-src`);
+  }
   // W25-R4-F01: a repeated directive is reported regardless of which copy is
   // stronger - the browser only honours the first and the rest are dead text.
   for (const directive of duplicateCspDirectives(csp)) {
@@ -830,7 +833,12 @@ export async function main({
   return 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** True when argv[1] names this verifier, regardless of symlink/case spelling. */
+export function isMainEntry(argv1) {
+  return typeof argv1 === "string" && argv1.toLowerCase().endsWith("verify-live-hosting.mjs");
+}
+
+if (isMainEntry(process.argv[1])) {
   main()
     .then((exitCode) => {
       process.exitCode = exitCode;

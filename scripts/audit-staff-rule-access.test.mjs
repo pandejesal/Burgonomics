@@ -6,14 +6,64 @@ import { fileURLToPath } from "node:url";
 import {
   AuditInputError,
   STAFF_ROLES,
+  adcCredentialKind,
   adcToken,
   adcTokenInvocation,
+  authHeaders,
   buildReport,
   classify,
+  isMainEntry,
   parseArgs,
   parseClaims,
   shortUidHash,
 } from "./audit-staff-rule-access.mjs";
+
+test("main-entry guard survives symlink, separator and Windows case spelling", () => {
+  assert.equal(isMainEntry("/repo/scripts/audit-staff-rule-access.mjs"), true);
+  assert.equal(isMainEntry("C:\\Users\\DELL\\Desktop\\Burgonomics\\scripts\\audit-staff-rule-access.mjs"), true);
+  assert.equal(isMainEntry("C:\\USERS\\DELL\\BURGONOMICS\\SCRIPTS\\AUDIT-STAFF-RULE-ACCESS.MJS"), true);
+  assert.equal(isMainEntry("/private/tmp/link/audit-staff-rule-access.mjs"), true);
+  assert.equal(isMainEntry("/repo/scripts/production-rollout.mjs"), false);
+  assert.equal(isMainEntry(undefined), false);
+});
+
+test("auth headers send x-goog-user-project only for user ADC", () => {
+  const user = authHeaders("tok", "burgonomics-prod", "authorized_user");
+  assert.equal(user["x-goog-user-project"], "burgonomics-prod");
+  assert.equal(user.Authorization, "Bearer tok");
+  const service = authHeaders("tok", "burgonomics-prod", "service_account");
+  assert.equal(service["x-goog-user-project"], undefined);
+  assert.equal(service.Authorization, "Bearer tok");
+  assert.equal(service.Accept, "application/json");
+});
+
+test("ADC credential kind reads the file type and fails closed without one", () => {
+  const read = (body) => () => body;
+  assert.equal(adcCredentialKind({}, read("not json")), "authorized_user");
+  assert.equal(
+    adcCredentialKind(
+      { GOOGLE_APPLICATION_CREDENTIALS: "/tmp/sa.json" },
+      read(JSON.stringify({ type: "service_account" })),
+    ),
+    "service_account",
+  );
+  assert.equal(
+    adcCredentialKind(
+      { GOOGLE_APPLICATION_CREDENTIALS: "/tmp/user.json" },
+      read(JSON.stringify({ type: "authorized_user" })),
+    ),
+    "authorized_user",
+  );
+  assert.equal(
+    adcCredentialKind(
+      { GOOGLE_APPLICATION_CREDENTIALS: "/tmp/missing.json" },
+      () => {
+        throw new Error("ENOENT");
+      },
+    ),
+    "service_account",
+  );
+});
 
 test("ADC token command uses cmd.exe only on Windows and direct gcloud on POSIX", () => {
   const posix = adcTokenInvocation("linux", {});

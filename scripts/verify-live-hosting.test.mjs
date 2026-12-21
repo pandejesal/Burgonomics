@@ -24,6 +24,7 @@ import {
   duplicateCspDirectives,
   eagerScriptAssets,
   fetchPage,
+  isMainEntry,
   main,
   normalizeSha256Fingerprint,
   projectAssetReferences,
@@ -1001,4 +1002,46 @@ test("REGRESSION: CSP keyword-sources are matched case-insensitively", () => {
   const attrProblems = auditLiveHosting(uppercaseAttr);
   assert.ok(attrProblems.some((p) => /script-src-attr still allows 'unsafe-eval'/.test(p)));
   assert.ok(attrProblems.some((p) => /still allows 'unsafe-eval' anywhere/.test(p)));
+});
+
+test("REGRESSION: CSP with neither script-src nor default-src fails closed", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy":
+        "style-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
+    },
+  });
+  assert.ok(
+    auditLiveHosting(snapshot).some((p) => /neither script-src nor default-src/.test(p)),
+  );
+
+  const uppercase = goodSnapshot();
+  uppercase.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy": "SCRIPT-SRC 'self' 'UNSAFE-INLINE'; frame-ancestors 'self'; object-src 'none'",
+    },
+  });
+  assert.ok(
+    auditLiveHosting(uppercase).some((p) => /script-src still allows 'unsafe-inline'/.test(p)),
+  );
+
+  const defaultOnly = goodSnapshot();
+  defaultOnly.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy":
+        "DEFAULT-SRC 'self' 'Unsafe-Inline'; frame-ancestors 'self'; object-src 'none'",
+    },
+  });
+  assert.ok(
+    auditLiveHosting(defaultOnly).some((p) => /script-src still allows 'unsafe-inline'/.test(p)),
+  );
+});
+
+test("main-entry guard survives symlink/case spellings", () => {
+  assert.equal(isMainEntry("/repo/scripts/verify-live-hosting.mjs"), true);
+  assert.equal(isMainEntry("C:\\USERS\\DELL\\BURGONOMICS\\SCRIPTS\\VERIFY-LIVE-HOSTING.MJS"), true);
+  assert.equal(isMainEntry("/private/tmp/link/verify-live-hosting.mjs"), true);
+  assert.equal(isMainEntry("/repo/scripts/other.mjs"), false);
+  assert.equal(isMainEntry(undefined), false);
 });

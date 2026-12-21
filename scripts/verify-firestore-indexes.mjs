@@ -448,7 +448,8 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 const invokedDirectly =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  typeof process.argv[1] === "string" &&
+  process.argv[1].toLowerCase().endsWith("verify-firestore-indexes.mjs");
 
 if (invokedDirectly) {
   main().then(

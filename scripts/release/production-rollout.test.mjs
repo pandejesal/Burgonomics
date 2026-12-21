@@ -32,11 +32,11 @@ function makeValidFixture() {
   const commonClient = [
     "VITE_APP_ENV=production",
     "VITE_FIREBASE_PROJECT_ID=burgonomics-prod",
-    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey012345678901",
+    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey01234567890123",
     "VITE_FIREBASE_AUTH_DOMAIN=burgonomics-prod.firebaseapp.com",
     "VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app",
     "VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858",
-    "VITE_FIREBASE_APP_ID=1:411634422858:web:fixture0000000000000000",
+    "VITE_FIREBASE_APP_ID=1:411634422858:web:abcdef0000000000000001",
     `VITE_API_BASE_URL=${api}`,
     `VITE_PAYMENTS_API_BASE_URL=${api}/payments`,
   ];
@@ -45,11 +45,11 @@ function makeValidFixture() {
   const partnerClient = [
     "VITE_APP_ENV=production",
     "VITE_FIREBASE_PROJECT_ID=burgonomics-prod",
-    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey012345678901",
+    "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey01234567890123",
     "VITE_FIREBASE_AUTH_DOMAIN=burgonomics-prod.firebaseapp.com",
     "VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app",
     "VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858",
-    "VITE_FIREBASE_APP_ID=1:411634422858:web:fixture0000000000000001",
+    "VITE_FIREBASE_APP_ID=1:411634422858:web:abcdef0000000000000002",
     `VITE_FUNCTIONS_API_URL=${api}`,
     `VITE_API_BASE=${api}`,
   ];
@@ -415,6 +415,41 @@ test("REGRESSION: production client Firebase web config is required and project-
     );
   } finally {
     rmSync(wrongProject, { recursive: true, force: true });
+  }
+
+  const wrongIdentity = makeValidFixture();
+  try {
+    mutate(wrongIdentity, customerEnv, (text) =>
+      text
+        .replace(
+          "VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858",
+          "VITE_FIREBASE_MESSAGING_SENDER_ID=738930066637",
+        )
+        .replace(
+          "VITE_FIREBASE_APP_ID=1:411634422858:web:abcdef0000000000000001",
+          "VITE_FIREBASE_APP_ID=1:738930066637:web:abcdef0000000000000001",
+        )
+        .replace(
+          "VITE_FIREBASE_API_KEY=AIzaSyFixturePublicWebKey01234567890123",
+          "VITE_FIREBASE_API_KEY=placeholder-key",
+        ),
+    );
+    const result = auditProductionRollout(wrongIdentity);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => p.includes("Customer") && p.includes("VITE_FIREBASE_MESSAGING_SENDER_ID")),
+      result.problems.join("\n"),
+    );
+    assert.ok(
+      result.problems.some((p) => p.includes("Customer") && p.includes("VITE_FIREBASE_APP_ID")),
+      result.problems.join("\n"),
+    );
+    assert.ok(
+      result.problems.some((p) => p.includes("Customer") && p.includes("VITE_FIREBASE_API_KEY")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(wrongIdentity, { recursive: true, force: true });
   }
 });
 
@@ -1401,4 +1436,43 @@ test("Petpooja deploy-env gate validates live URL shapes, callback pin and token
     const problems = petpoojaEnvGateProblems({ ...valid, ...override }, "deploy env");
     assert.ok(problems.some((p) => expected.test(p)), `${JSON.stringify(override)}: ${problems.join("\n")}`);
   }
+
+  // Staging mode accepts the vendor dev/sandbox hosts and the staging callback,
+  // but still refuses duplicate token maps, truncated values and bad shapes.
+  const stagingValid = {
+    PETPOOJA_MENU_URL: "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus",
+    PETPOOJA_ORDER_URL: "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order",
+    PETPOOJA_CANCEL_URL: "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status",
+    PETPOOJA_CALLBACK_URL: "https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/petpooja/webhook",
+    PETPOOJA_WEBHOOK_TOKENS: '{"dzk8i3gy":"unit-token"}',
+  };
+  assert.deepEqual(
+    petpoojaEnvGateProblems(stagingValid, "staging env", { allowNonProdHosts: true }),
+    [],
+  );
+  assert.ok(
+    petpoojaEnvGateProblems(
+      { ...stagingValid, PETPOOJA_WEBHOOK_TOKENS: '{"a":"one"," a ":"two"}' },
+      "staging env",
+      { allowNonProdHosts: true },
+    ).some((p) => /unique restID/.test(p)),
+  );
+  assert.ok(
+    petpoojaEnvGateProblems(
+      { ...stagingValid, PETPOOJA_WEBHOOK_TOKENS: '{"a":"tok#tail"}' },
+      "staging env",
+      { allowNonProdHosts: true },
+    ).some((p) => /newline or #/.test(p)),
+  );
+  assert.ok(
+    petpoojaEnvGateProblems(
+      { ...stagingValid, PETPOOJA_CALLBACK_URL: "https://evil.example/api/petpooja/webhook" },
+      "staging env",
+      { allowNonProdHosts: true },
+    ).some((p) => /staging|7faa8/.test(p)),
+  );
+  // Production mode still refuses the staging host/callback.
+  assert.ok(
+    petpoojaEnvGateProblems(stagingValid, "deploy env").some((p) => /staging\/sandbox/.test(p)),
+  );
 });

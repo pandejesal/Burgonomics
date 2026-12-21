@@ -211,6 +211,10 @@ test("root AAB lane verifies customer App Links fingerprints before signing", ()
       `the App Links check must receive ${secret}`,
     );
   }
+  assert.ok(
+    block.includes("PLAY_APP_SIGNING_NOT_ENROLLED: ${{ vars.PLAY_APP_SIGNING_NOT_ENROLLED }}"),
+    "the App Links check must receive the explicit Play App Signing not-enrolled confirmation",
+  );
 });
 
 test("REGRESSION: an unscoped release gate is rejected", () => {
