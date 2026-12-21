@@ -225,6 +225,11 @@ export function buildShadowfaxPollPatch(
         ...locationPatch,
         ...(hasRider ? { assignedAt: nowTs } : {}),
       }),
+      // A recovered ALLOTTED is a rider allocation: clear the "no rider
+      // accepted in 8 minutes" marker just like the webhook and Porter paths.
+      dispatchAcceptOverdue: false,
+      dispatchAcceptOverdueAtMs: null,
+      dispatchAcceptOverdueProvider: null,
       shadowfaxLastPulledStatus: status,
       shadowfaxPolledAt: nowTs,
       shadowfaxPollCount: 0,

@@ -188,7 +188,11 @@ function docOf(id: string): any {
 
 describe("Shadowfax status poll (missed-webhook recovery)", () => {
   it("recovers a missed ALLOTTED callback: rider identity lands from the pull API", async () => {
-    seedOrder("ord_sfx_poll_allotted");
+    seedOrder("ord_sfx_poll_allotted", {
+      dispatchAcceptOverdue: true,
+      dispatchAcceptOverdueAtMs: 12345,
+      dispatchAcceptOverdueProvider: "shadowfax",
+    });
     fetchHandler = () => okJson(pullBody("ALLOTTED"));
 
     const res = await pollActiveShadowfaxOrdersWorker();
@@ -205,6 +209,9 @@ describe("Shadowfax status poll (missed-webhook recovery)", () => {
       riderPhone: "8750879029",
       deliveryStatus: "dispatched",
       dispatchStatus: "dispatched",
+      dispatchAcceptOverdue: false,
+      dispatchAcceptOverdueAtMs: null,
+      dispatchAcceptOverdueProvider: null,
     });
     expect(docOf("ord_sfx_poll_allotted").delivery).toMatchObject({
       status: "rider_assigned",
