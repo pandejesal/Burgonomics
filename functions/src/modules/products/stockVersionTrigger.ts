@@ -4,6 +4,8 @@ import { db } from "../../core/firebase";
 import {
   PRODUCT_STOCK_FIELDS,
   effectiveStockValue,
+  hasStockTripletChanged,
+  stockVersionOf,
 } from "./stockFields";
 
 const REGION = "asia-south1";
@@ -11,7 +13,12 @@ const REGION = "asia-south1";
 // Re-exported so existing importers keep one entrypoint. New reader modules
 // should import from `./stockFields` directly: this module registers a
 // Firestore trigger at import time.
-export { PRODUCT_STOCK_FIELDS, effectiveStockValue };
+export {
+  PRODUCT_STOCK_FIELDS,
+  effectiveStockValue,
+  hasStockTripletChanged,
+  stockVersionOf,
+};
 
 /**
  * The triplet patch every stock writer must merge together. The Partner app
@@ -40,23 +47,6 @@ function asObject(value: unknown): Record<string, any> | null {
   return value && typeof value === "object" ? (value as Record<string, any>) : null;
 }
 
-/** Normalised fence version: absent/garbage reads as 0, as every other reader does. */
-export function stockVersionOf(doc: Record<string, any> | null | undefined): number {
-  const version = Number(asObject(doc)?.stockVersion || 0);
-  return Number.isFinite(version) ? version : 0;
-}
-
-/** True when any availability flag differs between the two snapshots. */
-export function hasStockFieldChanged(
-  before: Record<string, any> | null | undefined,
-  after: Record<string, any> | null | undefined
-): boolean {
-  const prev = asObject(before);
-  const next = asObject(after);
-  if (!prev || !next) return false;
-  return PRODUCT_STOCK_FIELDS.some((field) => prev[field] !== next[field]);
-}
-
 /**
  * Pure decision: must this write bump `stockVersion`?
  *
@@ -80,7 +70,7 @@ export function needsStockVersionBump(
 ): boolean {
   if (!asObject(before) || !asObject(after)) return false;
   if (stockVersionOf(before) !== stockVersionOf(after)) return false;
-  return hasStockFieldChanged(before, after);
+  return hasStockTripletChanged(before, after);
 }
 
 /** The fence patch for a document currently at `currentVersion`. */

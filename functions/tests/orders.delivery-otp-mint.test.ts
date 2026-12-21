@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { computeDeliveryOtpHash, deriveDeliveryOtp, mintDeliveryOtp } from "../src/modules/orders/deliveryOtp";
+import {
+  assertDeliveryOtpOrderActive,
+  computeDeliveryOtpHash,
+  DeliveryOtpError,
+  deriveDeliveryOtp,
+  mintDeliveryOtp,
+} from "../src/modules/orders/deliveryOtp";
 
 describe("version 2 delivery mint", () => {
   beforeEach(() => vi.stubEnv("OTP_HMAC_SECRET", "hermetic_delivery_mint_secret"));
@@ -87,5 +93,45 @@ describe("version 2 delivery mint", () => {
     expect(verify).toContain("updatePayload.deliveryOtpVersion = mintedOtp.deliveryOtpVersion");
     expect(verify).toContain("deliveryOtpVersion: minted.deliveryOtpVersion");
     expect(webhook).toContain("deliveryOtpVersion: mintedOtp.deliveryOtpVersion");
+  });
+});
+
+describe("legacy delivery handover semantics", () => {
+  const PAID = {
+    paymentChannel: "razorpay",
+    payment: { status: "captured", capturedAmountPaise: 11500, razorpayPaymentId: "pay_legacy_1" },
+    status: { code: "OUT_FOR_DELIVERY" },
+  };
+  const ADDRESS = { line1: "12 MG Road", city: "Ahmedabad", lat: 23.03, lng: 72.52 };
+  const refusal = (order: any): string | null => {
+    try {
+      assertDeliveryOtpOrderActive(order, true);
+      return null;
+    } catch (err) {
+      return err instanceof DeliveryOtpError ? err.code : `UNEXPECTED:${String(err)}`;
+    }
+  };
+
+  it("accepts a legacy paid delivery doc (no fulfillment fields) carrying a drop address", () => {
+    expect(refusal({ ...PAID, deliveryAddress: ADDRESS })).toBeNull();
+    // `address` is the other legacy drop spelling dispatch reads.
+    expect(refusal({ ...PAID, address: ADDRESS })).toBeNull();
+  });
+
+  it("accepts legacy delivery proven by delivery-only state", () => {
+    expect(refusal({ ...PAID, deliveryQuoteId: "dfq_legacy" })).toBeNull();
+  });
+
+  it("refuses a legacy doc with no delivery shape at all", () => {
+    expect(refusal({ ...PAID })).toBe("DELIVERY_OTP_UNAVAILABLE");
+  });
+
+  it("refuses an explicit non-delivery even when it carries an address", () => {
+    expect(refusal({ ...PAID, orderType: "takeaway", deliveryAddress: ADDRESS })).toBe(
+      "DELIVERY_OTP_UNAVAILABLE"
+    );
+    expect(refusal({ ...PAID, fulfillment: "dinein", address: ADDRESS })).toBe(
+      "DELIVERY_OTP_UNAVAILABLE"
+    );
   });
 });

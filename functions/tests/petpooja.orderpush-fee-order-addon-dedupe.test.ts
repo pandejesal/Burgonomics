@@ -193,12 +193,71 @@ describe("P1 — delivery fee resolved after pricing is written", () => {
     const written = savedDocs["orders/ord_free_no_pricing"].pricing;
     expect(written.deliveryFee).toBe(0);
     expect(written.split.deliverySubsidyPaise).toBe(6000);
+    // Every money copy moves with the re-price, not just `pricing`.
+    const stored = savedDocs["orders/ord_free_no_pricing"];
+    expect(stored.totals).toEqual(written);
+    expect(stored.subtotal).toBe(written.foodSubtotal);
+    expect(stored.tax).toBe(written.gst);
+    expect(stored.deliveryFee).toBe(written.deliveryFee);
+    expect(stored.total).toBe(written.grandTotal);
 
     const details = deliveredPayload().orderinfo.OrderInfo.Order.details;
     expect(details.delivery_charges).toBe("0.00");
     expect(details.total).toBe(Number(written.grandTotal).toFixed(2));
     expect(details.collect_cash).toBe(details.total);
     expect(savedDocs["orders/ord_free_no_pricing"].deliveryFeeUnverified).toBe(false);
+  });
+
+  it("re-price writes totals, flat mirrors and the draft receipt in the same write", async () => {
+    savedDocs["products/prod_receipt"] = {
+      id: "prod_receipt",
+      branchId: BRANCH,
+      name: "Burger",
+      price: 200,
+      inStock: true,
+      petpoojaItemId: "203",
+    };
+    savedDocs["orders/ord_receipt_no_pricing"] = {
+      id: "ord_receipt_no_pricing",
+      branchId: BRANCH,
+      customerId: UID,
+      userId: UID,
+      customerPhone: "9123456789",
+      fulfillmentType: "TAKEAWAY",
+      paymentMethod: "COD",
+      createdAtMs: CREATED_AT,
+      items: [{ id: "l1", productId: "prod_receipt", name: "Burger", price: 200, quantity: 1 }],
+      // Present-but-unusable pricing still re-prices; the promo field the
+      // breakdown does not know about must survive the merge.
+      pricing: { grandTotal: "not-a-number", promoCode: "SAVE10" },
+      onlineDraftReceipt: {
+        orderId: "ord_receipt_no_pricing",
+        attemptId: "att_1",
+        status: { code: "PLACED", terminal: false },
+        amountPaise: 1,
+        totals: { grandTotal: 1, subtotal: 1 },
+      },
+    };
+
+    expect(await pushOrderToPetpooja("ord_receipt_no_pricing")).toBe(true);
+
+    const stored = savedDocs["orders/ord_receipt_no_pricing"];
+    const written = stored.pricing;
+    expect(written.grandTotal).toBeGreaterThan(0);
+    expect(written.promoCode).toBe("SAVE10");
+    // `totals` is the same bill; the promo field existed only on `pricing`.
+    const { promoCode: _promo, ...totals } = written;
+    expect(stored.totals).toEqual(totals);
+    expect(stored.subtotal).toBe(written.foodSubtotal);
+    expect(stored.tax).toBe(written.gst);
+    expect(stored.deliveryFee).toBe(written.deliveryFee);
+    expect(stored.total).toBe(written.grandTotal);
+    // The receipt is the customer-facing copy of the same bill.
+    expect(stored.onlineDraftReceipt.amountPaise).toBe(Math.round(written.grandTotal * 100));
+    expect(stored.onlineDraftReceipt.totals.grandTotal).toBe(written.grandTotal);
+    expect(stored.onlineDraftReceipt.orderId).toBe("ord_receipt_no_pricing");
+    expect(stored.onlineDraftReceipt.attemptId).toBe("att_1");
+    expect(stored.onlineDraftReceipt.status).toMatchObject({ code: "PLACED" });
   });
 });
 

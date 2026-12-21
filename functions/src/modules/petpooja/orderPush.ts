@@ -35,6 +35,10 @@ import {
   posSyncQueueFields,
 } from "../payments/posSyncQueue";
 import { effectiveStockValue } from "../products/stockFields";
+import {
+  orderPricingFieldsOf,
+  refreshedOnlineDraftReceipt,
+} from "../payments/orderPricingFields";
 
 export { isCashOrPayAtStoreOrder };
 
@@ -1483,15 +1487,49 @@ async function ensureAuthoritativeOrderPricing(
     loyaltyPointsToRedeem: 0,
   });
 
+  // Every money copy moves in ONE write (same rule as the razorpay re-price):
+  // writing only `pricing` left `totals`, the flat mirrors and the draft receipt
+  // quoting the old bill while the KOT/settlement readers saw the new one.
+  const pricingFields = orderPricingFieldsOf(pricing);
+  const existingPricing =
+    existing && typeof existing === "object" ? (existing as Record<string, any>) : {};
+  const existingTotals =
+    order?.totals && typeof order.totals === "object" ? (order.totals as Record<string, any>) : {};
+  const pricingPatch = {
+    // Spread the existing maps first: promo/alias fields stamped at draft time
+    // that the breakdown does not know about survive the re-price.
+    pricing: { ...existingPricing, ...pricingFields.pricing },
+    totals: { ...existingTotals, ...pricingFields.totals },
+    subtotal: pricingFields.subtotal,
+    tax: pricingFields.tax,
+    deliveryFee: pricingFields.deliveryFee,
+    total: pricingFields.total,
+  };
+  const receiptBase =
+    order?.onlineDraftReceipt && typeof order.onlineDraftReceipt === "object"
+      ? (order.onlineDraftReceipt as Record<string, unknown>)
+      : undefined;
+  const onlineDraftReceipt = receiptBase
+    ? refreshedOnlineDraftReceipt(receiptBase, pricing)
+    : undefined;
+
   await db
     .collection("orders")
     .doc(orderId)
     .set(
-      { pricing, updatedAt: FieldValue.serverTimestamp() },
+      {
+        ...pricingPatch,
+        ...(onlineDraftReceipt ? { onlineDraftReceipt } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
       { merge: true }
     );
 
-  return { ...order, pricing };
+  return {
+    ...order,
+    ...pricingPatch,
+    ...(onlineDraftReceipt ? { onlineDraftReceipt } : {}),
+  };
 }
 
 export function formatPetpoojaOrderPayload(

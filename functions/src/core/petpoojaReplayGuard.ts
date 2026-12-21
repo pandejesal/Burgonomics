@@ -101,7 +101,12 @@ export function parseReplayTimestamp(raw: string): number | null {
     if (!Number.isFinite(value)) return null;
     return value < 1e12 ? value * 1000 : value;
   }
-  const parsed = Date.parse(raw);
+  // A zone-less timestamp means IST (the vendor's clock), not the server's
+  // local zone: pin +05:30 exactly like the dispatch webhook parser. Explicit
+  // Z/offset strings never match this and go through Date.parse unchanged.
+  const naiveIst =
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(raw);
+  const parsed = Date.parse(naiveIst ? `${raw.replace(" ", "T")}+05:30` : raw);
   return Number.isNaN(parsed) ? null : parsed;
 }
 

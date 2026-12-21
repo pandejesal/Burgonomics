@@ -26,13 +26,40 @@ const ACTIVE_DELIVERY_STATES = new Set([
   "confirmed", "accepted", "preparing", "ready", "ready_for_pickup", "out_for_delivery", "in_transit",
 ]);
 
+/**
+ * Legacy orders predate `orderType`/`fulfillmentType`/`fulfillment`. Other
+ * legacy readers (dispatch, porter, orderStatus) default those docs to
+ * delivery, and the mint does too (`isDeliveryOtpEligible`). This gate may
+ * only make the same assumption when the document actually carries delivery
+ * shape: a usable drop address or delivery-only state. A legacy doc with none
+ * of it proves nothing and stays refused.
+ */
+function hasLegacyDeliveryShape(order: OrderRecord): boolean {
+  const hasDrop = [order.deliveryAddress, order.address].some((raw) => {
+    const address = record(raw);
+    return (
+      Object.keys(address).length > 0 &&
+      (address.lat != null ||
+        address.lng != null ||
+        ["line1", "line2", "street", "fullAddress", "full", "city", "area"].some(
+          (field) => typeof address[field] === "string" && (address[field] as string).trim() !== ""
+        ))
+    );
+  });
+  return hasDrop || order.deliveryQuoteId != null || order.deliveryStatus != null;
+}
+
 /** Shared fresh-snapshot gate; neither client totals nor a claimed method prove payment. */
 export function assertDeliveryOtpOrderActive(order: OrderRecord, handover = false): void {
   const status = record(order.status);
   const code = normalized(typeof order.status === "string" ? order.status : status.code);
   const deliveryStatus = normalized(order.deliveryStatus);
   const fulfillment = [order.orderType, order.fulfillmentType, order.fulfillment].filter((value) => value != null);
-  if (fulfillment.length === 0 || fulfillment.some((value) => normalized(value) !== "delivery") ||
+  // A legacy doc (no fulfillment field at all) is delivery-shaped or refused;
+  // an explicit field must say delivery.
+  const legacyFulfillment = fulfillment.length === 0;
+  if ((legacyFulfillment && !hasLegacyDeliveryShape(order)) ||
+      (!legacyFulfillment && fulfillment.some((value) => normalized(value) !== "delivery")) ||
       !ACTIVE_DELIVERY_STATES.has(code) || status.terminal === true || order.terminal === true ||
       ["completed", "cancelled", "failed"].includes(normalized(status.kind)) ||
       ["delivered", "cancelled", "canceled", "cancelling", "refunded"].includes(deliveryStatus) ||

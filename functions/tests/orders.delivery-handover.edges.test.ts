@@ -147,7 +147,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("fulfilment type at the handover gate", () => {
-  it.each(["dinein", "takeaway", undefined])(
+  it.each(["dinein", "takeaway"])(
     "refuses a handover for an order whose type is %s",
     async (orderType) => {
       const code = seed({ orderType });
@@ -158,6 +158,21 @@ describe("fulfilment type at the handover gate", () => {
       expect(h.docs.get(`orders/${ORDER_ID}`)?.data.deliveryOtpHash).toBeTruthy();
     }
   );
+
+  it("accepts a legacy delivery-shaped order whose type is undefined", async () => {
+    // Pre-fulfillment-field docs are delivery by shape (drop/delivery state),
+    // exactly what the mint already assumed when it issued this code.
+    const code = seed({ orderType: undefined });
+    expect((await verifyDeliveryOtp({ orderId: ORDER_ID, otp: code, caller: staff })).success).toBe(true);
+  });
+
+  it("still refuses a legacy order with no delivery shape", async () => {
+    const code = seed({ orderType: undefined, deliveryStatus: undefined });
+    await expect(verifyDeliveryOtp({ orderId: ORDER_ID, otp: code, caller: staff }))
+      .rejects.toMatchObject({ code: "DELIVERY_OTP_UNAVAILABLE" });
+    expect(h.writes).toEqual([]);
+    expect(h.docs.get(`orders/${ORDER_ID}`)?.data.deliveryOtpHash).toBeTruthy();
+  });
 
   it("also refuses the owner read for a dinein order", async () => {
     seed({ orderType: "dinein" });

@@ -26,9 +26,12 @@ import { extractPetpoojaRestIdDetailed } from "./webhookAudit";
 import {
   stockTripletPatch,
   stockVersionBumpPatch,
-  stockVersionOf,
-  effectiveStockValue,
 } from "../products/stockVersionTrigger";
+import {
+  effectiveStockValue,
+  hasStockTripletChanged,
+  stockVersionOf,
+} from "../products/stockFields";
 
 export interface PetpoojaMenuItem {
   itemid: string;
@@ -1124,14 +1127,14 @@ async function syncPetpoojaMenuInternal(
             isAvailable: dd.isAvailable,
             available: dd.available,
           });
-          currentStockVersionByItemId.set(pid, Number(dd.stockVersion || 0));
+          currentStockVersionByItemId.set(pid, stockVersionOf(dd));
           catalogueRows.push({
             ref: d.ref,
             itemId: pid,
             inStock: dd.inStock,
             isAvailable: dd.isAvailable,
             available: dd.available,
-            stockVersion: Number(dd.stockVersion || 0),
+            stockVersion: stockVersionOf(dd),
             delisted: dd.delistedFromPos === true || dd.ghostRetired === true,
             owned: isSyncOwnedProduct(dd),
           });
@@ -1275,12 +1278,17 @@ async function syncPetpoojaMenuInternal(
         // with `inStock` untouched) is still somebody else owning the stock
         // state now — preserve the whole triplet, write every other field.
         const stockMovedWithoutVersion =
-          fresh &&
-          (pending.snapshotInStock !== fresh.inStock ||
-            pending.snapshotIsAvailable !== fresh.isAvailable ||
-            pending.snapshotAvailable !== fresh.available);
+          !!fresh &&
+          hasStockTripletChanged(
+            {
+              inStock: pending.snapshotInStock,
+              isAvailable: pending.snapshotIsAvailable,
+              available: pending.snapshotAvailable,
+            },
+            fresh
+          );
         const stockVersionMoved =
-          !!fresh && Number(fresh.stockVersion || 0) !== pending.snapshotVersion;
+          !!fresh && stockVersionOf(fresh) !== pending.snapshotVersion;
         if (fresh && (stockVersionMoved || stockMovedWithoutVersion)) {
           const payload = { ...pending.payload };
           delete payload.inStock;
@@ -2072,9 +2080,7 @@ async function syncPetpoojaMenuInternal(
             const markerMoved = freshDelisted !== plan.row.delisted;
             const stockMoved =
               stockVersionOf(fresh) !== plan.row.stockVersion ||
-              fresh.inStock !== plan.row.inStock ||
-              fresh.isAvailable !== plan.row.isAvailable ||
-              fresh.available !== plan.row.available;
+              hasStockTripletChanged(plan.row, fresh);
             const moved = markerMoved || (plan.kind === "delist" && stockMoved);
             decided.push({
               plan,

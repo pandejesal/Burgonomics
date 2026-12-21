@@ -392,4 +392,22 @@ describe("durable replay defence", () => {
     expect(parseReplayTimestamp(new Date(now).toISOString())).toBe(now);
     expect(parseReplayTimestamp("not-a-date")).toBeNull();
   });
+
+  it("pins zone-less timestamps to IST (+05:30) instead of the server's local zone", () => {
+    const ist = Date.parse("2026-12-21T10:00:00+05:30");
+    // Accepted naive forms: `YYYY-MM-DD HH:mm`, optional seconds and fraction.
+    expect(parseReplayTimestamp("2026-12-21 10:00:00")).toBe(ist);
+    expect(parseReplayTimestamp("2026-12-21T10:00")).toBe(ist);
+    expect(parseReplayTimestamp("2026-12-21 10:00:00.250")).toBe(ist + 250);
+    // An explicit zone is never re-interpreted.
+    expect(parseReplayTimestamp("2026-12-21T10:00:00Z")).toBe(
+      Date.UTC(2026, 11, 21, 10, 0, 0)
+    );
+    expect(parseReplayTimestamp("2026-12-21T10:00:00+02:00")).toBe(
+      Date.UTC(2026, 11, 21, 8, 0, 0)
+    );
+    expect(parseReplayTimestamp("2026-12-21T10:00:00-05:00")).toBe(
+      Date.UTC(2026, 11, 21, 15, 0, 0)
+    );
+  });
 });

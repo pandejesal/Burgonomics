@@ -1878,7 +1878,6 @@ export async function pushItemStockToPetpooja(
       freshForSend = { ...freshForSend, stockVersion: claimedVersion };
     }
 
-    const requestInitiatedAt = Date.now();
     const petpoojaConfig = getPetpoojaConfig("stock");
     const response = await fetch(petpoojaConfig.stockUrl, {
       method: "POST",

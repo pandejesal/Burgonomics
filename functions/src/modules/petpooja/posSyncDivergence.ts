@@ -46,10 +46,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
-// NOTE: the product availability derivation below deliberately mirrors
-// `effectiveStockValue` (modules/products/stockVersionTrigger) instead of
-// importing it — that module registers a Firestore trigger at import time,
-// which this ledger module must not drag into every route that reads it.
+import { effectiveStockValue } from "../products/stockFields";
 
 /** Top-level collection holding one row per diverged (outlet, POS item). */
 export const POS_SYNC_DIVERGENCE_COLLECTION = "pos_sync_divergences";
@@ -226,17 +223,6 @@ function generationField(raw: unknown): number {
 }
 
 /**
- * The product's effective availability under the AND rule (mirrors
- * `effectiveStockValue` in stockVersionTrigger): `undefined` when no flag is
- * a boolean (nothing asserted — the client's want then stands uncontradicted).
- */
-function deriveWantInStock(product: any): boolean | undefined {
-  const values = [product?.inStock, product?.isAvailable, product?.available];
-  if (!values.some((value) => typeof value === "boolean")) return undefined;
-  return values.every((value) => value !== false);
-}
-
-/**
  * Server-side product validation (#16): a divergence report is only as
  * trustworthy as the product it names, and the client supplies BOTH ids — so
  * the server derives them instead:
@@ -285,7 +271,7 @@ function validateDivergenceProductData(
       `product ${productId} names POS item ${String(vendorItemId)}, not ${input.itemId} — refusing mismatched divergence report`
     );
   }
-  const derivedWant = deriveWantInStock(data);
+  const derivedWant = effectiveStockValue(data);
   if (derivedWant !== undefined && derivedWant !== input.wantInStock) {
     throw productMismatchError(
       `wantInStock ${input.wantInStock} contradicts product ${productId} availability (${derivedWant}) — the local toggle this report describes has not landed or a newer toggle superseded it`
