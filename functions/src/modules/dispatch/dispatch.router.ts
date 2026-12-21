@@ -1425,6 +1425,23 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       // For Borzo and Shadowfax, pass the bounded opaque correlationToken (<= 24 chars, never truncated).
       const outboundOrderId = quote.provider === "porter" ? orderId : correlationToken;
 
+      // Stamp the selected provider onto the pending correlation record BEFORE
+      // the remote create-order POST. If the process crashes or the POST
+      // outcome is ambiguous, the pending/stale-claim evidence names the
+      // attempted provider instead of leaving an unstamped row.
+      await orderDoc.ref.set(
+        {
+          dispatchPendingCorrelation: {
+            token: correlationToken,
+            provider: quote.provider,
+            generation: currentGen,
+            branchId: order.branchId || null,
+            orderId,
+            claimedAt: Date.now(),
+          },
+        },
+        { merge: true }
+      );
       await db.collection("dispatch_correlation_map").doc(correlationToken).set(
         { provider: quote.provider, attemptedAt: Date.now() },
         { merge: true }

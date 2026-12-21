@@ -1,7 +1,7 @@
 import * as crypto from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import type { DocumentReference } from "firebase-admin/firestore";
-import { config } from "../../config/env";
+import { config, isDeclaredProduction } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { computeHmacSha256, isSafeDocId, timingSafeEqual } from "../../core/security";
 import { db } from "../../core/firebase";
@@ -22,9 +22,9 @@ import { sanitizeTrackingUrl } from "./providers/shared";
  *   1. Signature verify (empty secret denies; no mock bypass). Borzo sends
  *      HMAC-SHA256 in X-DV-Signature (Callback Secret Key, doc-confirmed);
  *      Shadowfax callbacks must likewise carry HMAC-SHA256 over the RAW body.
- *      A static shared-header value is accepted ONLY as a documented
- *      compatibility path when `config.shadowfax.contractVerified` is true
- *      (see verifyDispatchWebhookSignature).
+ *      A static shared-header value is accepted ONLY as a non-production
+ *      compatibility path when `config.shadowfax.contractVerified` is true and
+ *      never in declared production (see verifyDispatchWebhookSignature).
  *   2. Provider-aware payload extraction (real doc shapes): Borzo wraps
  *      `{event_type, event_datetime, order|delivery:{status, order_id,
  *      client_order_id, courier}}`, Shadowfax sends
@@ -408,14 +408,16 @@ export function classifyCancelCause(rawEvent: string, reasonText: string, reason
  * optional `sha256=` prefix) — a captured static header value alone must
  * never authenticate an arbitrary body.
  *
- * COMPATIBILITY PATH (configured contract only): Shadowfax's native callback
- * contract is unverified (see `contractVerified` in config/env.ts). If a
- * human has confirmed that contract (`contractVerified === true`) and the
- * vendor demonstrably sends only a static shared header value
- * (x-shadowfax-signature = SHADOWFAX_WEBHOOK_SECRET, the arrangement this
- * code shipped with), that static form is still accepted — AFTER the HMAC
- * paths above fail — so a confirmed-contract deployment does not silently
- * drop every callback. Default (contract not verified): HMAC only.
+ * COMPATIBILITY PATH (non-production only): Shadowfax's native callback
+ * contract is unverified (see `contractVerified` in config/env.ts). In
+ * non-production environments, if a human has confirmed that contract
+ * (`contractVerified === true`) and the vendor demonstrably sends only a
+ * static shared header value, that static form is accepted after the HMAC
+ * paths fail. Production NEVER accepts the static shared secret as proof:
+ * a single leaked callback header would otherwise forge DELIVERED /
+ * RIDER_CANCELLED callbacks for any booking. Production requires HMAC over the
+ * raw body (or a per-booking token contract verified upstream before enabling
+ * Shadowfax there). Default (contract not verified): HMAC only.
  */
 export function verifyDispatchWebhookSignature(
   provider: DispatchWebhookProvider,
@@ -446,10 +448,11 @@ export function verifyDispatchWebhookSignature(
     return true;
   }
   // Compatibility path (see doc comment): static shared header, Shadowfax
-  // only, and only when the configured contract has been human-verified.
+  // only, non-production only, and only when the contract is human-verified.
   return (
     provider === "shadowfax" &&
     config.shadowfax.contractVerified === true &&
+    !isDeclaredProduction() &&
     timingSafeEqual(secret, trimmed)
   );
 }
@@ -1634,12 +1637,18 @@ export async function handleDispatchWebhook(
               return { notPending: true as const, freshOrder };
             }
 
-            // Validate token, provider, branch, generation
-            if (pending.token && rawToken && pending.token !== rawToken) {
+            // Validate token, provider, branch, generation. Provider and token
+            // are REQUIRED: a pending record missing either must not let a
+            // signed callback bind an arbitrary provider order id.
+            if (!pending.token || !rawToken || pending.token !== rawToken) {
               return { tokenMismatch: true as const };
             }
-            if (pending.provider && pending.provider !== provider) {
-              return { foreignProvider: pending.provider };
+            if (pending.provider !== provider) {
+              // Use a truthy marker when the pending row lacks a provider
+              // stamp: `foreignProvider: null` would be falsy in the caller
+              // and silently fall through to the unbound-hint path instead
+              // of parking the provider-binding conflict.
+              return { foreignProvider: pending.provider || "(unset)" };
             }
             if (pending.branchId && freshOrder.branchId && pending.branchId !== freshOrder.branchId) {
               return { branchMismatch: true as const };

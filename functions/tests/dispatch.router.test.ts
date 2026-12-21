@@ -1071,6 +1071,29 @@ describe("dispatch webhooks (DR10)", () => {
     expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(false);
   });
 
+  it("refuses the Shadowfax static header in declared production while accepting HMAC", () => {
+    const raw = JSON.stringify({ order_id: "8145671314", order_status: "ALLOTTED" });
+    const prevEnv = process.env.BURGONOMICS_ENV;
+    config.shadowfax.webhookSecret = TEST_SFX_WEBHOOK_SECRET;
+    config.shadowfax.contractVerified = true;
+    try {
+      process.env.BURGONOMICS_ENV = "production";
+      expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(false);
+      expect(
+        verifyDispatchWebhookSignature(
+          "shadowfax",
+          raw,
+          computeHmacSha256(raw, TEST_SFX_WEBHOOK_SECRET)
+        )
+      ).toBe(true);
+      process.env.BURGONOMICS_ENV = "staging";
+      expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.BURGONOMICS_ENV;
+      else process.env.BURGONOMICS_ENV = prevEnv;
+    }
+  });
+
   it("normalizes provider aliases to the canonical lifecycle", () => {
     expect(normalizeDispatchEvent("RIDER_ASSIGNED")).toBe("DRIVER_ALLOCATED");
     // Courier holds the parcel → already out for delivery (STARTED_DELIVERY),

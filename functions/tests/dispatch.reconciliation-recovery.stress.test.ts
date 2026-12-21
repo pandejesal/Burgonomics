@@ -291,6 +291,78 @@ describe("F1 & F2: dispatch reconciliation & recovery stress tests", () => {
     expect(docOf("ord_ambig_match").deliveryStatus).toBe("delivered");
   });
 
+  it("F2b: an unstamped pending correlation refuses to bind a signed callback", async () => {
+    const token = "cr_strict_tok_1";
+    seedOrder("ord_ambig_unstamped", {
+      dispatchStatus: "needs_reconciliation",
+      branchId: "branch_ahmedabad_1",
+      dispatchGeneration: 1,
+      dispatchPendingCorrelation: {
+        token,
+        provider: null,
+        generation: 1,
+        branchId: "branch_ahmedabad_1",
+        orderId: "ord_ambig_unstamped",
+      },
+    });
+    savedDocs[`dispatch_correlation_map/${token}`] = {
+      orderId: "ord_ambig_unstamped",
+      generation: 1,
+      provider: "borzo",
+      branchId: "branch_ahmedabad_1",
+    };
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: "BZ-STRICT-1",
+      client_order_id: token,
+      timestamp: Date.now(),
+      courier: { name: "Rider Strict", phone: "+91 98989 12345" },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(savedDocs["dispatch_order_map/BZ-STRICT-1"]).toBeUndefined();
+    const doc = docOf("ord_ambig_unstamped");
+    expect(doc.dispatchStatus).toBe("needs_reconciliation");
+    expect(doc.dispatchOrderId).toBeUndefined();
+  });
+
+  it("F2c: a pending correlation missing its token refuses to bind a signed callback", async () => {
+    const token = "cr_strict_tok_missing";
+    seedOrder("ord_ambig_tokenless", {
+      dispatchStatus: "needs_reconciliation",
+      branchId: "branch_ahmedabad_1",
+      dispatchGeneration: 1,
+      dispatchPendingCorrelation: {
+        token: null,
+        provider: "borzo",
+        generation: 1,
+        branchId: "branch_ahmedabad_1",
+        orderId: "ord_ambig_tokenless",
+      },
+    });
+    savedDocs[`dispatch_correlation_map/${token}`] = {
+      orderId: "ord_ambig_tokenless",
+      generation: 1,
+      provider: "borzo",
+      branchId: "branch_ahmedabad_1",
+    };
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: "BZ-STRICT-2",
+      client_order_id: token,
+      timestamp: Date.now(),
+      courier: { name: "Rider Tokenless", phone: "+91 98989 12345" },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(savedDocs["dispatch_order_map/BZ-STRICT-2"]).toBeUndefined();
+    const doc = docOf("ord_ambig_tokenless");
+    expect(doc.dispatchStatus).toBe("needs_reconciliation");
+    expect(doc.dispatchOrderId).toBeUndefined();
+  });
+
   it("F2: long internal orderId correlation token is bounded <= 24 chars and resolves safely", async () => {
     const longOrderId = "ord_long_internal_store_order_identifier_exceeding_standard_limits_123";
     expect(longOrderId.length).toBeGreaterThan(32);

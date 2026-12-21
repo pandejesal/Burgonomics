@@ -89,7 +89,7 @@ Implementation-module names are NOT endpoints — curl these paths (all POST exc
 | `/auth/migrateGuest` | auth | guest→permanent migration (anonymous-source proof required) |
 | `/auth/verifyBonusEligibility` | auth | welcome-bonus check (advisory; grant is atomic) |
 
-Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order alerts, sold-out restore, 15-min ticket reminders, Borzo/Shadowfax delivery polls (the Porter poll only runs while the retired adapter is explicitly re-armed), dispatch claim sweeps, monthly branch statements + payouts, and retention/erasure maintenance. Auth user-deletion cleanup trigger included.
+Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order alerts, sold-out restore, 15-min ticket reminders, Shadowfax delivery poll (Borzo has no status poller by design; the Porter poll only runs while the retired adapter is explicitly re-armed), dispatch claim sweeps, monthly branch statements + payouts, and retention/erasure maintenance. Auth user-deletion cleanup trigger included.
 
 ---
 
