@@ -4,16 +4,20 @@ This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
-> **Current state, 2026-12-18 (read first; the dated sections below are snapshots):**
+> **Current state, 2026-12-21 (read first; the dated sections below are snapshots):**
 > On `burgonomics-prod` the old **Petpooja-only `api` is deployed**; the **full API is
-> NOT**. The full-launch deploy path is `scripts/release/production-rollout.mjs` with
-> `functions/.env.burgonomics-prod` (see "Blocking: put these in
-> `functions/.env.burgonomics-prod`"). The `deploy-production.yml` /
-> `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
+> NOT**. Petpooja live keys/endpoints, the HL Road binding (`petpoojaStoreId: dzk8i3gy`,
+> numeric alias `135148`), the 47 POS-mapped products and a 2026-12-21 menu sync are
+> verified; `PETPOOJA_STOCK_PUSH_ENABLED=false`. The full-launch deploy path is
+> `scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod` (see
+> "Blocking: put these in `functions/.env.burgonomics-prod`"). The `deploy-production.yml`
+> / `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
 > Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there.
 > Firestore index counts and "Functions not deployed" statements in the dated
 > sections below are historical and superseded: `firestore.indexes.json` plus
 > `node scripts/verify-firestore-indexes.mjs --project <projectId>` are authoritative.
+> For the two-day HL Road launch, run `node scripts/release/hl-road-readiness.mjs --live`
+> and follow `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.
 
 ## Review-5 launch-critical behavior (2026-12-07)
 
@@ -318,10 +322,11 @@ assumed.
 
 The file already exists with `BURGONOMICS_ENV=production`, a generated
 `OTP_HMAC_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, the live Petpooja bridge config
-(`PETPOOJA_ENABLED=true`), and Borzo/Shadowfax/Porter disabled. It is currently
-`PETPOOJA_ONLY=true` (API serves only `/health` and `/petpooja/*`). For the full
-Customer/payments rollout: set `PETPOOJA_ONLY=false` (or remove it), add the
-live Razorpay server credentials, and add the live Razorpay publishable key to
+(`PETPOOJA_ENABLED=true`, keys + production endpoints + HL Road binding), and
+Borzo/Shadowfax/Porter disabled. It is currently `PETPOOJA_ONLY=true` (API
+serves only `/health` and `/petpooja/*`). For the full Customer/payments rollout:
+set `PETPOOJA_ONLY=false` (or remove it), add the live Razorpay server
+credentials, and add the live Razorpay publishable key to
 `burgonomics-foundation-core/.env.production.local` (and the GitHub
 `MOBILE_PRODUCTION_ENV` secret):
 
@@ -330,10 +335,31 @@ RAZORPAY_KEY_ID=rzp_live_...
 RAZORPAY_KEY_SECRET=...
 ```
 
+For HL Road delivery end-to-end, also add at least Borzo's production values
+in `functions/.env.burgonomics-prod` (and Shadowfax once its contract is
+verified):
+
+```ini
+BORZO_ENABLED=true
+BORZO_API_KEY=...
+BORZO_WEBHOOK_SECRET=...
+# leave BORZO_BASE_URL unset to use the production default
+# https://robot-in.borzodelivery.com
+```
+
+The test-host Borzo token in `functions/.env` is NOT production-ready; never
+place `robotapitest-in.borzodelivery.com` in the production profile. Check the
+complete live/read-only state first (Firestore data, production API, hosting,
+local profile, courier readiness):
+
+```bash
+node scripts/release/hl-road-readiness.mjs --live
+node scripts/release/production-rollout.mjs --check
+```
+
 Then run the guarded rollout from the repository root:
 
 ```bash
-node scripts/release/production-rollout.mjs --check
 node scripts/release/production-rollout.mjs --confirm burgonomics-prod
 ```
 
@@ -341,9 +367,11 @@ node scripts/release/production-rollout.mjs --confirm burgonomics-prod
 native Firebase config, or unresolved release-blocking FSSAI fact. The
 confirmed run performs the staff-rule and index preflights, builds `functions`,
 deploys `functions,firestore` with `firebase.json` to `burgonomics-prod` using
-production env temporarily, and verifies `/api/health`. No web/hosting deploy is
-performed (web is out of scope); a storage-only redeploy must always use the
-explicit project form so it cannot hit the staging default in `.firebaserc`:
+production env temporarily, and verifies `/api/health`. No hosting deploy is
+performed by this script; see `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` for
+the manual hosting/app deploy prerequisites. A storage-only redeploy must always
+use the explicit project form so it cannot hit the staging default in
+`.firebaserc`:
 
 ```bash
 firebase deploy --config firebase.json --project burgonomics-prod --only storage
@@ -424,22 +452,30 @@ closed; I will not bypass that guard.
    follow-up. A named Grievance Officer and officer phone are **not required**
    (owner decision 2026-12-10); CIN is resolved as partnership firm, no CIN
    applies.
-3. **Razorpay live KYC/keys** and webhook secret.
-4. **Petpooja** live credentials + per-outlet `restID` + vendor confirmation
-   that `save_order` persists orders and that GCP egress is whitelisted.
-   Static egress ALLOCATED AND VERIFIED 2026-12-02 (send this IP, not the
-   old 137.23.58.8 tunnel): **`34.180.60.7`**
-   (`burgonomics-egress-ip`, asia-south1; connector `burgonomics-conn`
-   10.8.0.0/28 READY; NAT `burgonomics-nat` on router
-   `burgonomics-router`, manual-IP mode, all subnets, re-confirmed
-   IN_USE 2026-12-03). Vendor confirmed
-   it covers ALL outlets and ALL inbound API calls from us
-   (save_order, rider_information, update_order_status). Functions deploy
-   config (`firebase.json`) routes ALL_TRAFFIC via the connector, so the
-   IP takes effect on the next production Functions deploy (still pending —
-   see verified state 2026-12-03).
-5. **Borzo** production token/customer id/callback secret + written contract;
-   **Shadowfax** contract, token, client code, callback secret.
+3. **Razorpay live KYC/keys** — **[STILL BLOCKED]** production
+   `RAZORPAY_KEY_ID` (rzp_live_*), `RAZORPAY_KEY_SECRET` and customer
+   `VITE_RAZORPAY_KEY_ID` are absent; the webhook secret is set. *(Dated snapshot
+   2026-12-03: webhook secret open; superseded.)*
+4. **Petpooja** — **[LIVE BRIDGE CONFIGURED 2026-12-21; SITE VERIFICATION OPEN]**
+   Live keys/endpoints are set, HL Road is bound to `dzk8i3gy` (numeric alias
+   `135148`), 47/1,568 products are POS-mapped under `dzk8i3gy`, and the
+   2026-12-21 menu sync updated 47/deleted 0 (`catalogueReady:true`). Still
+   required before flipping `VITE_PETPOOJA_ENABLED` to true: vendor
+   confirmation that `save_order` persists orders plus the on-site physical KOT
+   and real 86ing test. Other outlets still need per-outlet mappings. GCP egress
+   remains whitelisted: static egress **`34.180.60.7`** (`burgonomics-egress-ip`,
+   asia-south1; connector `burgonomics-conn` 10.8.0.0/28 READY; NAT
+   `burgonomics-nat`; manual-IP mode, all subnets, re-confirmed IN_USE
+   2026-12-03) covers ALL outlets and ALL inbound API calls (save_order,
+   rider_information, update_order_status). *(Dated snapshot 2026-12-03: keys
+   and vendor persistence confirmation pending; superseded.)*
+5. **Borzo** production token + callback secret + written contract —
+   **[STILL BLOCKED]**; `BORZO_ENABLED=false` in production, and the test-host
+   quote probe passed read-only with no booking. **Shadowfax** contract, token,
+   client code, callback secret and `SHADOWFAX_CONTRACT_VERIFIED` —
+   **[STILL BLOCKED]** (`SHADOWFAX_ENABLED=false`). Delivery checkout requires
+   at least one live provider quote; exact env names and callback URLs are in
+   `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.
 6. **Apple APNs auth key** (`.p8`, Key ID, Team ID) for iOS push; Apple
    Developer/App Store Connect access and TestFlight secrets.
 7. **Google Play Console** app access/service account for uploads, and the

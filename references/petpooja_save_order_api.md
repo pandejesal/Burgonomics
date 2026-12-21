@@ -848,7 +848,12 @@ then queried with `products.where("restId", "==", …)` and the seeded products
 carry the matching value (`hl-road | rest_navrangpura`, 56 docs each). Do not
 blank the legacy field while it is still the fallback; keep the restID mirrored
 on `stores/{storeId}.petpoojaRestId` and verify outlet-config linkage plus test
-every store's menu before and after such a change. `branches/*.petpoojaRestId`
+every store's menu before and after such a change. *(2026-12-21 update: live HL
+Road storefront scope now resolves `dzk8i3gy` via `stores/str_001` +
+`admin_stores_private/str_001`; the 47 POS-mapped products carry
+`restId: dzk8i3gy`, while the 56 legacy `rest_navrangpura` products remain in
+Firestore but are excluded from that storefront scope. See
+`client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.)* `branches/*.petpoojaRestId`
 (`rest_<slug>` on all 25) is genuinely read by nothing — grepped across
 `functions/`, `burgonomics-partner/` and `burgonomics-foundation-core/` — so it is
 left alone rather than churned.

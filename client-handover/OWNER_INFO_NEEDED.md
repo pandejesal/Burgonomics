@@ -9,6 +9,16 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > Nothing here is a secret — but production keys (section E) must be set in the
 > hosting dashboard / `functions/.env`, NEVER pasted into chat or docs.
 
+> **HL Road readiness (2026-12-21):** Petpooja live production keys/endpoints,
+> the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
+> `135148`), the 47 POS-mapped products and a live menu sync are verified. The
+> two-day HL Road real-branch test is still blocked on **live Razorpay keys**
+> (E2), the **real per-outlet FSSAI licence** (A1), and **production Borzo +
+> Shadowfax credentials/contract** (E8). Hosting/app redeploy still needs the
+> production `APPLE_TEAM_ID` and deploy secrets. Full steps and safety gates:
+> `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`; check live state with
+> `node scripts/release/hl-road-readiness.mjs --live`.
+
 ---
 
 ## A. Legal & company identity
@@ -38,7 +48,7 @@ One real 14-digit licence number **per live outlet**, not per brand. The app's
 release gate blocks and the Terms page omits the row until supplied.
 `src/core/constants/app.ts` (`fssaiLicense`), `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.2.
 
-Akshar Chowk: ___ | Motera: ___ | other outlets: ___
+HL Road (Navrangpura): ___ | other live outlets: ___
 
 ---
 
@@ -99,16 +109,28 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   `burgonomics-prod` in the production secret store.
   `.env.example`
   Done: ___
-- [ ] **E2. Razorpay live key** — `rzp_live_*` publishable key in the production
-  web build; server key/secret/webhook secret in `functions/.env`. The API base
-  is the Cloud Functions host, `https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
-  (there is no static-function proxy path).
+- [ ] **E2. Razorpay live key [STILL BLOCKED]** — `rzp_live_*` publishable key
+  in `burgonomics-foundation-core/.env.production.local` (and the production
+  mobile build secret); server `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` in
+  `functions/.env.burgonomics-prod` (the webhook secret is already set; keep it
+  aligned with the live Razorpay dashboard webhook). The API base is the Cloud
+  Functions host, `https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+  (there is no static-function proxy path). The full rollout is refused until
+  the live keys exist; `PETPOOJA_ONLY=true` stays until then.
   `.env.example`
   Done: ___
-- [ ] **E3. Petpooja merchant keys** — app key/secret/access token (server
-  `.env` only) + per-store `petpoojaRestId`; set `VITE_PETPOOJA_ENABLED=true`
-  only after Petpooja confirms `save_order` persists orders (keep `false`
-  until then; see `PRODUCTION_LAUNCH_INPUTS.md` owner item 4).
+- [ ] **E3. Petpooja merchant keys [LIVE BRIDGE CONFIGURED; SITE VERIFICATION OPEN]**
+  — production app key/secret/access token + live endpoints are set in
+  `functions/.env.burgonomics-prod`; HL Road is bound to `dzk8i3gy` (numeric
+  alias `135148`) and a 2026-12-21 menu sync updated 47/deleted 0. Supply the
+  per-store `petpoojaStoreId` for any other outlet before enabling it. Set
+  `VITE_PETPOOJA_ENABLED=true` in the production app env **only after**
+  Petpooja confirms `save_order` persists orders and the on-site KOT test
+  succeeds (keep `false` until then; the Partner Petpooja Operations surface
+  stays fail-closed standby, while server KOT/menu sync works independently).
+  Still to confirm on site: live `save_order` order persistence, physical KOT
+  printout, real POS 86ing callback; `PETPOOJA_STOCK_PUSH_ENABLED=false`
+  currently means inbound POS→app 86ing only.
   `.env.example`
   Done: ___
 - [ ] **E4. Push/FCM** — native push (APNs/FCM) is driven by the platform and
@@ -123,12 +145,35 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   (native).
   `.env.example`
   Done: ___
-- [ ] **E6. Maps key + API base confirmation**.
+- [ ] **E6. Maps key + API base confirmation**. Current production builds leave
+  `VITE_MAPS_API_KEY` empty; the current customer address picker does not read
+  `mapsApiKey`, so this is optional unless a Maps-backed picker is added.
   `.env.example`
   Done: ___
-- [ ] **E7. Server/admin misc** — OTP HMAC secret, Firebase service account,
-  analytics key, seed RBAC admins (`brand_owner` Yash, branch operators).
+- [ ] **E7. Server/admin misc** — OTP HMAC secret (set),
+  `BRANCH_SECRETS_STRICT` (set), Firebase service account (for hosting deploy),
+  analytics key, seed RBAC admins (production has 1 active `brand_owner`; add
+  branch operators as needed).
   `functions/.env.example`
+  Done: ___
+- [ ] **E8. Borzo & Shadowfax live delivery [STILL BLOCKED]** — set in
+  `functions/.env.burgonomics-prod` (values never in chat/docs):
+  - **Borzo:** `BORZO_ENABLED=true`, `BORZO_API_KEY` (production token),
+    `BORZO_WEBHOOK_SECRET` (Callback Secret Key); optional `BORZO_CUSTOMER_ID`
+    and `BORZO_BASE_URL=https://robot-in.borzodelivery.com` (unset defaults to
+    the live host; never use the TEST host here). Register the callback
+    `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
+    after the full API deploy. The test token already passed a read-only quote
+    probe; production credentials are still absent and `BORZO_ENABLED=false`.
+  - **Shadowfax:** provide the official contract/API packet + one confirmed live
+    payload per status, then set `SHADOWFAX_ENABLED=true`, `SHADOWFAX_API_KEY`,
+    `SHADOWFAX_CLIENT_CODE`, `SHADOWFAX_WEBHOOK_SECRET` and only afterward
+    `SHADOWFAX_CONTRACT_VERIFIED=true` (human confirmation; keys alone are not
+    enough). Register
+    `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`.
+    Shadowfax is fail-closed excluded until then; Borzo can serve delivery.
+  - **Delivery checkout requires at least one live provider quote**; with both
+    disabled the server refuses delivery checkout (`503 NO_SERVICEABLE_PROVIDER`).
   Done: ___
 
 ## F. Stores & ops data **[BLOCKING for menu/orders]**

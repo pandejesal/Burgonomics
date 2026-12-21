@@ -219,23 +219,12 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Backend — run the verify script before every deploy
   that changes a Firestore query.
 
-## 17. Production catalogue POS mapping gap (Open 2026-12-04; updated 2026-12-18)
+## 17. Production catalogue POS mapping gap (Open 2026-12-04; HL Road storefront scoped 2026-12-21)
 
-- **Status:** Partly addressed 2026-12-15: HL Road is linked and 47 of 1,568
-  products carry a POS identity; 56 legacy products remain unmapped.
-- **Current (2026-12-15):** HL Road is linked (branch-secret mapping recorded
-  2026-12-14) and 47 `products/prod_hl-road_*` documents carry `petpoojaItemId`
-  with `restId: 135148`. 56 older `hl-road` products still carry
-  `restId: rest_navrangpura` and no POS identity, so order push cannot emit a
-  KOT line for them until they are reviewed and mapped. Vendor-portal webhook
-  registration and the remaining production keys are separately open.
-- **Dated snapshot 2026-12-04:** production catalogue had 0/1568 products with
-  a POS identity (no `petpoojaItemId`, no legacy `prod_` doc id), so order push
-  could not emit a KOT line at all.
-- **Why deferred:** Needs the numeric Petpooja item ids for the unmapped items,
-  which only the owner can supply.
-- **Next step / owner:** Owner — supply the numeric Petpooja item ids for the
-  56 legacy products; backend — review/mapping and backfill.
+- **Status:** Partly addressed 2026-12-21: HL Road is bound to `dzk8i3gy` and 47 of 1,568 products are POS-mapped under that single restId; 56 legacy `rest_navrangpura` products remain unmapped and are excluded from the storefront menu scope.
+- **Current (2026-12-21):** `branch_secrets/hl-road.petpoojaStoreId` is `dzk8i3gy` (numeric alias `135148` retained in `petpoojaRestId` for reverse lookups). All 47 `products/prod_hl-road_*` documents carry `petpoojaItemId` and `restId: dzk8i3gy` with `petpoojaTaxInclusive:false`; the live 2026-12-21 menu sync updated 47, deleted 0 and reported `catalogueReady:true`. `stores/str_001` + `admin_stores_private/str_001` resolve to `hl-road`/`dzk8i3gy`, and the 56 legacy `rest_navrangpura` products are left untouched in Firestore but excluded from the customer menu scope. Dated snapshot 2026-12-15: products were split 40 under `135148` and 7 under `dzk8i3gy`; that split is superseded. Dated snapshot 2026-12-04: 0/1568 products had a POS identity.
+- **Remaining for other outlets:** the other storefronts have no POS-mapped catalogue under their own live restIds yet; do not enable them for online ordering until each is mapped/synced. For HL Road, live `save_order` persistence, physical KOT printout and real 86ing remain to be verified on site.
+- **Next step / owner:** Owner / ops - supply Petpooja item mappings for other outlets before enabling them; engineering / on-site team - run `node scripts/release/hl-road-readiness.mjs --live` and validate live KOT/86ing at HL Road. See `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.
 
 ## 18. DR posture — 7-day PITR/backups only (Open 2026-12-04)
 

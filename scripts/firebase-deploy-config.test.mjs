@@ -5337,8 +5337,11 @@ test("REGRESSION: an absolute path in prompt/evidence text fails; binary is skip
 // re-introducing the stale claim.
 
 /**
- * W20-R7-F03: the Petpooja production state moved - HL Road is linked and 47 of
- * 1,568 products are POS-mapped (2026-12-15). The old 2026-12-04 snapshot
+ * W20-R7-F03 (+ 2026-12-21 reconciliation): the Petpooja production state moved
+ * again - HL Road is bound via `petpoojaStoreId: dzk8i3gy` (numeric alias
+ * `135148` kept for reverse lookups) with all 47 POS-mapped products under
+ * `dzk8i3gy`; the 56 legacy `rest_navrangpura` products remain unmapped and are
+ * excluded from the storefront scope. The old 2026-12-04 snapshot
  * ("0/1568", no live branch mapping, credentials TODO) may survive only behind
  * a dated marker.
  */
@@ -5351,11 +5354,12 @@ const PETPOOJA_OLD_CLAIM =
   /0\s*\/\s*1568|No live branch ID mapping|No production merchant keys|Set in `functions\/\.env` and toggle/i;
 const PETPOOJA_SNAPSHOT_MARKER = /\b(?:dated snapshot|snapshot|superseded|historical)\b|2026-12-04/i;
 
-test("Petpooja production status registers state the linked outlet and mapped products", () => {
+test("Petpooja production status registers the linked outlet, corrected binding and mapped products", () => {
   for (const doc of PETPOOJA_STATUS_DOCS) {
     const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.match(text, /47\s*(?:\/|of)\s*1,?568/, `${doc}: the 47/1,568 mapping count is missing`);
-    assert.match(text, /135148/, `${doc}: the linked outlet restId 135148 is missing`);
+    assert.match(text, /dzk8i3gy/, `${doc}: the working outbound Petpooja store id dzk8i3gy is missing`);
+    assert.match(text, /135148/, `${doc}: the numeric reverse-lookup alias 135148 is missing`);
     assert.match(text, /rest_navrangpura/, `${doc}: the 56 legacy unmapped products are missing`);
     text.split(/\r?\n/).forEach((line, index) => {
       if (!PETPOOJA_OLD_CLAIM.test(line)) return;

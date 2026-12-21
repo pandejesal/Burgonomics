@@ -269,6 +269,48 @@ Short addendum; sections above and below are unchanged. More context is in
    already seen and miss the arrival cue (the alarm count still arms). Recorded
    only; no code change claimed.
 
+## 1f. HL Road two-day real-branch readiness (2026-12-21)
+
+Use this when the team visits the real HL Road (Navrangpura) branch to place
+real orders and run delivery end to end. The full operator sequence, owner
+inputs, site test script and rollback are in
+`client-handover/HL_ROAD_LAUNCH_RUNBOOK.md`.
+
+Current verified state on `burgonomics-prod`:
+
+- **Petpooja data/bridge:** `branch_secrets/hl-road.petpoojaStoreId` is
+  `dzk8i3gy` (numeric alias `petpoojaRestId: 135148` retained for reverse
+  lookups); `branches/hl-road.phone` is set; 47/1,568 products are POS-mapped
+  under `restId: dzk8i3gy` with `petpoojaTaxInclusive:false`; the 56 legacy
+  `rest_navrangpura` products are excluded from the storefront menu scope.
+  `stores/str_001` + `admin_stores_private/str_001` resolve to
+  `hl-road`/`dzk8i3gy`; the HL Road free-delivery threshold is Rs.300. A live
+  menu sync on 2026-12-21 updated 47, deleted 0 and reported
+  `catalogueReady:true`; vendor callback traffic is present. Live keys and
+  production endpoints are configured. Still unverified: live `save_order`
+  persistence, physical KOT printout and real POS 86ing; `PETPOOJA_STOCK_PUSH_ENABLED=false`
+  and `VITE_PETPOOJA_ENABLED=false` (standby until `save_order` persistence is
+  confirmed).
+- **Still blocked:** live Razorpay keys (`RAZORPAY_KEY_ID`/`KEY_SECRET` empty;
+  customer publishable key absent), per-outlet FSSAI release fact, production
+  Borzo credentials/callback (`BORZO_ENABLED=false`), Shadowfax contract and
+  credentials (`SHADOWFAX_ENABLED=false`, `SHADOWFAX_CONTRACT_VERIFIED=false`),
+  the full functions rollout (production currently has only the Petpooja-only
+  `api`, so no scheduler jobs exist), and hosting/app redeploy with owner
+  `APPLE_TEAM_ID` + deploy credentials. Delivery checkout fails closed without
+  at least one live provider quote.
+- **Pin advisory:** the storefront pin and courier pickup pin differ by about
+  0.72 km; confirm the real shop GPS on `branches/hl-road.coordinates` on site
+  before a live rider booking.
+
+Run the read-only readiness gate before changing anything and again after the
+owner inputs land:
+
+```bash
+node scripts/release/hl-road-readiness.mjs --live
+node scripts/release/production-rollout.mjs --check
+```
+
 ## 2. Key inventory — where every credential comes from
 
 ### 2a. Server (`functions/.env` dotenv file — never `firebase functions:config`, never in client bundles)

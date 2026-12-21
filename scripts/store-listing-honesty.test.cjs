@@ -906,7 +906,7 @@ test("REGRESSION: the old unmarked 'final build' handover is rejected", () => {
 
 /**
  * W13-R7-F01: production deployment state rots. `PRODUCTION_HANDOFF.md` must
- * state the dated current state (2026-12-18: old Petpooja-only `api` deployed,
+ * state the dated current state (2026-12-21: old Petpooja-only `api` deployed,
  * full API not), and older docs may keep historical "not deployed" wording only
  * next to a superseded/dated marker.
  */
@@ -936,7 +936,7 @@ test("stale production-deploy claims are superseded-marked and the handoff state
     });
   }
   const handoff = read("PRODUCTION_HANDOFF.md");
-  assert.match(handoff, /Firebase Deploy & Rules \(current state, 2026-12-18\)/);
+  assert.match(handoff, /Firebase Deploy & Rules \(current state, 2026-12-21\)/);
   assert.match(handoff, /Petpooja-only `api` is deployed/);
   assert.match(handoff, /the full API is NOT deployed/);
 });
