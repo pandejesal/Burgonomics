@@ -22,6 +22,13 @@
 #      PETPOOJA_ENABLED=false.
 #   5. A `test` job (no secrets) runs the targeted env + workflow-contract
 #      suites first; the approval-gated deploy job `needs` it.
+#   6. Optional dispatch providers (Borzo / Shadowfax) are propagated from
+#      repository or `production` environment secrets+variables into
+#      functions/.env (names only are ever logged). An explicitly enabled
+#      provider must have its boot-required key + webhook secret (Shadowfax
+#      also: merchant client code and SHADOWFAX_CONTRACT_VERIFIED=true) or the
+#      deploy fails closed. A disabled/unset provider is written as an explicit
+#      *_ENABLED=false because the runtime defaults to enabled.
 #
 # Rules/storage hotfixes (deploy_scope=firestore|storage) do NOT require live
 # Razorpay keys or OTP_HMAC_SECRET: shipping a firestore.rules or storage.rules
@@ -195,11 +202,13 @@ jobs:
       # rules-only scope instead of silently skipping the profile.
       - name: Petpooja-only profile requires a functions deploy
         if: ${{ inputs.petpooja_only }}
+        env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
         run: |
           set -euo pipefail
-          case "${{ inputs.deploy_scope }}" in
+          case "${DEPLOY_SCOPE}" in
             functions|both) ;;
-            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${{ inputs.deploy_scope }}-only Petpooja-only deploy"; exit 1 ;;
+            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${DEPLOY_SCOPE}-only Petpooja-only deploy"; exit 1 ;;
           esac
 
       # A CI checkout has no functions/.env (gitignored); without this the
@@ -290,6 +299,50 @@ jobs:
             echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys + live URLs) — refusing a Petpooja-only profile with no bridge"
             exit 1
           fi
+          # Optional dispatch providers (Borzo / Shadowfax). The runtime treats a
+          # provider as ENABLED unless *_ENABLED is exactly "false", so this writer
+          # always emits an explicit flag: omitted credentials can never leave a
+          # provider implicitly enabled. An explicitly enabled provider must carry
+          # what boot and order placement read (API key + webhook secret; Shadowfax
+          # also needs the merchant client code and a verified contract) or the
+          # deploy is refused. petpooja_only is not special-cased: dispatch routes
+          # are 503 in that profile, so mirroring a supplied provider config is
+          # inert, while a provider that was never configured is never enabled.
+          borzo_enabled=false
+          case "$(printf '%s' "${BORZO_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true|1|yes|on) borzo_enabled=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::BORZO_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
+          shadowfax_enabled=false
+          case "$(printf '%s' "${SHADOWFAX_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true|1|yes|on) shadowfax_enabled=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::SHADOWFAX_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
+          if [ "$borzo_enabled" = "true" ]; then
+            missing_provider=""
+            for v in BORZO_API_KEY BORZO_WEBHOOK_SECRET; do
+              if [ -z "${!v:-}" ]; then missing_provider="${missing_provider} ${v}"; fi
+            done
+            if [ -n "$missing_provider" ]; then
+              echo "::error::Borzo is enabled but required secret(s) absent:${missing_provider} — set them in the production environment or set BORZO_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
+          if [ "$shadowfax_enabled" = "true" ]; then
+            missing_provider=""
+            for v in SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET; do
+              if [ -z "${!v:-}" ]; then missing_provider="${missing_provider} ${v}"; fi
+            done
+            if [ "$(printf '%s' "${SHADOWFAX_CONTRACT_VERIFIED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != "true" ]; then
+              missing_provider="${missing_provider} SHADOWFAX_CONTRACT_VERIFIED=true"
+            fi
+            if [ -n "$missing_provider" ]; then
+              echo "::error::Shadowfax is enabled but required value(s) absent:${missing_provider} — set them in the production environment or set SHADOWFAX_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
           {
             printf 'BURGONOMICS_ENV=production\n'
             printf 'FIREBASE_PROJECT_ID=burgonomics-prod\n'
@@ -320,6 +373,21 @@ jobs:
             fi
             if [ -n "${SLACK_DEV_WEBHOOK_URL:-}" ]; then printf 'SLACK_DEV_WEBHOOK_URL=%s\n' "$SLACK_DEV_WEBHOOK_URL"; fi
             if [ -n "${DISCORD_DEV_WEBHOOK_URL:-}" ]; then printf 'DISCORD_DEV_WEBHOOK_URL=%s\n' "$DISCORD_DEV_WEBHOOK_URL"; fi
+            printf 'BORZO_ENABLED=%s\n' "$borzo_enabled"
+            if [ "$borzo_enabled" = "true" ]; then
+              printf 'BORZO_API_KEY=%s\n' "$BORZO_API_KEY"
+              printf 'BORZO_WEBHOOK_SECRET=%s\n' "$BORZO_WEBHOOK_SECRET"
+              if [ -n "${BORZO_CUSTOMER_ID:-}" ]; then printf 'BORZO_CUSTOMER_ID=%s\n' "$BORZO_CUSTOMER_ID"; fi
+              if [ -n "${BORZO_BASE_URL:-}" ]; then printf 'BORZO_BASE_URL=%s\n' "$BORZO_BASE_URL"; fi
+            fi
+            printf 'SHADOWFAX_ENABLED=%s\n' "$shadowfax_enabled"
+            if [ "$shadowfax_enabled" = "true" ]; then
+              printf 'SHADOWFAX_API_KEY=%s\n' "$SHADOWFAX_API_KEY"
+              printf 'SHADOWFAX_CLIENT_CODE=%s\n' "$SHADOWFAX_CLIENT_CODE"
+              printf 'SHADOWFAX_WEBHOOK_SECRET=%s\n' "$SHADOWFAX_WEBHOOK_SECRET"
+              printf 'SHADOWFAX_CONTRACT_VERIFIED=true\n'
+              if [ -n "${SHADOWFAX_BASE_URL:-}" ]; then printf 'SHADOWFAX_BASE_URL=%s\n' "$SHADOWFAX_BASE_URL"; fi
+            fi
           } > functions/.env
           echo "functions/.env written (variable names only; values not printed)"
         env:
@@ -344,6 +412,19 @@ jobs:
           RAZORPAY_KEY_ID: ${{ secrets.RZP_LIVE_KEY_ID || secrets.RAZORPAY_KEY_ID }}
           RAZORPAY_KEY_SECRET: ${{ secrets.RZP_LIVE_KEY_SECRET || secrets.RAZORPAY_KEY_SECRET }}
           RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RZP_LIVE_WEBHOOK_SECRET || secrets.RAZORPAY_WEBHOOK_SECRET }}
+          # Optional dispatch providers. Flags/URLs/contract are configuration
+          # (vars); credentials are secrets. Names only are ever logged.
+          BORZO_ENABLED: ${{ vars.BORZO_ENABLED }}
+          BORZO_API_KEY: ${{ secrets.BORZO_API_KEY }}
+          BORZO_CUSTOMER_ID: ${{ secrets.BORZO_CUSTOMER_ID }}
+          BORZO_WEBHOOK_SECRET: ${{ secrets.BORZO_WEBHOOK_SECRET }}
+          BORZO_BASE_URL: ${{ vars.BORZO_BASE_URL }}
+          SHADOWFAX_ENABLED: ${{ vars.SHADOWFAX_ENABLED }}
+          SHADOWFAX_API_KEY: ${{ secrets.SHADOWFAX_API_KEY }}
+          SHADOWFAX_CLIENT_CODE: ${{ secrets.SHADOWFAX_CLIENT_CODE }}
+          SHADOWFAX_WEBHOOK_SECRET: ${{ secrets.SHADOWFAX_WEBHOOK_SECRET }}
+          SHADOWFAX_BASE_URL: ${{ vars.SHADOWFAX_BASE_URL }}
+          SHADOWFAX_CONTRACT_VERIFIED: ${{ vars.SHADOWFAX_CONTRACT_VERIFIED }}
 
       - name: Firestore composite-index preflight
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
@@ -356,7 +437,7 @@ jobs:
         run: |
           set -euo pipefail
           petpooja_functions="functions:api,functions:retryPetpoojaOrders,functions:retryPetpoojaOrderCancels,functions:alertPendingPetpoojaOrders,functions:restoreSoldOutItems"
-          case "${{ inputs.deploy_scope }}" in
+          case "${DEPLOY_SCOPE}" in
             functions)
               if [ "${PETPOOJA_ONLY_INPUT}" = "true" ]; then
                 firebase deploy --config firebase.json --project burgonomics-prod --only "$petpooja_functions"
@@ -373,9 +454,10 @@ jobs:
               else
                 firebase deploy --config firebase.json --project burgonomics-prod --only functions,firestore
               fi ;;
-            *) echo "::error::unknown deploy_scope '${{ inputs.deploy_scope }}'"; exit 1 ;;
+            *) echo "::error::unknown deploy_scope '${DEPLOY_SCOPE}'"; exit 1 ;;
           esac
         env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
           PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
 
       # W9-R7-F7: /api/health only proves something a functions deploy touched.

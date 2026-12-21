@@ -432,7 +432,7 @@ function runBodies(text) {
     // order, plus an optional trailing comment. The old exact-match on "|"/">"
     // treated `run: >-` (used by the deploy lanes) as a one-liner, so its body
     // was never scanned.
-    const blockScalar = /^[|>](?:[+-]\d?|\d[+-]?)(?:\s+#.*)?$/.test(inline);
+    const blockScalar = /^[|>](?:[+-]\d?|\d[+-]?)?(?:\s+#.*)?$/.test(inline);
     if (inline !== "" && !blockScalar) {
       bodies.push({ line: i + 1, text: match[2] });
       continue;
@@ -652,4 +652,227 @@ test("REGRESSION: the old either/or partner build rule fails the doc guard", () 
     "`https://asia-south1-burgonomics-prod.cloudfunctions.net`; " +
     "`VITE_FUNCTIONS_API_URL` is optional, but when set must use that host.";
   assert.deepEqual(partnerBuildRuleProblems("fixture.md", correct), []);
+});
+
+// --- deploy_scope env indirection + dispatch-provider propagation -----------
+
+/**
+ * Both deploy lanes used to paste `${{ inputs.deploy_scope }}` straight into
+ * shell bodies (`case "${{ inputs.deploy_scope }}" in`, and the error text).
+ * deploy_scope is a choice input, but the same shape applied to any input is a
+ * shell-injection sink on an approval-gated, secret-bearing runner. The fixed
+ * shape passes it through `DEPLOY_SCOPE` and quotes `"$DEPLOY_SCOPE"`.
+ */
+const DEPLOY_LANES = [
+  ["deploy-production.yml", CODE.deployProduction],
+  ["deploy-staging.yml", CODE.deployStaging],
+];
+
+function runBodyInputInterpolations(name, text) {
+  return runBodies(text)
+    .filter((body) => /\$\{\{\s*inputs\.[A-Za-z0-9_.]+\s*\}\}/.test(body.text))
+    .map((body) => `${name}: a run body (near stripped line ${body.line}) interpolates a workflow input`);
+}
+
+test("no workflow input is interpolated into a deploy-lane run script", () => {
+  const problems = DEPLOY_LANES.flatMap(([name, text]) => runBodyInputInterpolations(name, text));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an interpolated deploy_scope in a run body is rejected", () => {
+  const fixture = [
+    "      - name: Guard",
+    "        run: |",
+    '          case "${{ inputs.deploy_scope }}" in',
+  ].join("\n");
+  assert.equal(runBodyInputInterpolations("fixture.yml", fixture).length, 1);
+});
+
+function scopeIndirectionProblems(name, text) {
+  const problems = [];
+  for (const stepName of ["Petpooja-only profile requires a functions deploy", "Deploy ("]) {
+    const step = stepNamed(text, stepName);
+    if (!step) {
+      problems.push(`${name}: step missing: ${stepName}`);
+      continue;
+    }
+    if (!/DEPLOY_SCOPE:\s*\$\{\{\s*inputs\.deploy_scope\s*\}\}/.test(step)) {
+      problems.push(`${name}: ${stepName} must pass deploy_scope through a DEPLOY_SCOPE env var`);
+    }
+    if (!/case "\$\{DEPLOY_SCOPE\}" in/.test(step)) {
+      problems.push(`${name}: ${stepName} must case on the quoted "$DEPLOY_SCOPE"`);
+    }
+  }
+  const guard = stepNamed(text, "Petpooja-only profile requires a functions deploy") ?? "";
+  if (!/\$\{DEPLOY_SCOPE\}-only Petpooja-only deploy/.test(guard)) {
+    problems.push(`${name}: the Petpooja-only refusal must report ${"${DEPLOY_SCOPE}"} from the env var`);
+  }
+  const deploy = stepNamed(text, "Deploy (") ?? "";
+  if (!/unknown deploy_scope '\$\{DEPLOY_SCOPE\}'/.test(deploy)) {
+    problems.push(`${name}: the unknown-scope refusal must report ${"${DEPLOY_SCOPE}"} from the env var`);
+  }
+  return problems;
+}
+
+test("deploy_scope reaches deploy-lane scripts through DEPLOY_SCOPE, never interpolation", () => {
+  const problems = DEPLOY_LANES.flatMap(([name, text]) => scopeIndirectionProblems(name, text));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the old interpolated deploy_scope guard is rejected", () => {
+  const stale = [
+    "      - name: Petpooja-only profile requires a functions deploy",
+    "        run: |",
+    '          case "${{ inputs.deploy_scope }}" in',
+    '            *) echo "refusing a ${{ inputs.deploy_scope }}-only deploy"; exit 1 ;;',
+    "      - name: Deploy (fixture)",
+    "        run: |",
+    '          case "${{ inputs.deploy_scope }}" in',
+    '            *) echo "unknown deploy_scope \'${{ inputs.deploy_scope }}\'"; exit 1 ;;',
+  ].join("\n");
+  const problems = scopeIndirectionProblems("fixture.yml", stale);
+  assert.ok(problems.some((p) => /DEPLOY_SCOPE env var/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /quoted "\$DEPLOY_SCOPE"/.test(p)), problems.join("\n"));
+});
+
+/**
+ * The production writer is the only place a CI checkout gets functions/.env
+ * from, so it must carry the dispatch-provider configuration an operator has in
+ * the local production profile. Names come from functions/src/config/env.ts, so
+ * a new provider knob fails this contract until the workflow propagates it.
+ */
+const ENV_TS = fs.readFileSync(path.join(ROOT, "functions", "src", "config", "env.ts"), "utf8");
+const PROVIDER_ENV_NAMES = [
+  ...new Set(
+    [...ENV_TS.matchAll(/process\.env\.((?:BORZO|SHADOWFAX)_[A-Z0-9_]+)/g)]
+      .map((match) => match[1])
+      // Mock switches are banned in production and are never written.
+      .filter((name) => !name.startsWith("MOCK_")),
+  ),
+].sort();
+const PINNED_PROVIDER_ENV_NAMES = [
+  "BORZO_API_KEY",
+  "BORZO_BASE_URL",
+  "BORZO_CUSTOMER_ID",
+  "BORZO_ENABLED",
+  "BORZO_WEBHOOK_SECRET",
+  "SHADOWFAX_API_KEY",
+  "SHADOWFAX_BASE_URL",
+  "SHADOWFAX_CLIENT_CODE",
+  "SHADOWFAX_CONTRACT_VERIFIED",
+  "SHADOWFAX_ENABLED",
+  "SHADOWFAX_WEBHOOK_SECRET",
+];
+
+test("env.ts still reads the pinned Borzo/Shadowfax names", () => {
+  for (const name of PINNED_PROVIDER_ENV_NAMES) {
+    assert.ok(PROVIDER_ENV_NAMES.includes(name), `${name} is no longer read by env.ts; update the deploy contract`);
+  }
+});
+
+test("production propagates Borzo/Shadowfax config from secrets+variables with fail-closed gating", () => {
+  const writer = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(writer, "production env writer missing");
+
+  for (const name of PROVIDER_ENV_NAMES) {
+    assert.ok(writer.includes(name), `${name} (read by env.ts) is not propagated by the production writer`);
+  }
+
+  const envSection = writer.slice(writer.indexOf("\n        env:\n"));
+  assert.ok(envSection.startsWith("\n        env:\n"), "the writer env section is missing");
+  for (const name of PROVIDER_ENV_NAMES) {
+    const line = envSection
+      .split("\n")
+      .find((candidate) => new RegExp(`^\\s+${name}:`).test(candidate));
+    assert.ok(line, `${name} must be passed to the writer through env`);
+    assert.match(
+      line,
+      /\$\{\{\s*(?:secrets|vars)\./,
+      `${name} must come from a repository/environment secret or variable, never a literal`,
+    );
+  }
+
+  // Every propagated value is written to functions/.env.
+  for (const name of PROVIDER_ENV_NAMES) {
+    const written =
+      name === "SHADOWFAX_CONTRACT_VERIFIED"
+        ? writer.includes("printf 'SHADOWFAX_CONTRACT_VERIFIED=true\\n'")
+        : writer.includes(`printf '${name}=%s\\n'`);
+    assert.ok(written, `${name} is accepted but never written to functions/.env`);
+  }
+
+  // Normalized flags, boot-required values, and a hard refusal.
+  assert.match(writer, /true\|1\|yes\|on\) borzo_enabled=true/);
+  assert.match(writer, /true\|1\|yes\|on\) shadowfax_enabled=true/);
+  assert.match(writer, /for v in BORZO_API_KEY BORZO_WEBHOOK_SECRET; do/);
+  assert.match(writer, /for v in SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET; do/);
+  assert.match(writer, /SHADOWFAX_CONTRACT_VERIFIED=true/);
+  assert.match(writer, /::error::Borzo is enabled but required secret\(s\) absent/);
+  assert.match(writer, /::error::Shadowfax is enabled but required value\(s\) absent/);
+  assert.match(writer, /::error::Borzo is enabled[^\n]*\n\s+exit 1/);
+  assert.match(writer, /::error::Shadowfax is enabled[^\n]*\n\s+exit 1/);
+
+  // The runtime is enabled-unless-false, so the writer must always emit an
+  // explicit flag; omitting it would leave a provider implicitly enabled.
+  assert.ok(writer.includes(`printf 'BORZO_ENABLED=%s\\n' "$borzo_enabled"`), "BORZO_ENABLED must always be written");
+  assert.ok(writer.includes(`printf 'SHADOWFAX_ENABLED=%s\\n' "$shadowfax_enabled"`), "SHADOWFAX_ENABLED must always be written");
+});
+
+test("the Petpooja-only profile never force-enables a dispatch provider", () => {
+  const writer = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(writer, "production env writer missing");
+  const gateStart = writer.indexOf("borzo_enabled=false");
+  const writeStart = writer.indexOf("{\n            printf 'BURGONOMICS_ENV=production");
+  assert.ok(gateStart !== -1 && writeStart > gateStart, "provider gate must run before the .env write");
+  const gate = writer.slice(gateStart, writeStart);
+  assert.doesNotMatch(gate, /petpooja_only/, "provider enablement must depend on the provider flag, not the Petpooja-only profile");
+  assert.match(gate, /\[ "\$borzo_enabled" = "true" \]/);
+  assert.match(gate, /\[ "\$shadowfax_enabled" = "true" \]/);
+
+  // The Petpooja-only path itself is unchanged: it skips Razorpay/OTP and
+  // writes the profile marker.
+  assert.match(writer, /if \[ "\$petpooja_only" != "true" \]; then/);
+  assert.ok(writer.includes("printf 'PETPOOJA_ONLY=true\\n'"), "Petpooja-only marker missing");
+});
+
+function secretInterpolationProblems(name, text) {
+  return runBodies(text)
+    .filter((body) => /\$\{\{\s*secrets\./.test(body.text))
+    .map((body) => `${name}: a run body (near stripped line ${body.line}) interpolates a secret expression`);
+}
+
+test("no deploy-lane run script interpolates a secret expression", () => {
+  const problems = DEPLOY_LANES.flatMap(([name, text]) => secretInterpolationProblems(name, text));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a run body with a secret expression is rejected", () => {
+  const fixture = [
+    "      - name: Leak",
+    "        run: |",
+    '          echo "${{ secrets.RAZORPAY_KEY_SECRET }}"',
+  ].join("\n");
+  assert.equal(secretInterpolationProblems("fixture.yml", fixture).length, 1);
+});
+
+test("the production writer never logs a Borzo/Shadowfax credential value", () => {
+  const writer = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(writer, "production env writer missing");
+  const writeStart = writer.indexOf("{\n            printf 'BURGONOMICS_ENV=production");
+  const writeEnd = writer.indexOf("} > functions/.env");
+  assert.ok(writeStart !== -1 && writeEnd > writeStart, "the redirected .env write block is missing");
+  const writeBlock = writer.slice(writeStart, writeEnd);
+  const credentialExpansion = /\$(?:BORZO|SHADOWFAX)_(?:API_KEY|WEBHOOK_SECRET|CLIENT_CODE|CUSTOMER_ID)\b/;
+  const problems = [];
+  for (const line of writer.split("\n")) {
+    if (!credentialExpansion.test(line)) continue;
+    if (/^\s+[A-Z0-9_]+:\s*\$\{\{/.test(line)) continue; // env binding, not a log
+    if (/^\s+echo\b/.test(line)) problems.push(`a log line expands a provider credential: ${line.trim().slice(0, 120)}`);
+    if (!writeBlock.includes(line)) problems.push(`a credential expansion sits outside the redirected .env write: ${line.trim().slice(0, 120)}`);
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.ok(
+    writer.includes("functions/.env written (variable names only; values not printed)"),
+    "the writer must state that only variable names are logged",
+  );
 });

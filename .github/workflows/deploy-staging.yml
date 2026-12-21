@@ -144,11 +144,13 @@ jobs:
       # the guard is always reachable (mirrors deploy-production.yml).
       - name: Petpooja-only profile requires a functions deploy
         if: ${{ inputs.petpooja_only }}
+        env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
         run: |
           set -euo pipefail
-          case "${{ inputs.deploy_scope }}" in
+          case "${DEPLOY_SCOPE}" in
             functions|both) ;;
-            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${{ inputs.deploy_scope }}-only Petpooja-only deploy"; exit 1 ;;
+            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${DEPLOY_SCOPE}-only Petpooja-only deploy"; exit 1 ;;
           esac
 
       # Fail before deploy when a boot-required secret is absent, then write
@@ -307,7 +309,7 @@ jobs:
         run: |
           set -euo pipefail
           petpooja_functions="functions:api,functions:retryPetpoojaOrders,functions:retryPetpoojaOrderCancels,functions:alertPendingPetpoojaOrders,functions:restoreSoldOutItems"
-          case "${{ inputs.deploy_scope }}" in
+          case "${DEPLOY_SCOPE}" in
             functions)
               if [ "${PETPOOJA_ONLY_INPUT}" = "true" ]; then
                 firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only "$petpooja_functions"
@@ -324,9 +326,10 @@ jobs:
               else
                 firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions,firestore
               fi ;;
-            *) echo "::error::unknown deploy_scope '${{ inputs.deploy_scope }}'"; exit 1 ;;
+            *) echo "::error::unknown deploy_scope '${DEPLOY_SCOPE}'"; exit 1 ;;
           esac
         env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
           PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
 
       # W9-R7-F7: same scoping as production — /api/health is functions
