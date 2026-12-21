@@ -223,17 +223,6 @@ jobs:
           PLAY_APP_SIGNING_CERT_SHA256: ${{ secrets.PLAY_APP_SIGNING_CERT_SHA256 }}
         run: node scripts/generate-assetlinks.mjs --check --require-release-cert
 
-      - name: Decode release keystore
-        run: |
-          set -euo pipefail
-          keystore_path="$GITHUB_WORKSPACE/${{ matrix.path }}/android/release.keystore"
-          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
-          test -s "$keystore_path"
-          echo "RELEASE_STORE_FILE=$keystore_path" >> "$GITHUB_ENV"
-          echo "keystore decoded (${{ matrix.app }}); values not printed"
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-
       # A dev-box gradle.properties may pin org.gradle.java.home to a Windows JDK
       # path that does not exist on the ubuntu runner. Never delete the pin
       # silently: a sed neutralizer hides a pin that reappears and the build then
@@ -337,6 +326,21 @@ jobs:
         if: ${{ matrix.app == 'customer' }}
         run: npm run test:budget:mobile
         working-directory: ${{ matrix.path }}
+
+      # Decode the signing keystore ONLY after all app-repo code has run
+      # (install, tests, Vite build, cap sync, budgets). A checked-out app
+      # commit or compromised dependency must never be able to read the
+      # keystore. Nothing earlier needs RELEASE_STORE_FILE.
+      - name: Decode release keystore (immediately before signing)
+        run: |
+          set -euo pipefail
+          keystore_path="$GITHUB_WORKSPACE/${{ matrix.path }}/android/release.keystore"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+          test -s "$keystore_path"
+          echo "RELEASE_STORE_FILE=$keystore_path" >> "$GITHUB_ENV"
+          echo "keystore decoded (${{ matrix.app }}); values not printed"
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
 
       - name: bundleRelease (signed with the decoded release keystore)
         run: |

@@ -155,6 +155,27 @@ test("root AAB lane gates the customer mobile boot budget after build, before si
   }
 });
 
+test("root AAB lane decodes the signing keystore only after all app-repo code has run", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const decodeAt = yml.indexOf("Decode release keystore");
+  assert.ok(decodeAt !== -1, "keystore decode step missing");
+  for (const marker of [
+    "Install app dependencies",
+    "Bump release version",
+    "Prepare native production configuration",
+    "Build web bundle and sync into Android",
+    "Set Android WebView origin to the production host",
+    "Release gate -- partner boot budget",
+    "Release gate -- customer mobile boot budget",
+  ]) {
+    const at = yml.indexOf(marker);
+    assert.ok(at !== -1, `${marker} step missing`);
+    assert.ok(at < decodeAt, `${marker} must run before the keystore is decoded`);
+  }
+  const gradleAt = yml.indexOf("./gradlew bundleRelease");
+  assert.ok(decodeAt < gradleAt, "keystore must be decoded before bundleRelease");
+});
+
 test("root AAB lane keeps the partner boot-budget gate", () => {
   const yml = read(".github/workflows/android-release-aab.yml");
   const problems = releaseGateProblems(yml, {

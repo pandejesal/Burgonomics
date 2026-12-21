@@ -57,6 +57,17 @@ function stepBlocks(text) {
   return blocks;
 }
 
+test("deploy writers reject newline/carriage-return secret values before writing functions/.env", () => {
+  for (const [name, writer] of [
+    ["deploy-production.yml", stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets")],
+    ["deploy-staging.yml", stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env")],
+  ]) {
+    assert.ok(writer, `${name}: functions/.env writer missing`);
+    assert.match(writer, /contains a newline or carriage return/, `${name}: newline refusal missing`);
+    assert.match(writer, /case "\$\{!v:-\}" in/, `${name}: env value inspection loop missing`);
+  }
+});
+
 test("hosting lane gates both published bundles on the boot budget before deploy", () => {
   const blocks = stepBlocks(CODE.deployHosting);
   const stepIndex = (fragment) =>
@@ -340,6 +351,16 @@ test("the post-deploy health probe runs only for functions/both scopes", () => {
       `${name}: the rules-scope note must follow the deploy`,
     );
   }
+});
+
+test("production full functions deploys verify the store surface beyond /health", () => {
+  const probe = stepNamed(CODE.deployProduction, "Post-deploy store surface check");
+  assert.ok(probe, "store-surface probe step missing");
+  assert.match(probe, /production-rollout\.mjs --verify-store-surface/);
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(probe)?.[1] ?? "";
+  assert.match(condition, /!inputs\.petpooja_only/);
+  assert.match(condition, FUNCTIONS_SCOPE);
+  assert.doesNotMatch(probe, /petpooja_only\s*==\s*true/);
 });
 
 test("REGRESSION: an unconditional post-deploy health probe is rejected", () => {

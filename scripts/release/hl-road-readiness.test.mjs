@@ -1169,6 +1169,30 @@ test("deployed runtime fails closed when no courier is enabled and configured", 
   )["live.deployed_function.courier"];
   assert.equal(testHost.status, "BLOCK");
   assert.match(testHost.detail, /host class non_live/);
+
+  // Porter with no API key/webhook secret is NOT an available courier, and a
+  // fully configured Porter is.
+  const porterNoKeys = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({ ...env, PORTER_ENABLED: "true" }),
+    ),
+  )["live.deployed_function.courier"];
+  assert.equal(porterNoKeys.status, "BLOCK");
+  assert.match(porterNoKeys.detail, /porter enabled=true/);
+  assert.match(porterNoKeys.detail, /api key present=false/);
+
+  const porterReady = deployedCheckById(
+    evaluateDeployedFunctionReadiness(
+      deployedFullSnapshot({
+        ...env,
+        PORTER_ENABLED: "true",
+        PORTER_API_KEY: "present-porter-key",
+        PORTER_WEBHOOK_SECRET: "present-porter-hook",
+      }),
+    ),
+  )["live.deployed_function.courier"];
+  assert.equal(porterReady.status, "PASS");
+  assert.match(porterReady.detail, /porter/);
 });
 
 test("deployed courier flags mirror the runtime's exact \"false\" comparison", () => {

@@ -223,7 +223,11 @@ export const OTP_HMAC_MIN_LENGTH = 32;
 
 /** Problems for a non-empty OTP secret; an absent value is gated by the caller. */
 export function otpSecretProblems(label, value) {
-  const secret = String(value ?? "").trim();
+  const raw = String(value ?? "");
+  if (/[\r\n]/.test(raw)) {
+    return [`${label} must not contain newline or carriage-return characters`];
+  }
+  const secret = raw.trim();
   if (!secret) return [];
   const problems = [];
   if (secret.length < OTP_HMAC_MIN_LENGTH) {
@@ -1104,6 +1108,7 @@ async function main() {
   const checkLegalOnly = args.includes("--check-legal");
   const checkOtp = args.includes("--check-otp");
   const checkProviderHosts = args.includes("--check-provider-hosts");
+  const verifySurfaceOnly = args.includes("--verify-store-surface");
   const confirmIndex = args.indexOf("--confirm");
   const confirm = confirmIndex >= 0 ? args[confirmIndex + 1] : "";
 
@@ -1136,10 +1141,18 @@ async function main() {
     return;
   }
 
+  // Post-deploy CI probe: prove the full API store surface is live (not the
+  // Petpooja-only profile whose /health would still answer 200). Read-only.
+  if (verifySurfaceOnly) {
+    await verifyStoreSurface();
+    console.log("production store surface OK (menu-scope restId + checkout-config branchId/acceptsOnline)");
+    return;
+  }
+
   if (!checkOnly && confirm !== PRODUCTION_PROJECT) {
     console.error("Usage: node scripts/release/production-rollout.mjs --check");
     console.error("   or: node scripts/release/production-rollout.mjs --confirm burgonomics-prod");
-    console.error("   CI gates: --check-legal | --check-otp | --check-provider-hosts");
+    console.error("   CI gates: --check-legal | --check-otp | --check-provider-hosts | --verify-store-surface");
     process.exit(2);
   }
 
@@ -1199,7 +1212,10 @@ async function main() {
   );
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+// Same main-module guard shape as release/hl-road-readiness.mjs: comparing
+// resolved paths breaks under symlinks/case differences on Windows, which
+// would silently skip main() and exit 0 without checking anything.
+const isMain = process.argv[1]?.endsWith("production-rollout.mjs") ?? false;
 if (isMain) {
   main().catch((error) => {
     console.error(`::error::ROLLOUT FAILED: ${error?.message ?? String(error)}`);

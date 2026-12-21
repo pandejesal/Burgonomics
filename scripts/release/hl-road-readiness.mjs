@@ -1177,12 +1177,14 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
   ) {
     available.push("shadowfax");
   }
-  if (porter.enabled) available.push("porter");
+  if (porter.enabled && porter.apiKeyPresent && porter.webhookSecretPresent) {
+    available.push("porter");
+  }
   const courierDetail =
     `borzo enabled=${borzo.enabled}, api key present=${borzo.apiKeyPresent}, base url present=${borzo.baseUrlPresent}` +
     `${borzo.baseUrlPresent ? ` (host class ${borzo.baseUrlHostClass})` : ""}, webhook secret present=${borzo.webhookSecretPresent}; ` +
     `shadowfax enabled=${shadowfax.enabled}, api key present=${shadowfax.apiKeyPresent}, client code present=${shadowfax.clientCodePresent}, contract verified=${shadowfax.contractVerified}, webhook secret present=${shadowfax.webhookSecretPresent}; ` +
-    `porter enabled=${porter.enabled}`;
+    `porter enabled=${porter.enabled}, api key present=${porter.apiKeyPresent}, webhook secret present=${porter.webhookSecretPresent}`;
   if (described.petpoojaOnly) {
     checks.push(
       makeCheck(

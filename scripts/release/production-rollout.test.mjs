@@ -245,6 +245,10 @@ test("REGRESSION: OTP_HMAC_SECRET must be 32+ chars and not a placeholder", () =
   assert.deepEqual(otpSecretProblems("OTP", ""), []);
   assert.match(otpSecretProblems("OTP", "short-secret")[0], /too short/);
   assert.match(otpSecretProblems("OTP", `${"x".repeat(32)}placeholder`)[0], /placeholder/);
+  assert.match(
+    otpSecretProblems("OTP", `${"x".repeat(32)}\nBRANCH_SECRETS_STRICT=false`)[0],
+    /newline|carriage-return/,
+  );
   assert.match(otpSecretProblems("OTP", "mock-0123456789abcdef0123456789abcdef")[0], /placeholder/);
 });
 

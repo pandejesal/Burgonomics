@@ -163,6 +163,19 @@ jobs:
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
+          # Refuse multiline secret values before writing dotenv (a newline
+          # would inject extra assignments into functions/.env).
+          for v in OTP_HMAC_SECRET RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET \
+            PETPOOJA_ENABLED PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET \
+            PETPOOJA_WEBHOOK_TOKENS PETPOOJA_STOCK_PUSH_ENABLED PETPOOJA_REQUIRE_REPLAY_HEADERS \
+            PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_STOCK_URL PETPOOJA_CANCEL_URL PETPOOJA_CALLBACK_URL \
+            SLACK_DEV_WEBHOOK_URL DISCORD_DEV_WEBHOOK_URL; do
+            case "${!v:-}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::$v contains a newline or carriage return - refusing to write functions/.env"
+                exit 1 ;;
+            esac
+          done
           petpooja_only=false
           case "${PETPOOJA_ONLY_INPUT:-false}" in
             true) petpooja_only=true ;;

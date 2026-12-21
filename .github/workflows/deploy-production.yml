@@ -235,6 +235,23 @@ jobs:
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
+          # GitHub secrets are arbitrary strings; a newline/CR in one would
+          # inject extra dotenv assignments into functions/.env (e.g. override
+          # BRANCH_SECRETS_STRICT or add reserved keys). Refuse before writing.
+          for v in OTP_HMAC_SECRET RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET \
+            "PETPOOJA_ENABLED" PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET \
+            PETPOOJA_WEBHOOK_TOKENS PETPOOJA_STOCK_PUSH_ENABLED PETPOOJA_REQUIRE_REPLAY_HEADERS \
+            PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_STOCK_URL PETPOOJA_CANCEL_URL PETPOOJA_CALLBACK_URL \
+            SLACK_DEV_WEBHOOK_URL DISCORD_DEV_WEBHOOK_URL \
+            BORZO_ENABLED BORZO_API_KEY BORZO_CUSTOMER_ID BORZO_WEBHOOK_SECRET BORZO_BASE_URL \
+            SHADOWFAX_ENABLED SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET \
+            SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED; do
+            case "${!v:-}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::$v contains a newline or carriage return - refusing to write functions/.env"
+                exit 1 ;;
+            esac
+          done
           petpooja_only=false
           case "${PETPOOJA_ONLY_INPUT:-false}" in
             true) petpooja_only=true ;;
@@ -489,6 +506,13 @@ jobs:
             https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
           echo
           echo "health check OK"
+
+      # A healthy /health proves nothing about the full API: the Petpooja-only
+      # profile answers /health 200 while menu-scope/checkout-config return 503.
+      # The full profile must also serve the HL Road store surface.
+      - name: Post-deploy store surface check (full functions profile only)
+        if: ${{ !inputs.petpooja_only && (inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both') }}
+        run: node scripts/release/production-rollout.mjs --verify-store-surface
 
       # A rules-only deploy has no HTTP surface to probe: the evidence is the
       # release name firebase prints for the ruleset it activated. Record it in
