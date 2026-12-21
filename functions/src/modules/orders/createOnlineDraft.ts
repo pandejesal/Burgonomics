@@ -35,6 +35,7 @@ import {
 import { branchConfigFromDoc } from "./createCashOrder";
 import { planShortCodeReservation } from "./shortCode";
 import { whatsappConsentFields } from "../notifications/whatsappConsent";
+import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 
 /**
  * Server-owned online order draft. The client sends only catalogue selections
@@ -453,7 +454,10 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
       const existing = await tx.get(orderRef);
       if (existing.exists) {
         const order = existing.data() || {};
-        if (order.customerId !== actorUid && order.userId !== actorUid) {
+        // Canonical ownership (same rule as customerCancel): `customerId`
+        // owns, `userId` is only a legacy fallback while `customerId` is
+        // ABSENT. A stale alias must never reach the draft replay below.
+        if (!isOrderOwnedByCanonicalUid(order, actorUid)) {
           throw new OnlineDraftError(403, "ORDER_NOT_OWNED", "This order belongs to a different account.");
         }
         if (order.onlineDraft?.attemptId !== input.attemptId || !hashMatches(order.checkoutFingerprint) || !order.onlineDraftReceipt) {

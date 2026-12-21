@@ -202,6 +202,30 @@ describe("server online draft creation", () => {
       .toHaveBeenCalledWith(201);
   });
 
+  it("refuses a stale legacy userId alias that disagrees with the canonical customerId", async () => {
+    expect((await create()).status).toHaveBeenCalledWith(201);
+    h.docs.set(`orders/${ORDER}`, { ...h.docs.get(`orders/${ORDER}`), userId: OTHER });
+    // OTHER has no attempt record, so this replay reaches the order branch.
+    const status = vi.fn().mockReturnThis();
+    const json = vi.fn();
+    await handleCreateOnlineDraft(
+      { user: { uid: OTHER }, body: request() } as any,
+      { status, json } as any,
+    );
+    expect(status).toHaveBeenCalledWith(403);
+    expect(json.mock.calls[0][0]).toMatchObject({ code: "ORDER_NOT_OWNED" });
+  });
+
+  it("still replays the canonical owner's draft from the order when the attempt record is gone", async () => {
+    expect((await create()).status).toHaveBeenCalledWith(201);
+    for (const key of [...h.docs.keys()]) {
+      if (key.startsWith("online_checkout_attempts/")) h.docs.delete(key);
+    }
+    const replay = await create();
+    expect(replay.status).toHaveBeenCalledWith(200);
+    expect(replay.json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: true });
+  });
+
   it("replaces an unpayable delivery draft using the refreshed quote and refuses its predecessor", async () => {
     // Two burgers: a delivery basket must clear the Rs 149 delivery minimum (C6).
     const original = request({ orderType: "delivery", addressId: "addr_1", deliveryQuoteId: "quote_stale_123",

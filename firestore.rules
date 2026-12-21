@@ -342,6 +342,11 @@ service cloud.firestore {
         'kotPrinted', 'kotPrintedAt', 'kotPushedAt', 'dispatchProvider', 'dispatchOrderId',
         'dispatchClaimedAt', 'dispatchError', 'dispatchAttempts', 'dispatchGeneration',
         'dispatchPendingCorrelation', 'dispatchReleasedBindings', 'dispatchQuote',
+        // Dispatch-cancel intent/outcome is server-written (dispatch.router,
+        // dispatch.cancelPending, shadowfax.reconcile). A client must not clear
+        // a pending provider cancel or silence the staff alert.
+        'dispatchPendingCancel', 'dispatchProviderCancel', 'dispatchCancelPending',
+        'dispatchCancelAlert',
         'porterDispatchStatus', 'porterDispatchClaimedAt', 'needsRebook', 'rebookTrigger',
         'borzoOrderId', 'shadowfaxOrderId', 'porterOrderId',
         // Basket identity and fulfillment are immutable after create: flipping

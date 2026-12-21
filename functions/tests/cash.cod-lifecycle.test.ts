@@ -648,6 +648,31 @@ describe("idempotency and ownership", () => {
     });
   });
 
+  it("refuses a stale legacy userId alias that disagrees with the canonical customerId", async () => {
+    await createCashOrder(CUSTOMER, baseInput());
+    h.docs.set(`orders/${ORDER}`, { ...h.docs.get(`orders/${ORDER}`), userId: "customer_b" });
+    await expect(createCashOrder("customer_b", baseInput())).rejects.toMatchObject({
+      statusCode: 403,
+      code: "ORDER_NOT_OWNED",
+    });
+    // The canonical owner is not locked out by the stale alias.
+    await expect(createCashOrder(CUSTOMER, baseInput())).resolves.toMatchObject({
+      orderId: ORDER,
+      replayed: true,
+    });
+  });
+
+  it("keeps the userId fallback for a legacy order with no customerId", async () => {
+    await createCashOrder(CUSTOMER, baseInput());
+    const legacy = { ...h.docs.get(`orders/${ORDER}`) };
+    delete legacy.customerId;
+    h.docs.set(`orders/${ORDER}`, legacy);
+    await expect(createCashOrder(CUSTOMER, baseInput())).resolves.toMatchObject({
+      orderId: ORDER,
+      replayed: true,
+    });
+  });
+
   it("requires an authenticated caller", async () => {
     await expect(createCashOrder("", baseInput())).rejects.toBeInstanceOf(CashOrderError);
     await expect(createCashOrder("", baseInput())).rejects.toMatchObject({ statusCode: 401 });

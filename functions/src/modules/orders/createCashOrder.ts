@@ -40,6 +40,7 @@ import {
   reserveCouponInTx,
 } from "../coupons/couponAuthority";
 import { posSyncQueueFields } from "../payments/posSyncQueue";
+import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 
 /**
  * COD / pay-at-counter order creation (owner decision 2026-11-20: cash on
@@ -335,7 +336,10 @@ export async function createCashOrder(
       const orderSnap = await tx.get(orderRef);
       if (orderSnap.exists) {
         const existing = orderSnap.data() || {};
-        if (existing.customerId !== actorUid && existing.userId !== actorUid) {
+        // Canonical ownership: `customerId` owns, `userId` is only a legacy
+        // fallback while `customerId` is ABSENT. The old OR let a stale alias
+        // act on another account's order.
+        if (!isOrderOwnedByCanonicalUid(existing, actorUid)) {
           throw new CashOrderError(403, "ORDER_NOT_OWNED", "This order belongs to a different account.");
         }
         if (existing.cashRequestHash !== requestHash) {
