@@ -348,8 +348,9 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   number masked); authorized domains include the production customer/partner
   hosts and `burgonomics.web.app`, not localhost.
 - **Android release origin (2026-12-21):** the production Android release lanes
-  run `scripts/apply-android-origin.mjs` after `cap sync android` (customer
-  only) to set the packaged `server.hostname = "burgonomics.web.app"` while
+  run `burgonomics-foundation-core/scripts/apply-android-origin.mjs` after
+  `cap sync android` (customer only; run with the customer app as cwd) to set
+  the packaged `server.hostname = "burgonomics.web.app"` while
   assets stay local; remote `server.url` mode is refused. Physical-device
   verification is still outstanding (test number + one real SMS,
   `location.origin`, app links, offline assets, Razorpay; one-time storage scope
@@ -371,8 +372,12 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
   21/21 backend query shapes answer. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root `main` `1f5c16c`
-  (code through `bd6d5df`), customer `d829e05`, partner `64e9a5c`. Stock
+- **Code fixes landed (repo only until deployed):** root code `f117179`
+  (this docs snapshot follows on root `main`), customer `39c969e`, partner
+  `abe48bc`. Dispatch webhook production hardening (2026-12-22): Shadowfax
+  static shared-header refused in declared production (raw-body HMAC required);
+  pending-correlation promotion requires exact provider + token match;
+  dispatchBook stamps the attempted provider before POST. Earlier fixes: stock
   field fail-closed/dedup, KOT prep time + reprice totals/receipt, Petpooja
   replay IST pin, legacy delivery-OTP eligibility, canonical ownership,
   refund-cancel obligation, counter-UPI settlement corrections, server-owned

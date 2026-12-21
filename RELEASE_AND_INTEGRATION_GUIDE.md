@@ -113,7 +113,11 @@ launch. Active providers are Borzo and Shadowfax.
 - **Shadowfax** (`functions/src/modules/dispatch/providers/shadowfax.adapter.ts`):
   contract-gated by `SHADOWFAX_CONTRACT_VERIFIED`; also
   `SHADOWFAX_ENABLED`, `SHADOWFAX_API_KEY`, `SHADOWFAX_CLIENT_CODE`,
-  `SHADOWFAX_WEBHOOK_SECRET`, `SHADOWFAX_BASE_URL`.
+  `SHADOWFAX_WEBHOOK_SECRET`, `SHADOWFAX_BASE_URL`. Declared production
+  requires raw-body HMAC-SHA256 verification; the static shared-header
+  compatibility form is accepted only outside declared production and is
+  refused in production (do not enable Shadowfax there on a static-header-only
+  contract).
 - **In-house riders**: `POST /orders/manualDispatch` exists for branches that
   actually have them. The current pilot has none; use Borzo/Shadowfax.
 
@@ -127,7 +131,7 @@ launch. Active providers are Borzo and Shadowfax.
 
 ### Prerequisites
 1. **Apple Developer Account** enrolled at [developer.apple.com](https://developer.apple.com).
-2. **Xcode 16+** installed on macOS.
+2. **Xcode 26+ (iOS SDK 26+)** installed on macOS.
 3. Place `GoogleService-Info.plist` in:
    - `burgonomics-foundation-core/ios/App/App/GoogleService-Info.plist`
    - `burgonomics-partner/ios/App/App/GoogleService-Info.plist`
@@ -287,8 +291,10 @@ PETPOOJA_STOCK_PUSH_ENABLED=false
 # PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook
 
 # Delivery providers (Live / Production) - a provider with an empty key is simply excluded.
-# NOT written by deploy-production.yml: these live in functions/.env.burgonomics-prod
-# and ship through scripts/release/production-rollout.mjs (the full-launch path).
+# deploy-production.yml also propagates Borzo/Shadowfax from repository or
+# production-environment secrets/variables (fail-closed, live-host validated);
+# the complete dispatch profile still ships through
+# scripts/release/production-rollout.mjs with functions/.env.burgonomics-prod.
 BORZO_ENABLED=true
 BORZO_API_KEY=xxxxxxxxxxxxxxxx
 BORZO_CUSTOMER_ID=xxxxxxxxxxxxxxxx

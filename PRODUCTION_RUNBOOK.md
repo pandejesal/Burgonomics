@@ -260,9 +260,12 @@ Short addendum; sections above and below are unchanged. More context is in
    branch owner can each call a real staff route.
 2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` stays `false`
    until one live payload per status has been captured AND the timestamp field
-   actually used by `eventTimestampMs` is confirmed. A mapped state change with
-   no recognized timestamp is parked for review, not applied. Do not set the
-   flag without that evidence; keys alone never enable it.
+   actually used by `eventTimestampMs` is confirmed AND production callback
+   signing is agreed. Declared production accepts only raw-body HMAC-SHA256,
+   not a static shared header, so do not enable Shadowfax in production on a
+   static-header-only contract. A mapped state change with no recognized
+   timestamp is parked for review, not applied. Do not set the flag without
+   that evidence; keys alone never enable it.
 3. **Emulator schedules.** A fresh clone has no `functions/.env`; the new
    scheduler guard (`assertScheduledRuntime`) fails closed on an unset
    `BURGONOMICS_ENV`. For local emulator runs set it explicitly, from the repo

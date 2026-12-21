@@ -191,7 +191,7 @@ Follow this strict sequential order. Do not skip steps.
 - **Android Debug Bridge (ADB)**: Version 37.0.0 installed at `%LOCALAPPDATA%/Android/Sdk/platform-tools/adb.exe`, but no physical device is currently attached/authorized.
 - **Porter Retirement**: Porter is completely retired. `config.porter.enabled` in `functions/src/config/env.ts` defaults to `false`. It requires exact string `"true"` to enable full dispatch. There is no history-only mode; direct quotes/bookings return `409 PORTER_RETIRED`.
 - **Dispatch Topology**: Active 3PL providers are Borzo and Shadowfax, plus restaurant-selected in-house delivery via `POST /orders/manualDispatch` (`dispatchType: "manual_branch_terminal"`, `deliveryStatus: "dispatched"`).
-- **In-House Delivery vs Takeaway**: Restaurant-selected in-house delivery is handled by restaurant staff riders; it is NEVER customer pickup / takeaway. The Partner UI in-house control is currently disabled in code (`burgonomics-partner/src/pages/DeliveryQueuePage.tsx` hard-codes `const INHOUSE_RIDERS_ENABLED = false`), so `POST /orders/manualDispatch` is the only path until an owner decision and a code change enable it.
+- **In-House Delivery vs Takeaway**: Restaurant-selected in-house delivery is handled by restaurant staff riders; it is NEVER customer pickup / takeaway. The Partner UI in-house control is gated by `VITE_INHOUSE_RIDERS_ENABLED` (default false); `burgonomics-partner/src/pages/DeliveryQueuePage.tsx:155` reads `appConfig.featureFlags.inHouseRidersEnabled`, parsed in `burgonomics-partner/src/core/config/env.ts:125`. Until enabled by configuration, `POST /orders/manualDispatch` is the only path.
 
 ---
 
@@ -205,7 +205,7 @@ Follow this strict sequential order. Do not skip steps.
   `references/firestore_schema.md`).
 - **Untested Physical Accessibility**: Lane 03 menu/a11y improvements have only been verified in headless Vitest; physical screen reader and device touch sweeps remain unperformed.
 - **Petpooja Cloud Storage Outage**: S3 bucket error reported in prior integration logs remains unexplained by vendor; 0/5 past webhook cases had confirmed fulfillment.
-- **Shadowfax Commercial Contract**: Signature scheme, webhook verification header, and declared value zero policy remain unconfirmed.
+- **Shadowfax Commercial Contract**: Signature scheme, webhook verification header, and declared value zero policy remain unconfirmed. Repo hardening (2026-12-22) refuses the static shared-header form in declared production; live production use requires raw-body HMAC-SHA256 (or a future per-booking token contract) and must stay disabled on a static-header-only contract.
 - **Zero Live Dispatch Bookings**: No real-world 3PL courier has been booked. Borzo production credentials are configured and a read-only quote was verified 2026-12-21, but no booking was created and the dispatch routes remain blocked by the Petpooja-only deploy.
 - **Zero Live Money Movement**: No real currency has moved through Razorpay gateway or Route transfers.
 
@@ -215,10 +215,10 @@ Follow this strict sequential order. Do not skip steps.
 
 Commands must be executed from clean working trees or isolated worktrees.
 
-### Current HEAD state (2026-12-21 evening)
+### Current HEAD state (2026-12-22)
 
-- Root HEAD `1f5c16c` (docs; latest code `bd6d5df`), customer `d829e05`, partner `64e9a5c`. This supersedes the earlier 2026-12-21 snapshot (root `6f1b813`, customer `b2345ac8`, partner `1d3bdae`).
-- Root `npm test` at `bd6d5df`: 609 guard tests pass locally. Root CI (Root guards + Functions CI) was green at `1f5c16c` and Web E2E green at `bd6d5df`; partner CI was green at `64e9a5c`; customer CI and iOS Build were green at `d829e05`.
+- Current reviewed code HEADs: root `f117179` (this docs snapshot is committed immediately afterward on root `main`), customer `39c969e`, partner `abe48bc`. This supersedes the earlier 2026-12-21 snapshot (root `1f5c16c` / code `bd6d5df`, customer `d829e05`, partner `64e9a5c`).
+- Root `npm test`: 614 guard tests pass locally (2026-12-22). Root CI (Root guards + Functions CI) was green at `b2d7372`; Functions CI is re-running the full suite at `f117179` (the final tree adds dispatch production-auth/correlation tests). Partner CI succeeded at `abe48bc`; customer CI and iOS Build succeeded at `39c969e`.
 - Partner CI and the Secret history scan succeeded on `7466ff7`; partner CI succeeded on `1d3bdae`; customer CI succeeded on `b2345ac8` (historical).
 - The commit-pinned counts below are historical gate evidence: re-run the commands at the current HEAD instead of treating them as today's totals.
 

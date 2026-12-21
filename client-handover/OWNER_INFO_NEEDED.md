@@ -235,7 +235,10 @@ HL Road (Navrangpura): ___ | other live outlets: ___
     `SHADOWFAX_ENABLED=true`, `SHADOWFAX_API_KEY`,
     `SHADOWFAX_CLIENT_CODE`, `SHADOWFAX_WEBHOOK_SECRET` and only afterward
     `SHADOWFAX_CONTRACT_VERIFIED=true` (human confirmation; keys alone are not
-    enough). Register
+    enough). **Production requires raw-body HMAC-SHA256 verification** with
+    `SHADOWFAX_WEBHOOK_SECRET`; a static shared callback header is refused in
+    production, so do not enable Shadowfax there on a static-header-only
+    contract. Register
     `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`.
     Shadowfax stays fail-closed excluded until then.
   - **Delivery checkout requires at least one live provider quote**; if no

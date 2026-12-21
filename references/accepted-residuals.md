@@ -343,7 +343,10 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   email referencing ticket #VJSF-1005282); the vendor has only
   auto-acknowledged, with no human reply, contract or credentials. Stays
   fail-closed (`SHADOWFAX_ENABLED=false`,
-  `SHADOWFAX_CONTRACT_VERIFIED=false`).
+  `SHADOWFAX_CONTRACT_VERIFIED=false`). Production callback auth was hardened
+  2026-12-22: the static shared-header form is refused in declared production,
+  so enabling Shadowfax live also requires vendor confirmation that callbacks
+  sign the raw body with HMAC-SHA256 (or a future per-booking token contract).
 - **Razorpay:** account in Test Mode, onboarding 10% complete, blocked at the
   Business PAN upload after the GST REG-06 certificate PDF was rejected by the
   OCR; the actual firm PAN card image/PDF is required (no substitute document
@@ -425,7 +428,7 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 ## 26. Android production origin needs physical-device verification (Open 2026-12-21)
 
 - **Severity:** Release verification gap (Android auth)
-- **Impact:** `scripts/apply-android-origin.mjs` sets the packaged WebView origin
+- **Impact:** `burgonomics-foundation-core/scripts/apply-android-origin.mjs` sets the packaged WebView origin
   to `burgonomics.web.app` in the Customer release lanes (assets stay local;
   remote `server.url` is refused), addressing the reCAPTCHA `https://localhost`
   rejection. No physical-device run has verified it; iOS AASA/Team ID and the

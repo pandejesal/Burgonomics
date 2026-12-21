@@ -124,15 +124,16 @@ Built against the public **Hyperlocal Marketplace** doc
       (the keys your team shares at onboarding; staging or live)
 - [ ] `SHADOWFAX_CLIENT_CODE` — the merchant/client code your team assigns us;
       required in the place-order body (`client_code`) on `POST /api/v2/orders/`
-- [ ] `SHADOWFAX_WEBHOOK_SECRET` — shared secret for our callback endpoint.
-      Shadowfax callbacks have **no native HMAC**, so please ask the team to
-      configure a **custom callback header** (e.g. `x-shadowfax-signature:
-      <shared-secret>`) with this exact value; we verify it fail-closed. The
-      static `x-shadowfax-signature` value is accepted only when `SHADOWFAX_CONTRACT_VERIFIED=true`
-      and the production webhook secret is configured; otherwise the header is
-      ignored and the webhook denies (401). HMAC-SHA256 over the raw body is the
-      primary check. Share the value through a password-manager share, never in
-      email or chat.
+- [ ] `SHADOWFAX_WEBHOOK_SECRET` - shared signing secret for our callback
+      endpoint. Please ask the team to sign **each raw request body** with
+      HMAC-SHA256 using this secret and send the hex/base64 digest in
+      `x-shadowfax-signature` (or tell us your native signing scheme). This is
+      required for production: the static shared-header form (sending the raw
+      secret as `x-shadowfax-signature`) is accepted only in non-production
+      rehearsal when `SHADOWFAX_CONTRACT_VERIFIED=true` and is refused in
+      declared production, so one leaked header cannot forge callbacks. Empty
+      or missing secret denies (401). Share the value through a password-manager
+      share, never in email or chat.
 - [ ] Webhook URL registered with the Shadowfax team (production; the
       `…-7faa8` host is the staging twin for rehearsal only):
   - `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
