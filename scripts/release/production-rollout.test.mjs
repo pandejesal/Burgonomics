@@ -230,11 +230,77 @@ test("REGRESSION: a courier base URL on a test/staging host fails the preflight"
     ["BORZO_BASE_URL", "https://robotapitest-in.borzodelivery.com", "robot-in.borzodelivery.com"],
     ["SHADOWFAX_BASE_URL", "https://hlbackend.staging.shadowfax.in", "api.shadowfax.in"],
     ["BORZO_BASE_URL", "http://robot-in.borzodelivery.com", "https"],
+    ["SHADOWFAX_BASE_URL", "https://user:pass@api.shadowfax.in", "userinfo"],
+    ["SHADOWFAX_BASE_URL", "https://api.shadowfax.in/v2", "bare https origin"],
+    ["SHADOWFAX_BASE_URL", "https://api.shadowfax.in/?x=1", "query string or fragment"],
+    ["SHADOWFAX_BASE_URL", "https://api.shadowfax.in/#frag", "query string or fragment"],
+    ["BORZO_BASE_URL", "https://robot-in.borzodelivery.com/not-the-api", "/api/business/<version>"],
   ]) {
     const problems = providerBaseUrlProblems("fixture", { [name]: value });
-    assert.equal(problems.length, 1, `${name}=${value}: ${problems.join("\n")}`);
-    assert.ok(problems[0].includes(name));
-    assert.ok(problems[0].includes(expectedHost), problems[0]);
+    assert.ok(problems.length >= 1, `${name}=${value} must fail`);
+    assert.ok(problems.some((problem) => problem.includes(name)), `${name}=${value}: ${problems.join("\n")}`);
+    assert.ok(problems.some((problem) => problem.includes(expectedHost)), `${name}=${value}: ${problems.join("\n")}`);
+  }
+});
+
+test("REGRESSION: enabled keyed dispatch providers must carry webhook secrets and production Shadowfax gates", () => {
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) =>
+      `${text}\nBORZO_ENABLED=true\nBORZO_API_KEY=unit-key\nBORZO_WEBHOOK_SECRET=\nSHADOWFAX_ENABLED=true\nSHADOWFAX_API_KEY=unit-sfx\nSHADOWFAX_CLIENT_CODE=\nSHADOWFAX_WEBHOOK_SECRET=\nSHADOWFAX_CONTRACT_VERIFIED=false\nSHADOWFAX_HMAC_CONFIRMED=false\n`,
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    const joined = result.problems.join("\n");
+    assert.match(joined, /BORZO_WEBHOOK_SECRET is missing/);
+    assert.match(joined, /SHADOWFAX_WEBHOOK_SECRET is missing/);
+    assert.match(joined, /SHADOWFAX_CLIENT_CODE is missing/);
+    assert.match(joined, /SHADOWFAX_CONTRACT_VERIFIED must be true/);
+    assert.match(joined, /SHADOWFAX_HMAC_CONFIRMED must be true/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const complete = makeValidFixture();
+  try {
+    rewriteServerEnv(complete, (text) =>
+      `${text}\nBORZO_ENABLED=true\nBORZO_API_KEY=unit-key\nBORZO_WEBHOOK_SECRET=unit-secret\nSHADOWFAX_ENABLED=true\nSHADOWFAX_API_KEY=unit-sfx\nSHADOWFAX_CLIENT_CODE=unit-code\nSHADOWFAX_WEBHOOK_SECRET=unit-secret\nSHADOWFAX_CONTRACT_VERIFIED=true\nSHADOWFAX_HMAC_CONFIRMED=true\n`,
+    );
+    const result = auditProductionRollout(complete);
+    assert.deepEqual(result.problems, [], result.problems.join("\n"));
+  } finally {
+    rmSync(complete, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: PETPOOJA_WEBHOOK_TOKENS and PETPOOJA_CALLBACK_URL fail closed when malformed", () => {
+  for (const [line, expected] of [
+    ["PETPOOJA_WEBHOOK_TOKENS=not-json", /PETPOOJA_WEBHOOK_TOKENS/],
+    ["PETPOOJA_WEBHOOK_TOKENS=[]", /PETPOOJA_WEBHOOK_TOKENS/],
+    ['PETPOOJA_WEBHOOK_TOKENS={"dzk8i3gy":""}', /PETPOOJA_WEBHOOK_TOKENS/],
+    ["PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/petpooja/webhook", /PETPOOJA_CALLBACK_URL/],
+    ["PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook?x=1", /PETPOOJA_CALLBACK_URL/],
+  ]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => `${text}\n${line}\n`);
+      const result = auditProductionRollout(root);
+      assert.equal(result.ok, false, line);
+      assert.ok(result.problems.some((p) => expected.test(p)), `${line}: ${result.problems.join("\n")}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  const okRoot = makeValidFixture();
+  try {
+    rewriteServerEnv(
+      okRoot,
+      (text) =>
+        `${text}\nPETPOOJA_WEBHOOK_TOKENS={"dzk8i3gy":"unit-token"}\nPETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook\n`,
+    );
+    assert.deepEqual(auditProductionRollout(okRoot).problems, []);
+  } finally {
+    rmSync(okRoot, { recursive: true, force: true });
   }
 });
 

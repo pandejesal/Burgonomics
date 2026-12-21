@@ -315,6 +315,11 @@ export function evaluateCourierEnv(env) {
     if ((env.SHADOWFAX_CONTRACT_VERIFIED ?? "").trim() !== "true") {
       shadowfax.reasons.push("SHADOWFAX_CONTRACT_VERIFIED is not true");
     }
+    if ((env.SHADOWFAX_HMAC_CONFIRMED ?? "").trim() !== "true") {
+      shadowfax.reasons.push(
+        "SHADOWFAX_HMAC_CONFIRMED is not true (declared production refuses static callback headers; raw-body HMAC must be confirmed)",
+      );
+    }
     if (nonEmpty(env.SHADOWFAX_BASE_URL)) {
       const host = validCourierBase(env.SHADOWFAX_BASE_URL);
       if (!host) {
@@ -1077,6 +1082,7 @@ export function describeDeployedFunctionEnvironment(environment = {}, secretName
         SHADOWFAX_STAGING_HOST,
       );
       descriptor.contractVerified = deployedEnvValue(environment, "SHADOWFAX_CONTRACT_VERIFIED") === "true";
+      descriptor.hmacConfirmed = deployedEnvValue(environment, "SHADOWFAX_HMAC_CONFIRMED") === "true";
     }
     return descriptor;
   };
@@ -1145,6 +1151,33 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
           `deployed functions: ${names.join(", ")} (${names.length}); ${schedulerText} - ${inventoryProblems.join("; ")}`,
         ),
   );
+
+  // VPC egress is required for fixed public egress (Petpooja/Borzo
+  // whitelisting): firebase-tools ignores functions[].vpcConnector in
+  // firebase.json for 2nd-gen, so the deployed serviceConfig must prove it.
+  // Only evaluated when the snapshot carries the vpc fields (the live reader
+  // always does; older fixture snapshots predate them).
+  if (functions.some((fn) => Object.prototype.hasOwnProperty.call(fn || {}, "vpcConnector"))) {
+    const connector = String(api.vpcConnector || "");
+    const egress = String(api.vpcConnectorEgressSettings || "");
+    const vpcOk =
+      /\/connectors\/burgonomics-conn$/.test(connector) && egress === "ALL_TRAFFIC";
+    checks.push(
+      vpcOk
+        ? makeCheck(
+            "live.deployed_function.vpc",
+            "Deployed runtime",
+            "PASS",
+            "api runs with VPC connector burgonomics-conn and ALL_TRAFFIC egress",
+          )
+        : makeCheck(
+            "live.deployed_function.vpc",
+            "Deployed runtime",
+            "BLOCK",
+            `api VPC connector/egress is not burgonomics-conn + ALL_TRAFFIC (connector ${connector ? "present but mismatched" : "missing"}, egress ${egress || "missing"}) - fixed egress ${"34.180.60.7"} and provider whitelisting are not proven`,
+          ),
+    );
+  }
 
   const described = describeDeployedFunctionEnvironment(api.environment, api.secretEnvironmentNames);
 
@@ -1240,6 +1273,7 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
     shadowfax.apiKeyPresent &&
     shadowfax.clientCodePresent &&
     shadowfax.contractVerified &&
+    shadowfax.hmacConfirmed &&
     shadowfax.webhookSecretPresent &&
     ["absent", "live"].includes(shadowfax.baseUrlHostClass)
   ) {
@@ -1251,7 +1285,7 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
   const courierDetail =
     `borzo enabled=${borzo.enabled}, api key present=${borzo.apiKeyPresent}, base url present=${borzo.baseUrlPresent}` +
     `${borzo.baseUrlPresent ? ` (host class ${borzo.baseUrlHostClass})` : ""}, webhook secret present=${borzo.webhookSecretPresent}; ` +
-    `shadowfax enabled=${shadowfax.enabled}, api key present=${shadowfax.apiKeyPresent}, client code present=${shadowfax.clientCodePresent}, contract verified=${shadowfax.contractVerified}, webhook secret present=${shadowfax.webhookSecretPresent}; ` +
+    `shadowfax enabled=${shadowfax.enabled}, api key present=${shadowfax.apiKeyPresent}, client code present=${shadowfax.clientCodePresent}, contract verified=${shadowfax.contractVerified}, hmac confirmed=${shadowfax.hmacConfirmed}, webhook secret present=${shadowfax.webhookSecretPresent}; ` +
     `porter enabled=${porter.enabled}, api key present=${porter.apiKeyPresent}, webhook secret present=${porter.webhookSecretPresent}`;
   if (described.petpoojaOnly) {
     checks.push(
@@ -1523,6 +1557,11 @@ export async function readDeployedFunctionSnapshot(
         secretEnvironmentNames: (serviceConfig.secretEnvironmentVariables || [])
           .map((entry) => String(entry?.key || ""))
           .filter(Boolean),
+        vpcConnector: typeof serviceConfig.vpcConnector === "string" ? serviceConfig.vpcConnector : "",
+        vpcConnectorEgressSettings:
+          typeof serviceConfig.vpcConnectorEgressSettings === "string"
+            ? serviceConfig.vpcConnectorEgressSettings
+            : "",
       });
     }
     pageToken = json.nextPageToken || "";

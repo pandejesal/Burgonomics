@@ -47,6 +47,7 @@ function validServerEnv(extra = []) {
     "SHADOWFAX_CLIENT_CODE=shadowfax-client-code",
     "SHADOWFAX_WEBHOOK_SECRET=shadowfax-live-webhook-value",
     "SHADOWFAX_CONTRACT_VERIFIED=true",
+    "SHADOWFAX_HMAC_CONFIRMED=true",
     "MOCK_PAYMENT_GATEWAY=false",
     ...extra,
   ].join("\n");
@@ -313,12 +314,24 @@ test("courier evaluator accepts explicit live hosts and Borzo's documented versi
     SHADOWFAX_CLIENT_CODE: "real-code",
     SHADOWFAX_WEBHOOK_SECRET: "real-secret",
     SHADOWFAX_CONTRACT_VERIFIED: "true",
+    SHADOWFAX_HMAC_CONFIRMED: "true",
     SHADOWFAX_BASE_URL: "https://api.shadowfax.in",
   });
   assert.equal(result.borzo.ready, true);
   assert.equal(result.borzo.host, "robot-in.borzodelivery.com");
   assert.equal(result.shadowfax.ready, true);
   assert.equal(result.shadowfax.host, "api.shadowfax.in");
+
+  const missingHmac = evaluateCourierEnv({
+    SHADOWFAX_ENABLED: "true",
+    SHADOWFAX_API_KEY: "real-token",
+    SHADOWFAX_CLIENT_CODE: "real-code",
+    SHADOWFAX_WEBHOOK_SECRET: "real-secret",
+    SHADOWFAX_CONTRACT_VERIFIED: "true",
+    SHADOWFAX_HMAC_CONFIRMED: "false",
+  });
+  assert.equal(missingHmac.shadowfax.ready, false);
+  assert.ok(missingHmac.shadowfax.reasons.some((r) => /SHADOWFAX_HMAC_CONFIRMED/.test(r)));
 });
 
 test("courier enabled flags mirror the runtime's exact \"false\" comparison", () => {
@@ -1289,6 +1302,30 @@ test("deployed runtime blocks a missing OTP signing secret", () => {
   assert.equal(passed.status, "PASS");
 });
 
+test("deployed runtime checks VPC connector/egress when the snapshot carries vpc fields", () => {
+  const withVpc = (connector, egress) => {
+    const snapshot = deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV);
+    snapshot.functions = snapshot.functions.map((fn) => ({
+      ...fn,
+      vpcConnector: fn.name === "api" ? connector : "",
+      vpcConnectorEgressSettings: fn.name === "api" ? egress : "",
+    }));
+    return evaluateDeployedFunctionReadiness(snapshot);
+  };
+  const pass = deployedCheckById(
+    withVpc("projects/burgonomics-prod/locations/asia-south1/connectors/burgonomics-conn", "ALL_TRAFFIC"),
+  )["live.deployed_function.vpc"];
+  assert.equal(pass.status, "PASS");
+  const missing = deployedCheckById(withVpc("", ""))["live.deployed_function.vpc"];
+  assert.equal(missing.status, "BLOCK");
+  assert.match(missing.detail, /connector missing/);
+  const wrongEgress = deployedCheckById(
+    withVpc("projects/burgonomics-prod/locations/asia-south1/connectors/burgonomics-conn", "PRIVATE_RANGES_ONLY"),
+  )["live.deployed_function.vpc"];
+  assert.equal(wrongEgress.status, "BLOCK");
+  assert.match(wrongEgress.detail, /ALL_TRAFFIC/);
+});
+
 test("deployed runtime inventory blocks api-only, zero/unreadable scheduler and a non-ACTIVE api", () => {
   const inventory = (snapshot) => deployedCheckById(evaluateDeployedFunctionReadiness(snapshot))["live.deployed_function.inventory"];
 
@@ -1336,6 +1373,8 @@ test("deployed runtime descriptors and formatted checks never carry an env value
     SHADOWFAX_API_KEY: "do-not-print-shadowfax-token",
     SHADOWFAX_CLIENT_CODE: "do-not-print-shadowfax-client",
     SHADOWFAX_WEBHOOK_SECRET: "do-not-print-shadowfax-hook",
+    SHADOWFAX_CONTRACT_VERIFIED: "true",
+    SHADOWFAX_HMAC_CONFIRMED: "true",
     OTP_HMAC_SECRET: "do-not-print-otp-secret",
   };
   const described = describeDeployedFunctionEnvironment(secrets);
@@ -1352,7 +1391,11 @@ test("deployed runtime descriptors and formatted checks never carry an env value
   // Generic provider flags ("true"/"false") are legitimately rendered as
   // classes; every actual value - keys, secrets, ids, URLs - must not be.
   const sensitive = Object.entries(secrets).filter(
-    ([name]) => name !== "PETPOOJA_ONLY" && !name.endsWith("_ENABLED"),
+    ([name]) =>
+      name !== "PETPOOJA_ONLY" &&
+      !name.endsWith("_ENABLED") &&
+      !name.endsWith("_VERIFIED") &&
+      !name.endsWith("_CONFIRMED"),
   );
   for (const [name, secret] of sensitive) {
     assert.equal(rendered.includes(secret), false, `${name} value leaked into output`);

@@ -213,6 +213,22 @@ export function providerBaseUrlProblems(label, env) {
       problems.push(
         `${label} ${name} points at ${url.hostname}; production must use the live courier host ${liveHost} (test/staging hosts book test or wrong riders)`,
       );
+    } else {
+      // Runtime base-URL guards refuse credentials, query/fragment markers
+      // (including bare ?/#) and non-root paths (Borzo allows only its
+      // /api/business/<version> prefix). Mirror them here so a misconfigured
+      // base fails the preflight instead of 503ing every provider call later.
+      const path = url.pathname.replace(/\/+$/, "");
+      const borzoPathOk = path === "" || /^\/api\/business\/[\d.]+$/.test(path);
+      if (url.username || url.password) {
+        problems.push(`${label} ${name} must not contain userinfo`);
+      } else if (url.search || url.hash || /[?#]/.test(raw)) {
+        problems.push(`${label} ${name} must not contain a query string or fragment`);
+      } else if (name === "SHADOWFAX_BASE_URL" && path !== "") {
+        problems.push(`${label} ${name} must be the bare https origin (no path)`);
+      } else if (name === "BORZO_BASE_URL" && !borzoPathOk) {
+        problems.push(`${label} ${name} path must be empty or /api/business/<version>`);
+      }
     }
   }
   return problems;
@@ -332,6 +348,90 @@ function checkServerEnv(problems, env) {
   }
 
   problems.push(...providerBaseUrlProblems("functions/.env.burgonomics-prod", env));
+
+  // Provider callback contracts (functions/src/config/env.ts
+  // DISPATCH_WEBHOOK_SECRETS + shadowfaxAdapter.isEligible): an enabled,
+  // keyed provider must carry its webhook secret or the deployed revision
+  // refuses boot; Shadowfax additionally needs the merchant client code plus
+  // the contract + production HMAC confirmations (static shared-header
+  // callbacks are refused in declared production).
+  const borzoEnabled = env.BORZO_ENABLED !== "false";
+  if (borzoEnabled && (env.BORZO_API_KEY ?? "").trim()) {
+    if (!(env.BORZO_WEBHOOK_SECRET ?? "").trim()) {
+      problems.push(
+        "functions/.env.burgonomics-prod BORZO_ENABLED is on with BORZO_API_KEY set but BORZO_WEBHOOK_SECRET is missing (keyed provider boot refuses without its callback secret)",
+      );
+    }
+  }
+  const shadowfaxEnabled = env.SHADOWFAX_ENABLED !== "false";
+  if (shadowfaxEnabled && (env.SHADOWFAX_API_KEY ?? "").trim()) {
+    for (const [name, label] of [
+      ["SHADOWFAX_WEBHOOK_SECRET", "callback secret is missing (keyed provider boot refuses without it)"],
+      ["SHADOWFAX_CLIENT_CODE", "merchant client code is missing"],
+    ]) {
+      if (!(env[name] ?? "").trim()) {
+        problems.push(`functions/.env.burgonomics-prod ${name} is missing: ${label}`);
+      }
+    }
+    if ((env.SHADOWFAX_CONTRACT_VERIFIED ?? "") !== "true") {
+      problems.push(
+        "functions/.env.burgonomics-prod SHADOWFAX_CONTRACT_VERIFIED must be true before enabling keyed Shadowfax",
+      );
+    }
+    if ((env.SHADOWFAX_HMAC_CONFIRMED ?? "") !== "true") {
+      problems.push(
+        "functions/.env.burgonomics-prod SHADOWFAX_HMAC_CONFIRMED must be true before enabling Shadowfax in production: the static shared-header callback fallback is refused in production, so raw-body HMAC-SHA256 must be confirmed",
+      );
+    }
+  }
+
+  // env.ts parsePetpoojaWebhookTokens: a malformed map makes the auth gate
+  // deny every Petpooja callback (401) instead of falling back to the global
+  // token. Validate the shape here without ever printing values.
+  const rawWebhookTokens = (env.PETPOOJA_WEBHOOK_TOKENS ?? "").trim();
+  if (rawWebhookTokens) {
+    try {
+      const parsed = JSON.parse(rawWebhookTokens);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("not an object");
+      }
+      for (const [restId, token] of Object.entries(parsed)) {
+        if (!restId.trim() || typeof token !== "string" || !token.trim()) {
+          throw new Error("empty outlet id or token");
+        }
+      }
+    } catch {
+      problems.push(
+        "functions/.env.burgonomics-prod PETPOOJA_WEBHOOK_TOKENS is not a valid JSON object of non-empty restID -> token entries (malformed map denies every callback)",
+      );
+    }
+  }
+
+  // PETPOOJA_CALLBACK_URL, when set, must be the production webhook itself;
+  // a stale staging/wrong path makes Petpooja deliver callbacks elsewhere.
+  const callbackUrl = (env.PETPOOJA_CALLBACK_URL ?? "").trim();
+  if (callbackUrl) {
+    let callbackOk = false;
+    try {
+      const parsed = new URL(callbackUrl);
+      callbackOk =
+        parsed.protocol === "https:" &&
+        parsed.hostname === "asia-south1-burgonomics-prod.cloudfunctions.net" &&
+        parsed.pathname === "/api/petpooja/webhook" &&
+        !parsed.username &&
+        !parsed.password &&
+        !parsed.search &&
+        !parsed.hash &&
+        !/[?#]/.test(callbackUrl);
+    } catch {
+      callbackOk = false;
+    }
+    if (!callbackOk) {
+      problems.push(
+        "functions/.env.burgonomics-prod PETPOOJA_CALLBACK_URL must be https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook",
+      );
+    }
+  }
 
   // functions/src/config/env.ts enables the outbound stock push only on the
   // EXACT string "true" (`process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true"`,

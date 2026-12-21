@@ -97,12 +97,20 @@ credentials — no secret values belong here.
    (a) seed via Admin SDK/console before deploy; (b) deploy with
    `ALLOW_LEGACY_CLAIM_ADMIN=true`, call `POST /auth/assignRole` for the first
    brand owner, then redeploy with that flag unset. Verify a brand owner and a
-   branch owner can each call a real staff route after seeding.
-2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` remains `false`
-   until one live payload per status is captured and the timestamp field used by
-   `eventTimestampMs` is confirmed. A mapped state change with no recognized
-   timestamp is parked for review, not applied. Do not set the flag without
-   that evidence (credentials alone never enable it).
+   branch owner can each call a real staff route after seeding. Note:
+   `deploy-production.yml` does not propagate `ALLOW_LEGACY_CLAIM_ADMIN`, so the
+   legacy-claim bootstrap path must run through the local
+   `node scripts/release/production-rollout.mjs --confirm burgonomics-prod`
+   profile (temporarily add `ALLOW_LEGACY_CLAIM_ADMIN=true` to
+   `functions/.env.burgonomics-prod`, then remove and redeploy), or seed the
+   first `admins/{uid}` row via Admin SDK/console before deploying through CI.
+2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` and
+   `SHADOWFAX_HMAC_CONFIRMED` remain `false` until one live payload per status
+   is captured, the timestamp field used by `eventTimestampMs` is confirmed,
+   and raw-body HMAC-SHA256 callback signing is agreed (declared production
+   refuses the static shared-header fallback). A mapped state change with no
+   recognized timestamp is parked for review, not applied. Do not set the flags
+   without that evidence (credentials alone never enable it).
 3. **Emulator schedules.** A fresh clone has no `functions/.env`, so the new
    scheduler guard fails closed. Set `BURGONOMICS_ENV=dev` for local emulator
    runs; from the repo root, PowerShell one-liner:
@@ -435,7 +443,7 @@ are in the coordinated rollout above. Register/confirm these after the deploy
 - Borzo: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
   (cabinet callback URL + token set 2026-12-21; Borzo confirmed 2026-12-21 that both order and delivery callbacks are enabled and no IP whitelist is needed; still contract-gated for the final dispatch rollout)
 - Shadowfax: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
-  (contract-gated: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first)
+  (contract-gated: requires `SHADOWFAX_CONTRACT_VERIFIED`, `SHADOWFAX_HMAC_CONFIRMED` for raw-body HMAC-SHA256 production callbacks, and vendor confirmation first)
 
 ## Blocking: frontend production build
 

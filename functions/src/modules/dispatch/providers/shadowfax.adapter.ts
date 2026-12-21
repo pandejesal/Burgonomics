@@ -442,10 +442,14 @@ export const shadowfaxAdapter: ProviderAdapter = {
         !!config.shadowfax.clientCode &&
         config.shadowfax.contractVerified &&
         // F2 runtime half (Borzo parity): a declared-production process must
-        // not book through a keyed Shadowfax whose callback secret is empty —
+        // not book through a keyed Shadowfax whose callback secret is empty -
         // the booked rider's status could never be verified or the order
-        // closed. Boot fails closed; this covers post-boot config mutation.
-        (!isDeclaredProduction() || !!(config.shadowfax.webhookSecret || "").trim())) ||
+        // closed. Declared production ALSO requires the explicit HMAC
+        // confirmation because the static shared-header fallback is refused
+        // there. Boot fails closed; these cover post-boot config mutation.
+        (!isDeclaredProduction() ||
+          (!!(config.shadowfax.webhookSecret || "").trim() &&
+            config.shadowfax.hmacConfirmed))) ||
         config.mock.shadowfaxDispatch)
     );
     // A garbage SHADOWFAX_BASE_URL is DELIBERATELY not an exclusion here: the

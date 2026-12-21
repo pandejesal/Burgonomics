@@ -172,7 +172,10 @@ BORZO_API_KEY, BORZO_CUSTOMER_ID?, BORZO_BASE_URL (default https://robot-in.borz
 BORZO_WEBHOOK_SECRET (Personal-cabinet Callback Secret Key), MOCK_BORZO_DISPATCH
 SHADOWFAX_API_KEY, SHADOWFAX_CLIENT_CODE, SHADOWFAX_BASE_URL (default https://api.shadowfax.in),
 SHADOWFAX_WEBHOOK_SECRET, SHADOWFAX_CONTRACT_VERIFIED (human-set `"true"` only after the
-  native contract is confirmed — keys alone must not enable live traffic), MOCK_SHADOWFAX_DISPATCH
+  native contract is confirmed - keys alone must not enable live traffic),
+SHADOWFAX_HMAC_CONFIRMED (production only, human-set `"true"` after confirming raw-body
+  HMAC-SHA256 callback signing; declared production refuses static shared headers),
+MOCK_SHADOWFAX_DISPATCH
 DISPATCH_QUOTE_TIMEOUT_MS (default 6000), DISPATCH_FARE_CONFIRM_DELTA_INR (default 20)
 PORTER_ENABLED=false (retired 2026-10-22; `"true"` re-arms FULL dispatch including
   new-order fan-out, paid book and rebook — NOT a history-only switch;

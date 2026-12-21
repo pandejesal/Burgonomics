@@ -277,7 +277,7 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   the vendor's published role mailboxes. The vendor has only
   auto-acknowledged; no human reply, contract, token, client_code or callback
   secret exists; `SHADOWFAX_ENABLED=false` and
-  `SHADOWFAX_CONTRACT_VERIFIED=false` remain.
+  `SHADOWFAX_CONTRACT_VERIFIED=false` and `SHADOWFAX_HMAC_CONFIRMED=false` remain. Production requires raw-body HMAC-SHA256 callback confirmation before Shadowfax can be enabled there.
 - **Razorpay:** the existing account is in Test Mode with onboarding 10%
   complete; the website `https://burgonomics.web.app`, channels
   (Website/Android App/iOS App) and business type (Registered / Partnership)

@@ -5,9 +5,11 @@
 > **Petpooja-only `api` IS deployed**; the **full API is NOT**. The full-launch
 > path is `scripts/release/production-rollout.mjs` with
 > `functions/.env.burgonomics-prod` (see `PRODUCTION_LAUNCH_INPUTS.md`). The
-> `deploy-production.yml` lane is Petpooja/rules-scoped and does not propagate
-> Borzo/Shadowfax env. Keep the commands below as historical reference, not as
-> the current rollout.
+> `deploy-production.yml` lane now also propagates Borzo/Shadowfax env
+> (fail-closed, live-host gated, including Shadowfax's production HMAC
+> confirmation), but the full rollout still ships through
+> `production-rollout.mjs`. Keep the commands below as historical reference,
+> not as the current rollout.
 
 ## Problem Statement
 Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`** is the production project this spec deploys Functions into, and **`burgonomics-7faa8`** is the staging/rehearsal twin (the `.firebaserc` default and the project the test customer build points at). Firestore is deployed and working on both (the delivery app reads/writes orders, menus and users), but at the time of writing **Cloud Functions were NOT deployed to `burgonomics-prod`** (its endpoints returned 404 across all regions). That is historical: today the old Petpooja-only `api` is deployed and the full API is not (see the banner above). Every command below names `--project burgonomics-prod` and `--config firebase.json` explicitly so a staging default can never receive a production deploy.

@@ -1452,5 +1452,33 @@ describe("Porter tracking links are sanitized like every other writer (W22-R6-01
       expect(doc.riderTrackingUrl).toBe("https://tracking.porter.in/track/2");
       expect(doc.delivery?.trackingUrl).toBe("https://tracking.porter.in/track/2");
     });
+
+    it("clears the 8-minute accept-overdue marker when a driver is allocated", async () => {
+      const orderId = "ord_wh_accept_overdue_clear";
+      const porterOrderId = "PRTR-WH-ACCEPT-CLEAR";
+      savedDocs[`orders/${orderId}`] = {
+        ...bookingOrder(orderId),
+        status: "ready",
+        porterOrderId,
+        dispatchProvider: "porter",
+        deliveryStatus: "dispatched",
+        dispatchAcceptOverdue: true,
+        dispatchAcceptOverdueAtMs: 12345,
+        dispatchAcceptOverdueProvider: "porter",
+      };
+      const payload = {
+        event: "DRIVER_ALLOCATED",
+        order_id: porterOrderId,
+        request_id: `REQ-${orderId}`,
+        driver_details: { name: "Rider Accepted", phone: "+91 90000 00000" },
+      };
+      const raw = JSON.stringify(payload);
+      await handlePorterWebhook(raw, porterSig(raw), payload);
+      const doc = savedDocs[`orders/${orderId}`];
+      expect(doc.riderName).toBe("Rider Accepted");
+      expect(doc.dispatchAcceptOverdue).toBe(false);
+      expect(doc.dispatchAcceptOverdueAtMs).toBeNull();
+      expect(doc.dispatchAcceptOverdueProvider).toBeNull();
+    });
   });
 });

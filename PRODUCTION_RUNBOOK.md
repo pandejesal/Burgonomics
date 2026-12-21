@@ -257,15 +257,23 @@ Short addendum; sections above and below are unchanged. More context is in
    console BEFORE deploying; (b) deploy with `ALLOW_LEGACY_CLAIM_ADMIN=true`,
    call `POST /auth/assignRole` for the first brand owner, then redeploy with
    `ALLOW_LEGACY_CLAIM_ADMIN` unset. After seeding, verify a brand owner AND a
-   branch owner can each call a real staff route.
-2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` stays `false`
-   until one live payload per status has been captured AND the timestamp field
-   actually used by `eventTimestampMs` is confirmed AND production callback
-   signing is agreed. Declared production accepts only raw-body HMAC-SHA256,
-   not a static shared header, so do not enable Shadowfax in production on a
-   static-header-only contract. A mapped state change with no recognized
-   timestamp is parked for review, not applied. Do not set the flag without
-   that evidence; keys alone never enable it.
+   branch owner can each call a real staff route. Note: `deploy-production.yml`
+   does not propagate `ALLOW_LEGACY_CLAIM_ADMIN`, so the legacy-claim bootstrap
+   path must run through the local
+   `node scripts/release/production-rollout.mjs --confirm burgonomics-prod`
+   profile (temporarily add `ALLOW_LEGACY_CLAIM_ADMIN=true` to
+   `functions/.env.burgonomics-prod`, then remove and redeploy), or seed the
+   first `admins/{uid}` row via Admin SDK/console before deploying through CI.
+2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` and
+   `SHADOWFAX_HMAC_CONFIRMED` stay `false` until one live payload per status
+   has been captured AND the timestamp field actually used by `eventTimestampMs`
+   is confirmed AND production callback signing is agreed. Declared production
+   accepts only raw-body HMAC-SHA256, not a static shared header, so do not
+   enable Shadowfax in production on a static-header-only contract (the
+   production deploy gate, rollout preflight, readiness and runtime eligibility
+   all require the HMAC confirmation flag). A mapped state change with no
+   recognized timestamp is parked for review, not applied. Do not set the flags
+   without that evidence; keys alone never enable it.
 3. **Emulator schedules.** A fresh clone has no `functions/.env`; the new
    scheduler guard (`assertScheduledRuntime`) fails closed on an unset
    `BURGONOMICS_ENV`. For local emulator runs set it explicitly, from the repo

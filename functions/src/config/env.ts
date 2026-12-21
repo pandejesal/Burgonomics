@@ -371,6 +371,11 @@ export const config = {
     // NOT by itself put an unverified provider into the live fan-out; a human
     // flips this only after the contract is confirmed. Default false.
     contractVerified: process.env.SHADOWFAX_CONTRACT_VERIFIED === "true",
+    // Production callback verifiability: declared production refuses the
+    // static shared-header compatibility form, so the operator must separately
+    // confirm the vendor signs each raw body with HMAC-SHA256 (or a verified
+    // per-booking token contract) before Shadowfax can be booked live.
+    hmacConfirmed: process.env.SHADOWFAX_HMAC_CONFIRMED === "true",
   },
   dispatch: {
     quoteTimeoutMs: positiveNumber(process.env.DISPATCH_QUOTE_TIMEOUT_MS, 6000),

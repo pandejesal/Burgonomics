@@ -169,7 +169,10 @@ jobs:
             PETPOOJA_ENABLED PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET \
             PETPOOJA_WEBHOOK_TOKENS PETPOOJA_STOCK_PUSH_ENABLED PETPOOJA_REQUIRE_REPLAY_HEADERS \
             PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_STOCK_URL PETPOOJA_CANCEL_URL PETPOOJA_CALLBACK_URL \
-            SLACK_DEV_WEBHOOK_URL DISCORD_DEV_WEBHOOK_URL; do
+            SLACK_DEV_WEBHOOK_URL DISCORD_DEV_WEBHOOK_URL \
+            BORZO_ENABLED BORZO_API_KEY BORZO_CUSTOMER_ID BORZO_WEBHOOK_SECRET BORZO_BASE_URL \
+            SHADOWFAX_ENABLED SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET \
+            SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED SHADOWFAX_HMAC_CONFIRMED; do
             case "${!v:-}" in
               *$'\n'*|*$'\r'*)
                 echo "::error::$v contains a newline or carriage return - refusing to write functions/.env"
@@ -187,8 +190,20 @@ jobs:
             exit 1
           fi
           if [ "$petpooja_only" != "true" ] && [ -z "${OTP_HMAC_SECRET:-}" ]; then
-            echo "::error::OTP_HMAC_SECRET secret is absent in the staging environment — refusing to deploy (functions boot requires it)"
+            echo "::error::OTP_HMAC_SECRET secret is absent in the staging environment - refusing to deploy (functions boot requires it)"
             exit 1
+          fi
+          # Staging boot requires the Razorpay triplet whenever it is not the
+          # Petpooja-only profile (functions/src/config/env.ts REQUIRED_SECRETS:
+          # the core payment integration is always enabled in staging). Fail
+          # before deploy instead of shipping a 503 revision caught only by health.
+          if [ "$petpooja_only" != "true" ]; then
+            for v in RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do
+              if [ -z "${!v:-}" ]; then
+                echo "::error::$v secret is absent in the staging environment - refusing to deploy (core payment boot requires it)"
+                exit 1
+              fi
+            done
           fi
           # Shared strength gate (scripts/release/production-rollout.mjs): a
           # present OTP secret must be 32+ chars and not a placeholder.
@@ -250,9 +265,57 @@ jobs:
             fi
           fi
           if [ "$petpooja_only" = "true" ] && [ "$petpooja_enabled" != "true" ]; then
-            echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys) — refusing a Petpooja-only profile with no bridge"
+            echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys) - refusing a Petpooja-only profile with no bridge"
             exit 1
           fi
+          # Optional dispatch providers (mirrors deploy-production.yml). The
+          # runtime treats a provider as enabled unless *_ENABLED is exactly
+          # "false", so always write explicit flags; an enabled provider must
+          # carry its app-required credentials or the deploy is refused.
+          # Staging may use the vendor staging host (no live-host gate), and the
+          # non-production Shadowfax static-header compatibility path remains
+          # available with SHADOWFAX_CONTRACT_VERIFIED=true.
+          borzo_enabled=false
+          case "$(printf '%s' "${BORZO_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true|1|yes|on) borzo_enabled=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::BORZO_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
+          shadowfax_enabled=false
+          case "$(printf '%s' "${SHADOWFAX_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true|1|yes|on) shadowfax_enabled=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::SHADOWFAX_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
+          if [ "$borzo_enabled" = "true" ]; then
+            missing_provider=""
+            for v in BORZO_API_KEY BORZO_WEBHOOK_SECRET; do
+              if [ -z "${!v:-}" ]; then missing_provider="${missing_provider} ${v}"; fi
+            done
+            if [ -n "$missing_provider" ]; then
+              echo "::error::Borzo is enabled but required secret(s) absent:${missing_provider} - set them in the staging environment or set BORZO_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
+          if [ "$shadowfax_enabled" = "true" ]; then
+            missing_provider=""
+            for v in SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET; do
+              if [ -z "${!v:-}" ]; then missing_provider="${missing_provider} ${v}"; fi
+            done
+            if [ "$(printf '%s' "${SHADOWFAX_CONTRACT_VERIFIED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != "true" ]; then
+              missing_provider="${missing_provider} SHADOWFAX_CONTRACT_VERIFIED=true"
+            fi
+            if [ -n "$missing_provider" ]; then
+              echo "::error::Shadowfax is enabled but required value(s) absent:${missing_provider} - set them in the staging environment or set SHADOWFAX_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
+          shadowfax_hmac_confirmed=false
+          case "$(printf '%s' "${SHADOWFAX_HMAC_CONFIRMED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true|1|yes|on) shadowfax_hmac_confirmed=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::SHADOWFAX_HMAC_CONFIRMED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
           {
             printf 'BURGONOMICS_ENV=staging\n'
             printf 'BRANCH_SECRETS_STRICT=true\n'
@@ -281,6 +344,22 @@ jobs:
             fi
             if [ -n "${SLACK_DEV_WEBHOOK_URL:-}" ]; then printf 'SLACK_DEV_WEBHOOK_URL=%s\n' "$SLACK_DEV_WEBHOOK_URL"; fi
             if [ -n "${DISCORD_DEV_WEBHOOK_URL:-}" ]; then printf 'DISCORD_DEV_WEBHOOK_URL=%s\n' "$DISCORD_DEV_WEBHOOK_URL"; fi
+            printf 'BORZO_ENABLED=%s\n' "$borzo_enabled"
+            if [ "$borzo_enabled" = "true" ]; then
+              printf 'BORZO_API_KEY=%s\n' "$BORZO_API_KEY"
+              printf 'BORZO_WEBHOOK_SECRET=%s\n' "$BORZO_WEBHOOK_SECRET"
+              if [ -n "${BORZO_CUSTOMER_ID:-}" ]; then printf 'BORZO_CUSTOMER_ID=%s\n' "$BORZO_CUSTOMER_ID"; fi
+              if [ -n "${BORZO_BASE_URL:-}" ]; then printf 'BORZO_BASE_URL=%s\n' "$BORZO_BASE_URL"; fi
+            fi
+            printf 'SHADOWFAX_ENABLED=%s\n' "$shadowfax_enabled"
+            if [ "$shadowfax_enabled" = "true" ]; then
+              printf 'SHADOWFAX_API_KEY=%s\n' "$SHADOWFAX_API_KEY"
+              printf 'SHADOWFAX_CLIENT_CODE=%s\n' "$SHADOWFAX_CLIENT_CODE"
+              printf 'SHADOWFAX_WEBHOOK_SECRET=%s\n' "$SHADOWFAX_WEBHOOK_SECRET"
+              printf 'SHADOWFAX_CONTRACT_VERIFIED=true\n'
+              printf 'SHADOWFAX_HMAC_CONFIRMED=%s\n' "$shadowfax_hmac_confirmed"
+              if [ -n "${SHADOWFAX_BASE_URL:-}" ]; then printf 'SHADOWFAX_BASE_URL=%s\n' "$SHADOWFAX_BASE_URL"; fi
+            fi
           } > functions/.env
           echo "functions/.env written (variable names only; values not printed)"
         env:
@@ -305,6 +384,18 @@ jobs:
           RAZORPAY_KEY_ID: ${{ secrets.RAZORPAY_KEY_ID }}
           RAZORPAY_KEY_SECRET: ${{ secrets.RAZORPAY_KEY_SECRET }}
           RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RAZORPAY_WEBHOOK_SECRET }}
+          BORZO_ENABLED: ${{ vars.BORZO_ENABLED }}
+          BORZO_API_KEY: ${{ secrets.BORZO_API_KEY }}
+          BORZO_CUSTOMER_ID: ${{ secrets.BORZO_CUSTOMER_ID }}
+          BORZO_WEBHOOK_SECRET: ${{ secrets.BORZO_WEBHOOK_SECRET }}
+          BORZO_BASE_URL: ${{ vars.BORZO_BASE_URL }}
+          SHADOWFAX_ENABLED: ${{ vars.SHADOWFAX_ENABLED }}
+          SHADOWFAX_API_KEY: ${{ secrets.SHADOWFAX_API_KEY }}
+          SHADOWFAX_CLIENT_CODE: ${{ secrets.SHADOWFAX_CLIENT_CODE }}
+          SHADOWFAX_WEBHOOK_SECRET: ${{ secrets.SHADOWFAX_WEBHOOK_SECRET }}
+          SHADOWFAX_BASE_URL: ${{ vars.SHADOWFAX_BASE_URL }}
+          SHADOWFAX_CONTRACT_VERIFIED: ${{ vars.SHADOWFAX_CONTRACT_VERIFIED }}
+          SHADOWFAX_HMAC_CONFIRMED: ${{ vars.SHADOWFAX_HMAC_CONFIRMED }}
 
       - name: Install Firebase CLI (pinned, same as functions-ci.yml)
         run: npm install --global firebase-tools@15.34.2

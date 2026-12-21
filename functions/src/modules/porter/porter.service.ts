@@ -1802,6 +1802,11 @@ export async function handlePorterWebhook(
       if (riderPhone) updateData.riderPhone = riderPhone;
       if (riderVehicleNumber) updateData.riderVehicleNumber = riderVehicleNumber;
       if (trackingUrl) updateData.riderTrackingUrl = trackingUrl;
+      // An accepted rider ends the 8-minute no-acceptance marker; a stale
+      // marker made Partner offer to cancel/rebook a live assigned rider.
+      updateData.dispatchAcceptOverdue = false;
+      updateData.dispatchAcceptOverdueAtMs = null;
+      updateData.dispatchAcceptOverdueProvider = null;
       const mirrorPatch: Record<string, any> = {
         riderName,
         riderPhone,

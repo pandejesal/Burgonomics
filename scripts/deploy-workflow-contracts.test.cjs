@@ -843,6 +843,7 @@ const PINNED_PROVIDER_ENV_NAMES = [
   "SHADOWFAX_BASE_URL",
   "SHADOWFAX_CLIENT_CODE",
   "SHADOWFAX_CONTRACT_VERIFIED",
+  "SHADOWFAX_HMAC_CONFIRMED",
   "SHADOWFAX_ENABLED",
   "SHADOWFAX_WEBHOOK_SECRET",
 ];
@@ -880,7 +881,9 @@ test("production propagates Borzo/Shadowfax config from secrets+variables with f
     const written =
       name === "SHADOWFAX_CONTRACT_VERIFIED"
         ? writer.includes("printf 'SHADOWFAX_CONTRACT_VERIFIED=true\\n'")
-        : writer.includes(`printf '${name}=%s\\n'`);
+        : name === "SHADOWFAX_HMAC_CONFIRMED"
+          ? writer.includes("printf 'SHADOWFAX_HMAC_CONFIRMED=true\\n'")
+          : writer.includes(`printf '${name}=%s\\n'`);
     assert.ok(written, `${name} is accepted but never written to functions/.env`);
   }
 
@@ -890,6 +893,8 @@ test("production propagates Borzo/Shadowfax config from secrets+variables with f
   assert.match(writer, /for v in BORZO_API_KEY BORZO_WEBHOOK_SECRET; do/);
   assert.match(writer, /for v in SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET; do/);
   assert.match(writer, /SHADOWFAX_CONTRACT_VERIFIED=true/);
+  assert.match(writer, /SHADOWFAX_HMAC_CONFIRMED=true/);
+  assert.match(writer, /missing_provider="\$\{missing_provider\} SHADOWFAX_HMAC_CONFIRMED=true"/);
   assert.match(writer, /::error::Borzo is enabled but required secret\(s\) absent/);
   assert.match(writer, /::error::Shadowfax is enabled but required value\(s\) absent/);
   assert.match(writer, /::error::Borzo is enabled[^\n]*\n\s+exit 1/);
@@ -899,6 +904,28 @@ test("production propagates Borzo/Shadowfax config from secrets+variables with f
   // explicit flag; omitting it would leave a provider implicitly enabled.
   assert.ok(writer.includes(`printf 'BORZO_ENABLED=%s\\n' "$borzo_enabled"`), "BORZO_ENABLED must always be written");
   assert.ok(writer.includes(`printf 'SHADOWFAX_ENABLED=%s\\n' "$shadowfax_enabled"`), "SHADOWFAX_ENABLED must always be written");
+});
+
+test("staging propagates Borzo/Shadowfax config with fail-closed gating and pre-gates Razorpay secrets", () => {
+  const writer = stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env");
+  assert.ok(writer, "staging env writer missing");
+  for (const name of PROVIDER_ENV_NAMES) {
+    assert.ok(writer.includes(name), `staging writer must propagate ${name}`);
+    const envSection = writer.slice(writer.indexOf("\n        env:\n"));
+    const line = envSection
+      .split("\n")
+      .find((candidate) => new RegExp(`^\\s+${name}:`).test(candidate));
+    assert.ok(line, `${name} must be passed to the staging writer through env`);
+    assert.match(line, /\$\{\{\s*(?:secrets|vars)\./);
+  }
+  assert.match(writer, /for v in RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET; do/);
+  assert.match(writer, /for v in BORZO_API_KEY BORZO_WEBHOOK_SECRET; do/);
+  assert.match(writer, /for v in SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET; do/);
+  assert.ok(writer.includes(`printf 'BORZO_ENABLED=%s\\n' "$borzo_enabled"`));
+  assert.ok(writer.includes(`printf 'SHADOWFAX_ENABLED=%s\\n' "$shadowfax_enabled"`));
+  assert.match(writer, /printf 'SHADOWFAX_CONTRACT_VERIFIED=true/);
+  assert.match(writer, /printf 'SHADOWFAX_HMAC_CONFIRMED=%s/);
+  assert.doesNotMatch(writer, /--check-provider-hosts/);
 });
 
 test("the Petpooja-only profile never force-enables a dispatch provider", () => {

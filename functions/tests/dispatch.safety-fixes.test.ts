@@ -619,7 +619,47 @@ describe("F10 — a stale dispatch_pending lease with provider evidence parks, n
   });
 });
 
-describe("F12 — Borzo cancellation cause comes from reason_text, not the umbrella status", () => {
+describe("accept-overdue marker clears when a rider is allocated", () => {
+  it("Borzo courier_assigned clears dispatchAcceptOverdue and records the rider", async () => {
+    seedOrder("ord_overdue_clear", {
+      deliveryStatus: "dispatched",
+      dispatchStatus: "dispatched",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-OVERDUE-CLEAR",
+      borzoOrderId: "BZ-OVERDUE-CLEAR",
+      dispatchAcceptOverdue: true,
+      dispatchAcceptOverdueAtMs: 12345,
+      dispatchAcceptOverdueProvider: "borzo",
+    });
+    savedDocs["dispatch_order_map/BZ-OVERDUE-CLEAR"] = {
+      orderId: "ord_overdue_clear",
+      provider: "borzo",
+      branchId: "branch_ahmedabad_1",
+    };
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: "BZ-OVERDUE-CLEAR",
+      client_order_id: "ord_overdue_clear",
+      timestamp: Date.now(),
+      courier: { name: "Rider Accepted", phone: "+91 98989 12345" },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook(
+      "borzo",
+      raw,
+      computeHmacSha256(raw, BORZO_WEBHOOK_SECRET),
+      payload
+    );
+
+    const doc = docOf("ord_overdue_clear");
+    expect(doc.riderName).toBe("Rider Accepted");
+    expect(doc.dispatchAcceptOverdue).toBe(false);
+    expect(doc.dispatchAcceptOverdueAtMs).toBeNull();
+    expect(doc.dispatchAcceptOverdueProvider).toBeNull();
+  });
+});
+
+describe("F12 - Borzo cancellation cause comes from reason_text, not the umbrella status", () => {
   function seedBorzoBound(orderId: string, providerOrderId: string) {
     seedOrder(orderId, {
       deliveryStatus: "dispatched",

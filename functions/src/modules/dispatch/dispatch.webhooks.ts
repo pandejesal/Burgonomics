@@ -750,6 +750,13 @@ function computeWebhookEventPatch(
       if (riderVehicle) updateData.riderVehicleNumber = riderVehicle;
       if (trackingUrl) updateData.riderTrackingUrl = trackingUrl;
 
+      // A rider allocation ends the "no rider accepted in 8 minutes" marker:
+      // leaving it set made Partner offer to cancel/rebook an accepted, live
+      // rider (including a real remote Shadowfax cancel).
+      updateData.dispatchAcceptOverdue = false;
+      updateData.dispatchAcceptOverdueAtMs = null;
+      updateData.dispatchAcceptOverdueProvider = null;
+
       const hasRiderIdentity = !!(riderName || riderPhone);
       updateData.deliveryStatus = "dispatched";
       // courier_assigned: order status itself stays PREPARING/READY — only
@@ -1637,18 +1644,17 @@ export async function handleDispatchWebhook(
               return { notPending: true as const, freshOrder };
             }
 
-            // Validate token, provider, branch, generation. Provider and token
-            // are REQUIRED: a pending record missing either must not let a
-            // signed callback bind an arbitrary provider order id.
+            // Validate token, provider, branch, generation. The token is
+            // REQUIRED; the provider must match the authoritative provider
+            // stamp on the pending record, or (for legacy rows written before
+            // pre-POST pending stamping) the server-written correlation-map
+            // provider. Neither present => park instead of guessing.
             if (!pending.token || !rawToken || pending.token !== rawToken) {
               return { tokenMismatch: true as const };
             }
-            if (pending.provider !== provider) {
-              // Use a truthy marker when the pending row lacks a provider
-              // stamp: `foreignProvider: null` would be falsy in the caller
-              // and silently fall through to the unbound-hint path instead
-              // of parking the provider-binding conflict.
-              return { foreignProvider: pending.provider || "(unset)" };
+            const expectedProvider = pending.provider || correlationInfo?.provider || "";
+            if (expectedProvider !== provider) {
+              return { foreignProvider: expectedProvider || "(unset)" };
             }
             if (pending.branchId && freshOrder.branchId && pending.branchId !== freshOrder.branchId) {
               return { branchMismatch: true as const };

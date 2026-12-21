@@ -392,7 +392,8 @@ SHADOWFAX_ENABLED=true
 SHADOWFAX_API_KEY=xxxxxxxx
 SHADOWFAX_CLIENT_CODE=xxxxxxxx
 SHADOWFAX_WEBHOOK_SECRET=xxxxxxxx
-SHADOWFAX_CONTRACT_VERIFIED=false   # human-set only after the vendor contract is confirmed
+SHADOWFAX_CONTRACT_VERIFIED=false   # human-set only after the vendor contract is confirmed; production also requires raw-body HMAC-SHA256 callbacks
+SHADOWFAX_HMAC_CONFIRMED=false     # production: human-set only after raw-body HMAC callback signing is confirmed
 
 # Developer Alerting Webhooks
 SLACK_DEV_WEBHOOK_URL=https://hooks.slack.com/services/xxx/yyy/zzz

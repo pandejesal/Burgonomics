@@ -306,9 +306,12 @@ SHADOWFAX_API_KEY=xxxxxxxxxxxxxxxx
 SHADOWFAX_CLIENT_CODE=xxxxxxxxxxxxxxxx
 SHADOWFAX_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
 SHADOWFAX_BASE_URL=https://api.shadowfax.in
-# Keep false until the vendor contract is confirmed; only a human sets true,
-# and true additionally enables live traffic + the static-header auth path.
+# Keep false until the vendor contract is confirmed; only a human sets true.
+# Production refuses the static-header auth path, so enabling Shadowfax live
+# in production also requires SHADOWFAX_HMAC_CONFIRMED=true after confirming
+# raw-body HMAC-SHA256 callback signing.
 SHADOWFAX_CONTRACT_VERIFIED=false
+SHADOWFAX_HMAC_CONFIRMED=false
 
 # Porter is retired (2026-10-22); keep false.
 PORTER_ENABLED=false
@@ -397,7 +400,7 @@ npm run test:budget:mobile --prefix burgonomics-foundation-core
 
 ## 9. Current limitations (recorded 2026-10-20)
 
-- **Borzo / Shadowfax dispatch** ship in `functions/src/modules/dispatch/**` with callback routes `POST /dispatch/webhooks/borzo` and `POST /dispatch/webhooks/shadowfax`, but are **not** covered by this guide. Their environment keys live in `functions/.env.example` (single source of truth) and both remain contract-gated: Shadowfax additionally requires `SHADOWFAX_CONTRACT_VERIFIED`. Do not register vendor callbacks or enable live traffic from this document alone.
+- **Borzo / Shadowfax dispatch** ship in `functions/src/modules/dispatch/**` with callback routes `POST /dispatch/webhooks/borzo` and `POST /dispatch/webhooks/shadowfax`, but are **not** covered by this guide. Their environment keys live in `functions/.env.example` (single source of truth) and both remain contract-gated: Shadowfax additionally requires `SHADOWFAX_CONTRACT_VERIFIED` and, in declared production, raw-body HMAC-SHA256 callback verification (the static shared-header compatibility form is non-production only). Do not register vendor callbacks or enable live traffic from this document alone.
 - **App identifiers are `com.burgonomics` (customer) and `com.burgonomics.partner` (Partner) on both stores** — Android `applicationId`, Capacitor `appId` and the iOS `PRODUCT_BUNDLE_IDENTIFIER` all agree. Any other identifier in older handover material is stale.
 - **Verification counts in §8 are historical.** This guide must not be cited as evidence that a suite is currently green.
 - **Reviewer credentials** referenced in §6 are not reproduced as proof of anything and are pending an owner decision (rotate and store outside the repository, or formally accept). This document does not assert they are live or usable.

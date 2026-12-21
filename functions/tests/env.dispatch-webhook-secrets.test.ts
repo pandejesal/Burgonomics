@@ -144,6 +144,7 @@ const TOUCHED = [
   "SHADOWFAX_API_KEY",
   "SHADOWFAX_CLIENT_CODE",
   "SHADOWFAX_CONTRACT_VERIFIED",
+  "SHADOWFAX_HMAC_CONFIRMED",
   "SHADOWFAX_WEBHOOK_SECRET",
   "MOCK_BORZO_DISPATCH",
   "MOCK_SHADOWFAX_DISPATCH",
@@ -296,7 +297,7 @@ describe("F2 runtime: production eligibility refuses an empty callback secret", 
     );
   });
 
-  it("keyed+contract-verified Shadowfax without a webhook secret is ineligible in production", async () => {
+  it("keyed+contract-verified Shadowfax without a webhook secret or HMAC confirmation is ineligible in production", async () => {
     await inFreshEnv(
       {
         BURGONOMICS_ENV: "production",
@@ -305,6 +306,7 @@ describe("F2 runtime: production eligibility refuses an empty callback secret", 
         SHADOWFAX_API_KEY: "unit_sfx_key",
         SHADOWFAX_CLIENT_CODE: "unit_sfx_client",
         SHADOWFAX_CONTRACT_VERIFIED: "true",
+        SHADOWFAX_HMAC_CONFIRMED: undefined,
         SHADOWFAX_WEBHOOK_SECRET: undefined,
       },
       async (env) => {
@@ -314,6 +316,33 @@ describe("F2 runtime: production eligibility refuses an empty callback secret", 
         expect(shadowfaxAdapter.isEligible()).toBe(false);
 
         env.config.shadowfax.webhookSecret = "unit_sfx_whsec";
+        // A webhook secret alone is not enough in declared production: the
+        // static shared-header fallback is refused there, so the operator
+        // must also confirm raw-body HMAC signing.
+        expect(shadowfaxAdapter.isEligible()).toBe(false);
+        env.config.shadowfax.hmacConfirmed = true;
+        expect(shadowfaxAdapter.isEligible()).toBe(true);
+      }
+    );
+  });
+
+  it("non-production preserves the static-header compatibility path without HMAC confirmation", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "staging",
+        BORZO_ENABLED: "false",
+        SHADOWFAX_ENABLED: "true",
+        SHADOWFAX_API_KEY: "unit_sfx_key",
+        SHADOWFAX_CLIENT_CODE: "unit_sfx_client",
+        SHADOWFAX_CONTRACT_VERIFIED: "true",
+        SHADOWFAX_HMAC_CONFIRMED: undefined,
+        SHADOWFAX_WEBHOOK_SECRET: "unit_sfx_whsec",
+        FIREBASE_PROJECT_ID: "burgonomics-7faa8",
+      },
+      async () => {
+        const { shadowfaxAdapter } = await import(
+          "../src/modules/dispatch/providers/shadowfax.adapter"
+        );
         expect(shadowfaxAdapter.isEligible()).toBe(true);
       }
     );

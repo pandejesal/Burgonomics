@@ -27,9 +27,11 @@
 #      repository or `production` environment secrets+variables into
 #      functions/.env (names only are ever logged). An explicitly enabled
 #      provider must have its boot-required key + webhook secret (Shadowfax
-#      also: merchant client code and SHADOWFAX_CONTRACT_VERIFIED=true) or the
-#      deploy fails closed. A disabled/unset provider is written as an explicit
-#      *_ENABLED=false because the runtime defaults to enabled.
+#      also: merchant client code, SHADOWFAX_CONTRACT_VERIFIED=true AND
+#      SHADOWFAX_HMAC_CONFIRMED=true because production refuses the static
+#      shared-header callback fallback and requires raw-body HMAC-SHA256) or
+#      the deploy fails closed. A disabled/unset provider is written as an
+#      explicit *_ENABLED=false because the runtime defaults to enabled.
 #
 # Rules/storage hotfixes (deploy_scope=firestore|storage) do NOT require live
 # Razorpay keys or OTP_HMAC_SECRET: shipping a firestore.rules or storage.rules
@@ -245,7 +247,7 @@ jobs:
             SLACK_DEV_WEBHOOK_URL DISCORD_DEV_WEBHOOK_URL \
             BORZO_ENABLED BORZO_API_KEY BORZO_CUSTOMER_ID BORZO_WEBHOOK_SECRET BORZO_BASE_URL \
             SHADOWFAX_ENABLED SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET \
-            SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED; do
+            SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED SHADOWFAX_HMAC_CONFIRMED; do
             case "${!v:-}" in
               *$'\n'*|*$'\r'*)
                 echo "::error::$v contains a newline or carriage return - refusing to write functions/.env"
@@ -372,6 +374,12 @@ jobs:
             if [ "$(printf '%s' "${SHADOWFAX_CONTRACT_VERIFIED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != "true" ]; then
               missing_provider="${missing_provider} SHADOWFAX_CONTRACT_VERIFIED=true"
             fi
+            # Production refuses the static x-shadowfax-signature shared-header
+            # fallback, so contract verification alone does not make callbacks
+            # authenticatable: require the explicit raw-body HMAC confirmation.
+            if [ "$(printf '%s' "${SHADOWFAX_HMAC_CONFIRMED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != "true" ]; then
+              missing_provider="${missing_provider} SHADOWFAX_HMAC_CONFIRMED=true"
+            fi
             if [ -n "$missing_provider" ]; then
               echo "::error::Shadowfax is enabled but required value(s) absent:${missing_provider} — set them in the production environment or set SHADOWFAX_ENABLED=false; refusing to deploy"
               exit 1
@@ -418,6 +426,7 @@ jobs:
               printf 'SHADOWFAX_CLIENT_CODE=%s\n' "$SHADOWFAX_CLIENT_CODE"
               printf 'SHADOWFAX_WEBHOOK_SECRET=%s\n' "$SHADOWFAX_WEBHOOK_SECRET"
               printf 'SHADOWFAX_CONTRACT_VERIFIED=true\n'
+              printf 'SHADOWFAX_HMAC_CONFIRMED=true\n'
               if [ -n "${SHADOWFAX_BASE_URL:-}" ]; then printf 'SHADOWFAX_BASE_URL=%s\n' "$SHADOWFAX_BASE_URL"; fi
             fi
           } > functions/.env
@@ -457,6 +466,7 @@ jobs:
           SHADOWFAX_WEBHOOK_SECRET: ${{ secrets.SHADOWFAX_WEBHOOK_SECRET }}
           SHADOWFAX_BASE_URL: ${{ vars.SHADOWFAX_BASE_URL }}
           SHADOWFAX_CONTRACT_VERIFIED: ${{ vars.SHADOWFAX_CONTRACT_VERIFIED }}
+          SHADOWFAX_HMAC_CONFIRMED: ${{ vars.SHADOWFAX_HMAC_CONFIRMED }}
 
       - name: Firestore composite-index preflight
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}

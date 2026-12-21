@@ -308,7 +308,8 @@ describe("F1 & F2: dispatch reconciliation & recovery stress tests", () => {
     savedDocs[`dispatch_correlation_map/${token}`] = {
       orderId: "ord_ambig_unstamped",
       generation: 1,
-      provider: "borzo",
+      // No provider stamp anywhere (neither pending nor correlation map)
+      // must refuse the signed callback rather than bind a provider order id.
       branchId: "branch_ahmedabad_1",
     };
     const payload = {
@@ -325,6 +326,55 @@ describe("F1 & F2: dispatch reconciliation & recovery stress tests", () => {
     const doc = docOf("ord_ambig_unstamped");
     expect(doc.dispatchStatus).toBe("needs_reconciliation");
     expect(doc.dispatchOrderId).toBeUndefined();
+  });
+
+  it("F2d: a legacy pending row may bind only via the matching server correlation-map provider", async () => {
+    const token = "cr_legacy_map_tok";
+    seedOrder("ord_ambig_legacy_map", {
+      dispatchStatus: "needs_reconciliation",
+      branchId: "branch_ahmedabad_1",
+      dispatchGeneration: 1,
+      dispatchPendingCorrelation: {
+        token,
+        provider: null,
+        generation: 1,
+        branchId: "branch_ahmedabad_1",
+        orderId: "ord_ambig_legacy_map",
+      },
+    });
+    savedDocs[`dispatch_correlation_map/${token}`] = {
+      orderId: "ord_ambig_legacy_map",
+      generation: 1,
+      provider: "borzo",
+      branchId: "branch_ahmedabad_1",
+    };
+
+    // A Shadowfax-signed callback must NOT claim the Borzo correlation row.
+    const foreignPayload = {
+      order_status: "ALLOTTED",
+      sfx_order_id: "SFX-LEGACY-FOREIGN",
+      client_order_id: token,
+      timestamp: Date.now(),
+    };
+    const foreignRaw = JSON.stringify(foreignPayload);
+    await handleDispatchWebhook("shadowfax", foreignRaw, sfxSig(foreignRaw), foreignPayload);
+    expect(savedDocs["dispatch_order_map/SFX-LEGACY-FOREIGN"]).toBeUndefined();
+    expect(docOf("ord_ambig_legacy_map").dispatchOrderId).toBeUndefined();
+
+    // The matching Borzo-signed callback with the echoed token may bind.
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: "BZ-LEGACY-MAP",
+      client_order_id: token,
+      timestamp: Date.now(),
+      courier: { name: "Rider Legacy", phone: "+91 98989 12345" },
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+    const doc = docOf("ord_ambig_legacy_map");
+    expect(doc.dispatchStatus).toBe("dispatched");
+    expect(doc.dispatchProvider).toBe("borzo");
+    expect(doc.dispatchOrderId).toBe("BZ-LEGACY-MAP");
   });
 
   it("F2c: a pending correlation missing its token refuses to bind a signed callback", async () => {
