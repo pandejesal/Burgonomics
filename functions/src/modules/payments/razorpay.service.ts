@@ -22,6 +22,7 @@ import {
   clearPaymentVerificationInFlight,
 } from "../orders/paymentGate";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { cancelRefundRequestId } from "../orders/cancelRefundObligation";
 import { isOrderOwnedByCanonicalUid } from "../orders/orderOwnership";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
 import { orderPricingFieldsOf, refreshedOnlineDraftReceipt } from "./orderPricingFields";
@@ -4043,6 +4044,43 @@ export function refundRequestDocId(
 }
 
 /**
+ * The operator-visible `refunds/{id}` row a partner CANCEL key must close, or
+ * "" when the key names none.
+ *
+ * `cancel_refund_<orderId>` (built by the partner's buildCancelRefundKey) has
+ * no row named after the request itself. The durable review row for a paid
+ * cancellation is the deterministic cancel obligation
+ * `refunds/refund_cancel_<orderId>`, written by
+ * `ensureCancelledPaidRefundObligation`. It is derived with the SAME
+ * `cancelRefundRequestId` helper the queue uses (never re-spelled here), and
+ * ONLY when the key names this very order: a foreign or malformed key must
+ * never address another order's obligation.
+ */
+export function cancelRefundRowIdForRequest(
+  refundRequestId: string | undefined,
+  orderId: string
+): string {
+  if (!refundRequestId || !refundRequestId.startsWith("cancel_refund_")) return "";
+  return refundRequestId === `cancel_refund_${orderId}`
+    ? cancelRefundRequestId(orderId)
+    : "";
+}
+
+/**
+ * Does a `refunds` review row NAME this gateway payment? The cancel-obligation
+ * row stores the capture under `paymentId` + `razorpayPaymentId`; a row with no
+ * payment identity at all (e.g. the counter-UPI till row) does not match. Used
+ * only when adopting the deterministic cancel row: a refund for one capture
+ * must never close a review row queued for a different one.
+ */
+function refundRowNamesPayment(row: any, paymentId: string): boolean {
+  const ids = [row?.paymentId, row?.razorpayPaymentId]
+    .filter((value): value is string => typeof value === "string" && value.trim() !== "")
+    .map((value) => value.trim());
+  return ids.includes(paymentId);
+}
+
+/**
  * Releases a refund claim after a PROVEN gateway rejection, transactionally.
  *
  * The old release was a plain merge-set computed from the claim-time snapshot.
@@ -5159,6 +5197,11 @@ export async function autoRefund(
   // never `total + refundedPaise` again on top of an already-counted id.
   // (M3) The full-vs-partial intent marker is decided once, from the request.
   const isFullRequest = amountRupees === undefined || amountRupees === null;
+  // The partner cancel-and-refund action sends `cancel_refund_<orderId>` while
+  // the review row it must close is `refunds/refund_cancel_<orderId>`
+  // (ensureCancelledPaidRefundObligation). Resolve it here, once, with the same
+  // helper the queue uses; "" for every key that names no cancel obligation.
+  const cancelRefundRowId = cancelRefundRowIdForRequest(refundRequestId, orderId);
   // Update order record. refundedTotalPaise accumulates monotonically so
   // sequential partials and webhook replays converge instead of overwriting —
   // see the full context above.
@@ -5167,9 +5210,11 @@ export async function autoRefund(
 
     // READ-BEFORE-WRITE: the partner refund row (when this request names one)
     // must be read here, before any write, so the operator-visible
-    // `refunds/{id}` completion can be written atomically below.
+    // `refunds/{id}` completion can be written atomically below. A
+    // `cancel_refund_<orderId>` key names the deterministic cancel obligation
+    // via `cancelRefundRowId`; a `refundreq_<rowId>` key names its row directly.
     const completionDocId = refundRequestId
-      ? refundRequestId.replace(/^refundreq_/, "")
+      ? cancelRefundRowId || refundRequestId.replace(/^refundreq_/, "")
       : "";
     const refundRowRefForCompletion =
       completionDocId && completionDocId !== refundRequestId && isSafeDocId(completionDocId)
@@ -5183,6 +5228,15 @@ export async function autoRefund(
       refundRowExisted && refundRowSnapForCompletion
         ? (refundRowSnapForCompletion.data() as any)
         : null;
+    /**
+     * TRUE when the row addressed above is the deterministic cancel
+     * obligation. That row is a shared, staff-facing queue entry (also written
+     * by the late-capture lane), so its adoption is stricter than a
+     * `refundreq_` row's: it must be a PENDING machine request naming THIS
+     * order and THIS payment, and it is only closed on a PROVEN settlement.
+     */
+    const completesCancelObligationRow =
+      !!cancelRefundRowId && completionDocId === cancelRefundRowId;
     // READ-BEFORE-WRITE: the refund request record is read here as well. The
     // pending branch needs it (to record the accepted identity without
     // downgrading a completed record), and the settled-race guard needs it
@@ -5441,8 +5495,18 @@ export async function autoRefund(
             priorRowData.gatewayRefundId !== refundResult.id;
           const rowAwaitingSettlement =
             priorRowStatusUpper === "IN_FLIGHT" || priorRowStatusUpper === "PENDING";
+          // The shared cancel-obligation row is adopted ONLY as a PENDING
+          // request naming this order and this payment. A human decision, a
+          // counter-UPI till row (no gateway payment id) or a row queued for a
+          // different capture is left exactly as it is.
+          const cancelRowAdoptable =
+            !completesCancelObligationRow ||
+            (rowBelongsToThisOrder &&
+              refundRowNamesPayment(priorRowData, razorpayPaymentId) &&
+              priorRowStatusUpper === "PENDING");
           if (
             rowBelongsToThisOrder &&
+            cancelRowAdoptable &&
             (priorRowStatusUpper === "REJECTED" || priorRowStatusUpper === "WITHDRAWN")
           ) {
             tx.set(
@@ -5461,7 +5525,8 @@ export async function autoRefund(
           } else if (
             rowBelongsToThisOrder &&
             rowAwaitingSettlement &&
-            !rowNamesAnotherRefund
+            !rowNamesAnotherRefund &&
+            cancelRowAdoptable
           ) {
             tx.set(
               refundRowRefForCompletion,
@@ -5594,7 +5659,13 @@ export async function autoRefund(
       // still never overwritten, and a row is only adopted when it names THIS
       // order and (if it already carries one) THIS gateway refund — a foreign
       // row is left untouched.
-      if (refundRowRefForCompletion && refundRowExisted) {
+      //
+      // The deterministic cancel-obligation row is deliberately EXCLUDED here:
+      // its request key has no correlation lane at the `refund.processed`
+      // webhook (only `refundreq_` keys map to a row), so marking it IN_FLIGHT
+      // would park it in a state nothing can leave. It stays PENDING until a
+      // PROVEN settlement closes it below (or staff dispose it).
+      if (refundRowRefForCompletion && refundRowExisted && !completesCancelObligationRow) {
         const priorStatus = String(
           (refundRowSnapForCompletion?.data() || {}).status || "",
         ).toUpperCase();
@@ -5775,7 +5846,21 @@ export async function autoRefund(
     const rowNamesAnotherRefund =
       !!priorRowData?.gatewayRefundId &&
       priorRowData.gatewayRefundId !== refundResult.id;
-    if (refundRowRefForCompletion && refundRowExisted && humanDecided) {
+    // The shared cancel-obligation row is closed ONLY while it is a PENDING
+    // request naming this order and this payment. Any human decision
+    // (REJECTED/WITHDRAWN/APPROVED/...) and any row bound to another refund is
+    // left untouched.
+    const cancelRowClosable =
+      !completesCancelObligationRow ||
+      (priorRowData?.orderId === orderId &&
+        refundRowNamesPayment(priorRowData, razorpayPaymentId) &&
+        priorStatus === "PENDING");
+    if (
+      refundRowRefForCompletion &&
+      refundRowExisted &&
+      !completesCancelObligationRow &&
+      humanDecided
+    ) {
       // Record the money truth WITHOUT touching the decision status.
       tx.set(
         refundRowRefForCompletion,
@@ -5794,6 +5879,7 @@ export async function autoRefund(
     } else if (
       refundRowRefForCompletion &&
       refundRowExisted &&
+      cancelRowClosable &&
       !rowAlreadyCompleted &&
       !rowNamesAnotherRefund
     ) {

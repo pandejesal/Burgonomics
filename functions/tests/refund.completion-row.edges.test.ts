@@ -2,13 +2,15 @@
  * Refund release → operator-visible `refunds` row completion — BEHAVIOURAL
  * coverage of the paths refund.completion-row.test.ts only pins as source text.
  *
- * The completion step derives its row id as
- *   completionDocId = refundRequestId.replace(/^refundreq_/, "")
- * and only writes when `completionDocId !== refundRequestId` (a `refundreq_`
- * prefix was actually present), the id is a safe doc id, and the row EXISTS.
- * Partner keys that are not row-scoped (`cancel_refund_<orderId>`,
- * `ops_refund_<orderId>`) therefore must never touch `refunds`, and a
- * `refundreq_` key with no row must not invent one.
+ * The completion step derives its row id from the partner refund key:
+ *   `refundreq_<rowId>`       → `<rowId>`
+ *   `cancel_refund_<orderId>` → `refund_cancel_<orderId>` (the deterministic
+ *                              cancel-obligation row, covered separately by
+ *                              refund.cancel-obligation.completion.test.ts)
+ * and only writes when that id differs from the request key, is a safe doc id,
+ * and the row EXISTS. The full request key is therefore never used verbatim as
+ * a `refunds` doc id, a key that names no row (`ops_refund_<orderId>`) must not
+ * touch `refunds`, and a `refundreq_` key with no row must not invent one.
  *
  * Harness: the in-memory Firestore fake from payments.refund-request-id.test.ts
  * (doc get/set + runTransaction). Gateway is in mock mode, so no network.
@@ -177,10 +179,11 @@ describe("refund release completes the operator-visible refunds row", () => {
     expect(savedDocs["orders/ord_row_ok"].refundStatus).toBe("partially_refunded");
   });
 
-  // The partner cancel/ops keys are NOT row-scoped: `cancel_refund_<orderId>`
-  // and `ops_refund_<orderId>` must never be reinterpreted as a refunds doc id.
+  // The full partner key is never a refunds doc id: `ops_refund_<orderId>`
+  // addresses no row, and `cancel_refund_<orderId>` addresses only the
+  // deterministic obligation row (not the row seeded below under the full key).
   it.each(["cancel_refund_ord_scope_1", "ops_refund_ord_scope_1"])(
-    "never touches refunds for the non-row-scoped key %s",
+    "never uses the full request key as a refunds doc id (%s)",
     async (requestId) => {
       seedOrder("ord_scope_1", "pay_scope_1");
       // A row that happens to carry the FULL request key as its document id.
