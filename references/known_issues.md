@@ -309,7 +309,25 @@ Four gaps the r1 reply fix left open, found in review because they break in real
 
 ### Update, release hardening and live-state verification, 21 December 2026 (evening)
 
-- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`, 2026-12-22):**
+- **Fifth hardening wave (2026-12-22, root `18f8461`, customer `21643186`, partner `633e292`):**
+  Firestore rules (canonical + both mirrors, SHA-256 `974D197B…`) deny every client role
+  writes to server-owned Petpooja branch state (`petpoojaTaxes*`, `petpoojaItemCount*`,
+  `petpoojaDelist*`, `lastPetpoojaSync`, `packaging`), add Petpooja tax/sync keys to
+  `products` branch create/update masks, extend the legacy `menu/{branchId}/items` mask to
+  identity/dietary/image/combo/delist/tax/marketing fields, block deleting a branch with a
+  close marker, and bind branch chat updates to `channel_<branchId>`. Functions treat legacy
+  `CANCELED` as cancelled across payment confirmation/refund/verify/coupon paths, add
+  `READY_FOR_PICKUP`/`READY_TO_SERVE`/`CANCELED` to `deriveConfirmedLaterStatuses`, extend the
+  `payment.failed` no-downgrade guard to legacy captured/paid shapes, and validate Petpooja
+  callback client refs with `isSafeDocId` (parking unsafe refs as `unsafe_order_id`). Root
+  release tooling adds `orders (branchId, createdAt asc)` + Partner
+  `pos_sync_divergences (branchId, updatedAt desc)` index shapes (23/23 OK live), fixes 404
+  list false-PASS in the staff audit, adds deployed Petpooja config and non-ACTIVE worker
+  checks to readiness, rejects `ALLOW_LEGACY_CLAIM_ADMIN=true` in rollout, validates
+  PKCS#12/JKS structure in release secrets, and requires exact `<10-char Team ID>.<bundle>`
+  AASA appIDs + JavaScript content types on `.js` assets. Partner pins the server-owned
+  `isOpen` gate from the fresh read on `updateStore` and `bulkUpsert` open-store paths.
+- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`, 2026-12-22, after fifth wave):**
   Firestore 13/13 PASS, 0 blockers. Local profile 4 blockers (`PETPOOJA_ONLY=true`,
   non-live `RAZORPAY_KEY_ID`, missing `RAZORPAY_KEY_SECRET`, non-live customer
   `VITE_RAZORPAY_KEY_ID`) and 4 warnings (`VITE_PETPOOJA_ENABLED=false` in both
@@ -318,7 +336,8 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   `/health` PASS. Deployed runtime: 3 blockers (`api`-only with 0 Cloud
   Scheduler jobs, `PETPOOJA_ONLY=true`, missing VPC connector `burgonomics-conn`/
   `ALL_TRAFFIC`), 2 supporting warnings (Razorpay server keys, no courier env),
-  OTP PASS.
+  OTP PASS and deployed Petpooja config check PASS (enabled + credentials + live
+  URLs). Total 10 BLOCK / 6 WARN / 19 PASS.
 - **Deployed runtime (2026-12-21):** only `api` (GEN2, `asia-south1`). No VPC
   connector, no Razorpay key id/secret (webhook secret present), no
   Borzo/Shadowfax env or credentials, 0 scheduler jobs. The local production
@@ -370,15 +389,37 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   order. Local Android release builds need JDK 21 (Android Studio bundled JBR).
 - **Rules/indexes/data (2026-12-21, rules status refreshed 2026-12-22):** Firestore rules deployed are the
   2026-12-20 snapshot; repo rules have since advanced (`7a8b58ee`, `3211c31f`,
-  `87e56cc5`, `63f0c4f5`) and await an approved deploy (canonical and both app mirrors
-  byte-identical). Storage rules are one boundary character behind: the active
+  `87e56cc5`, `63f0c4f5`, `18f8461`) and await an approved deploy (canonical and
+  both app mirrors byte-identical SHA-256 `974D197B…`). Storage rules are one
+  boundary character behind: the active
   Storage ruleset (created 2026-12-02) has `< 5 MB`, the repo has `<= 5 MB`;
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
-  21/21 backend query shapes answer. No TTL policy is registered on either
+  all 23 preflight query shapes (22 backend + 1 Partner divergence) answered OK
+  on 2026-12-22. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root code `9eb694b5` (rules
-  `63f0c4f`; this docs snapshot follows on root `main`), customer `6bbfc288`,
-  partner `a938612`. Fourth hardening wave (2026-12-22): root `9eb694b5`
+- **Code fixes landed (repo only until deployed):** root code `18f8461` (rules
+  included; this docs snapshot follows on root `main`), customer `21643186`,
+  partner `633e292`. Fifth hardening wave (2026-12-22): root `18f8461` rules deny
+  all client writes to server-owned Petpooja branch state and branch delete when
+  a close marker is present, extend products branch masks with Petpooja
+  tax/sync/ghost fields, extend the legacy menu item mask to
+  identity/dietary/image/combo/delist/marketing keys, and bind branch chat
+  updates to `channel_<branchId>`; functions treat legacy `CANCELED` as
+  cancelled across payment confirmation/late-capture/verify/coupon paths, add
+  `READY_FOR_PICKUP`/`READY_TO_SERVE`/`CANCELED` to
+  `deriveConfirmedLaterStatuses`, extend the `payment.failed` no-downgrade guard
+  to legacy captured/paid shapes and amounts, and validate Petpooja callback
+  client refs with `isSafeDocId` (parking unsafe refs as `unsafe_order_id` and
+  hashing unsafe park doc ids); root release tooling adds the orders
+  `(branchId, createdAt asc)` and Partner pos_sync_divergences
+  `(branchId, updatedAt desc)` index shapes (23/23 verified live), fails closed
+  on 404 list responses in the staff audit, adds deployed Petpooja config +
+  non-ACTIVE worker checks to readiness, rejects `ALLOW_LEGACY_CLAIM_ADMIN=true`
+  in rollout, validates PKCS#12/JKS container structure, and requires exact
+  `<10-char Team ID>.<bundle>` AASA IDs plus JavaScript content types on `.js`
+  assets; partner `633e292` pins the server-owned `isOpen` gate from the fresh
+  read on `updateStore`/`bulkUpsert` open-store paths; customer `21643186` syncs
+  the rules mirror. Fourth hardening wave (2026-12-22): root `9eb694b5`
   replaces fail-open path-resolution main guards (`audit-staff-rule-access`,
   `verify-live-hosting`, `verify-firestore-indexes`) with suffix guards so
   symlink/case spellings cannot silently exit 0; sends `x-goog-user-project`

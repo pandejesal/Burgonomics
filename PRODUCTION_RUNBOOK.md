@@ -286,7 +286,8 @@ Current verified state on `burgonomics-prod`:
   `checkout-config` 503, stale live legal terms) and `/health` PASS. Deployed
   runtime: 3 blockers (`api`-only with 0 Cloud Scheduler jobs, `PETPOOJA_ONLY=true`,
   missing VPC connector `burgonomics-conn`/`ALL_TRAFFIC`), 2 supporting warnings
-  (Razorpay server keys, no courier env) and OTP PASS.
+  (Razorpay server keys, no courier env), OTP PASS and deployed Petpooja config
+  check PASS (enabled + credentials + live URLs); total 10 BLOCK / 6 WARN / 19 PASS.
 - **VPC egress (fixed in source 2026-12-21, not yet deployed):** the deployed
   `api` has no VPC connector. `functions/src/config/vpcEgress.ts`, imported first
   by `functions/src/index.ts`, now applies `burgonomics-conn` + `ALL_TRAFFIC` via
@@ -679,9 +680,10 @@ secret/variable names are in `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §2.6.
 **Still open (historical):**
 0. ~~Deploy `firestore.rules` + `firestore.indexes.json`~~ **Done earlier;
    superseded 2026-12-22:** the deployed Firestore ruleset is the 2026-12-20
-   snapshot and 47/47 composite indexes are READY (21/21 backend query shapes
-   answer). Repo rules have advanced since (`7a8b58ee`, `3211c31f`, `87e56cc5`,
-   `63f0c4f5`) and await an owner-approved `--only firestore` deploy (plus
+   snapshot and 47/47 composite indexes are READY (all 23 preflight query shapes
+   — 22 backend + 1 Partner divergence — answered OK on 2026-12-22). Repo rules
+   have advanced since (`7a8b58ee`, `3211c31f`, `87e56cc5`, `63f0c4f5`, `18f8461`)
+   and await an owner-approved `--only firestore` deploy (plus
    Storage rules `--only storage`); do not redeploy from this historical note
    without running the readiness/rollout gates.
 1. ~~Menu pipeline~~ DONE 2026-09-04: canonical `products` collection (server
