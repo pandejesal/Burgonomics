@@ -301,6 +301,23 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
   });
 
   describe("3. Full Atomic Guest Account Migration", () => {
+    it("refuses a reserved support/staff display name before any write", async () => {
+      const permanentUid = "usr_reserved_name";
+      savedDocs[`users/${permanentUid}`] = { name: "Original Name" };
+
+      const err: any = await migrateGuestAccount(
+        {
+          permanentUid,
+          name: "Burgonomics Support",
+        },
+        { uid: permanentUid },
+      ).catch((e) => e);
+
+      expect(err.code).toBe("MIGRATION_NAME_RESERVED");
+      expect(err.statusCode).toBe(400);
+      expect(savedDocs[`users/${permanentUid}`].name).toBe("Original Name");
+    });
+
     it("relins orders, deduplicates addresses, migrates cart, and mints no loyalty bonus", async () => {
       const guestSessionId = "sess_guest_abc_999";
       const permanentUid = "usr_aarav_phone_999";

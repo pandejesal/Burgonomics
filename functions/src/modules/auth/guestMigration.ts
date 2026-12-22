@@ -266,6 +266,25 @@ export async function migrateGuestAccount(
   const input = MigrateGuestSchema.parse(rawInput);
   const { guestSessionId, anonymousUid, permanentUid, phone, email, name, addresses, guestProof } = input;
 
+  // Firestore rules reserve these profile names so a message's senderName can
+  // never impersonate brand support; the Admin SDK path must enforce the same
+  // invariant (Admin writes bypass the rules).
+  const reservedName = typeof name === "string" ? name.trim().toLowerCase() : "";
+  if (
+    reservedName === "burgonomics support" ||
+    reservedName === "support" ||
+    reservedName === "administrator" ||
+    reservedName === "staff member" ||
+    reservedName === "customer"
+  ) {
+    const e = new Error(
+      "Migration refused: that display name is reserved for Burgonomics support or staff.",
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_NAME_RESERVED";
+    e.statusCode = 400;
+    throw e;
+  }
+
   // In-function authn bind: the migration target must be the caller's own
   // verified UID. Migrating INTO someone else's account is refused even if a
   // route ever passes a caller-supplied permanentUid through unchecked.
