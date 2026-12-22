@@ -664,6 +664,22 @@ describe("marker-bearing processing rows and POS-originated retirement", () => {
     expect(planPetpoojaOrderCancel(order).kind).toBe("defer");
   });
 
+  it("a pending_retry row carrying a send claim defers instead of recording a terminal not_pushed", () => {
+    // A sender that crashed after taking the send claim can leave
+    // `pending_retry` stamped over a claim it never cleared. That row is NOT
+    // provably absent from the POS, so recording the terminal `not_pushed`
+    // would mean no cancel was ever POSTed while the kitchen holds a live
+    // ticket - and nothing re-opens a terminal row.
+    const withClaim = {
+      petpoojaStatus: "pending_retry",
+      petpoojaPushClaimedAt: Date.now() - PETPOOJA_CANCEL_CLAIM_TTL_MS - 60_000,
+    };
+    expect(planPetpoojaOrderCancel(withClaim).kind).toBe("defer");
+    // No claim: the row really was never sent, so the skip stands.
+    const noClaim = { petpoojaStatus: "pending_retry" };
+    expect(planPetpoojaOrderCancel(noClaim).kind).toBe("skip");
+  });
+
   it("POS-originated cancel obligation retires a pending outbound intent without a vendor POST", async () => {
     seedOrder("ord_pos_originated", {
       petpoojaOrderId: "POS-ORIG",

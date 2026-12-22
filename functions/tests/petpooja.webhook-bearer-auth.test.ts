@@ -283,8 +283,30 @@ describe("inbound callback authentication — 401 without the bearer token", () 
     }
   );
 
-  it("401s a contradictory terminal callback without cancelling or parking a refund", async () => {
+  it("names an invalid token as invalid instead of blaming a missing bearer header", async () => {
+    // Petpooja's documented callback header is `x-petpooja-token`. A WRONG
+    // value there used to be reported as a missing/malformed Authorization
+    // bearer, which sent operators to the wrong cause.
     seedLinkedOrder();
+    const wrongHeader = await invokeWebhook(
+      "/petpooja/webhook",
+      { order_id: ORDER_ID, restID: REST, orderID: ORDER_ID, status: "Accept" },
+      { "x-petpooja-token": "not-the-token" }
+    );
+    expect(wrongHeader.status).toBe(401);
+    expect(wrongHeader.reachedHandler).toBe(false);
+    expect(JSON.stringify(wrongHeader.body)).toContain("Invalid Petpooja webhook token");
+
+    const noCredential = await invokeWebhook(
+      "/petpooja/webhook",
+      { order_id: ORDER_ID, restID: REST, orderID: ORDER_ID, status: "Accept" },
+      {}
+    );
+    expect(noCredential.status).toBe(401);
+    expect(JSON.stringify(noCredential.body)).toContain("Missing Petpooja webhook token");
+  });
+
+  it("401s a contradictory terminal callback without cancelling or parking a refund", async () => {    seedLinkedOrder();
     const before = JSON.stringify(savedDocs[`orders/${ORDER_ID}`]);
 
     const result = await invokeWebhook(

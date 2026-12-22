@@ -368,6 +368,23 @@ describe("Item On/Off — documented itemID array", () => {
       .toEqual({ httpStatus: 503, body: DOCUMENTED_STOCK_FAILED });
   });
 
+  it("answers a payload that asserts nothing (Do Not Track) with HTTP 200, never the retryable 503", () => {
+    // `in_stock: 2` is Petpooja's documented "Do Not Track" and asserts no
+    // stock state. A 503 there invited endless vendor redelivery of a payload
+    // that can never succeed (and a fresh audit row per attempt).
+    expect(
+      stockWebhookReply({
+        outcome: "ignored",
+        retryable: false,
+        permanentNoop: true,
+        reason: "Do Not Track",
+      })
+    ).toEqual({ httpStatus: 200, body: DOCUMENTED_STOCK_OK });
+    // A parked toggle (cause fixable later) keeps the redelivery signal.
+    expect(stockWebhookReply({ outcome: "ignored", retryable: false, reason: "unlinked outlet" }))
+      .toEqual({ httpStatus: 503, body: DOCUMENTED_STOCK_FAILED });
+  });
+
   it("keeps the fail-closed 503 for a redelivery, with the documented failure body", () => {
     expect(stockWebhookReply({ outcome: "retry", retryable: true, reason: "conflict" })).toEqual({
       httpStatus: 503,

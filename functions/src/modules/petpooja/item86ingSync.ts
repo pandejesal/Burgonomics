@@ -326,11 +326,27 @@ export interface PetpoojaStockWebhookResult {
   outcome: "applied" | "ignored" | "retry" | "partial" | "refused";
   retryable: boolean;
   reason?: string;
+  /**
+   * True only when the payload made NO stock assertion at all (Petpooja's
+   * documented "2 = Do Not Track", or a missing/unknown flag). That is a
+   * permanent no-op: redelivery can never change anything, so the vendor reply
+   * must be 200 and not the retryable 503 used for a parked toggle that a
+   * retry (or an ops fix) could still settle.
+   */
+  permanentNoop?: boolean;
 }
 
 const stockIgnored = (reason?: string): PetpoojaStockWebhookResult => ({
   outcome: "ignored",
   retryable: false,
+  ...(reason ? { reason } : {}),
+});
+
+/** A payload that asserts nothing: 200, never the retryable 503. */
+const stockIgnoredPermanently = (reason?: string): PetpoojaStockWebhookResult => ({
+  outcome: "ignored",
+  retryable: false,
+  permanentNoop: true,
   ...(reason ? { reason } : {}),
 });
 
@@ -390,7 +406,15 @@ export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
   // vendor caller "success", so a toggle parked on an unlinked outlet, a
   // missing product or a partial batch was never redelivered after ops fixed
   // the cause. 503 releases the replay claim and keeps the toggle retryable.
+  //
+  // EXCEPTION: a payload that asserts nothing at all (`in_stock: 2` = Do Not
+  // Track, or an omitted/unknown flag) is a permanent no-op - redelivery can
+  // never succeed - so it answers 200. Reusing the 503 there invited endless
+  // vendor redelivery and a fresh audit row per attempt.
   if (result?.outcome === "ignored" || result?.outcome === "partial") {
+    if (result?.outcome === "ignored" && result.permanentNoop === true) {
+      return { httpStatus: 200, body: PETPOOJA_STOCK_OK };
+    }
     return { httpStatus: 503, body: PETPOOJA_STOCK_FAILED };
   }
   return { httpStatus: 200, body: PETPOOJA_STOCK_FAILED };
@@ -672,8 +696,8 @@ export async function handlePetpoojaStockWebhook(
   const flagIsUnavailable =
     in_stock === 0 || in_stock === "0" || in_stock === false;
   if (!flagIsAvailable && !flagIsUnavailable) {
-    return stockIgnored(
-      "stock flag is Do Not Track or unrecognised — the vendor made no stock assertion, nothing applied"
+    return stockIgnoredPermanently(
+      "stock flag is Do Not Track or unrecognised - the vendor made no stock assertion, nothing applied"
     );
   }
   const inStockBool = flagIsAvailable;

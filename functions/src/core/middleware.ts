@@ -992,13 +992,17 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
     res.status(401).json({ error: "Unauthorized: Petpooja webhook not configured" });
     return;
   }
-  if (bearer === null) {
+  if (!presentedToken) {
     console.warn(
-      "[Petpooja Auth] denied: missing or malformed Authorization bearer header"
+      "[Petpooja Auth] denied: no Petpooja credential presented (Authorization bearer or x-petpooja-token)"
     );
-    res.status(401).json({ error: "Unauthorized: Missing or malformed Petpooja bearer token" });
+    res.status(401).json({ error: "Unauthorized: Missing Petpooja webhook token" });
     return;
   }
-  console.warn("[Petpooja Auth] denied: bearer token did not match the expected Petpooja token");
-  res.status(401).json({ error: "Unauthorized: Invalid Petpooja bearer token" });
+  // A token WAS presented (Bearer or x-petpooja-token) but it did not match.
+  // Naming the bearer header here told a vendor using the documented
+  // x-petpooja-token header that its header was missing - sending operators to
+  // the wrong cause.
+  console.warn("[Petpooja Auth] denied: presented Petpooja token did not match the expected token");
+  res.status(401).json({ error: "Unauthorized: Invalid Petpooja webhook token" });
 }

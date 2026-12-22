@@ -961,7 +961,7 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
           // Also respect active in-flight pusher lease so we never race or clobber an active competitor
           if (
             data.petpoojaPushClaimedAt &&
-            isLeaseFresh(data.petpoojaPushClaimedAt, now, CLAIM_TTL_MS)
+            isLeaseFresh(data.petpoojaPushClaimedAt, now, PETPOOJA_PUSH_CLAIM_TTL_MS)
           ) {
             continue;
           }
@@ -1125,7 +1125,7 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         const now = nowFn();
         if (
           data.petpoojaPushClaimedAt &&
-          isLeaseFresh(data.petpoojaPushClaimedAt, now, CLAIM_TTL_MS)
+          isLeaseFresh(data.petpoojaPushClaimedAt, now, PETPOOJA_PUSH_CLAIM_TTL_MS)
         ) {
           return;
         }
@@ -1202,7 +1202,7 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
               const freshData = freshSnap?.data() || {};
               if (
                 freshData.petpoojaPushClaimedAt &&
-                isLeaseFresh(freshData.petpoojaPushClaimedAt, nowFn(), CLAIM_TTL_MS)
+                isLeaseFresh(freshData.petpoojaPushClaimedAt, nowFn(), PETPOOJA_PUSH_CLAIM_TTL_MS)
               ) {
                 isBusyDeferred = true;
               }

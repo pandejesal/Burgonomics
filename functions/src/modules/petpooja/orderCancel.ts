@@ -341,6 +341,24 @@ export function planPetpoojaOrderCancel(
     // soon as the push settles or its claim expires.
     return { kind: "defer", reason: "KOT push lease is live" };
   }
+  // A `pending_retry` row is normally "provably never sent". That proof does
+  // NOT hold when a send-claim timestamp survives (a sender crashed between
+  // the claim and its ack, or the durable queue stamped `pending_retry` over a
+  // claim it never cleared): the KOT may be live at the POS. Recording the
+  // terminal `not_pushed` there would mean no cancel was ever POSTed while the
+  // kitchen holds a live ticket. Defer instead - the KOT lane parks such rows
+  // `reconciliation_required` (eligible), or the retry succeeds and the row
+  // becomes eligible once the acceptance marker lands.
+  if (
+    !isPosCancelEligible(order) &&
+    posSyncStatuses(order).includes("pending_retry") &&
+    numberField(order?.petpoojaPushClaimedAt) > 0
+  ) {
+    return {
+      kind: "defer",
+      reason: "KOT send claim exists with an unresolved outcome - the POS may hold this order",
+    };
+  }
   if (mirrorOnlyProcessing) {
     // The push lease is NOT live (checked above), so the POST is settled. A
     // deferred mirror-only row would be re-decided as `pending` on every tick

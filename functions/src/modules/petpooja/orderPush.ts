@@ -2567,6 +2567,24 @@ const ACCEPTANCE_SETTLED_STATUSES: ReadonlySet<string> = new Set([
  * only would overwrite that outcome and null its claims, silently dropping a
  * manual-reconciliation park the operator still owes.
  */
+/**
+ * True when the row already records a POS SETTLEMENT, with or without an
+ * acceptance id: `synced` is the status the push itself writes after a
+ * successful send, and the crash lane already treats it as a dedupe
+ * (`petpooja.scheduler.ts` skips `synced`). A bare `synced` row (status
+ * recorded, acceptance markers lost to an out-of-band edit or a migration gap)
+ * therefore must not be POSTed by the manual push path either - the same
+ * condition that keeps it out of the retry lane keeps it out of the KOT lane,
+ * so a double-tap cannot fire a duplicate KOT for an order the POS already has.
+ */
+export function hasSettledPosPushMarker(row: any): boolean {
+  if (!row) return false;
+  if (row.petpoojaOrderId || row.petpoojaAcceptedNoId) return true;
+  const canonical = typeof row.petpoojaStatus === "string" ? row.petpoojaStatus.trim().toLowerCase() : "";
+  const mirror = typeof row.petpoojaSyncStatus === "string" ? row.petpoojaSyncStatus.trim().toLowerCase() : "";
+  return canonical === "synced" || mirror === "synced";
+}
+
 export function strandedAcceptanceRepairPatch(order: any): Record<string, any> | null {
   const posOrderId =
     typeof order?.petpoojaOrderId === "string" ? order.petpoojaOrderId.trim() : "";
@@ -3742,7 +3760,7 @@ export async function pushOrderToPetpooja(
   //  - `petpoojaOrderId`  — accepted, POS told us its id.
   //  - `petpoojaAcceptedNoId` — accepted, POS omitted the id (see the ack
   //    handling below). The order IS at the POS either way, so both dedupe.
-  if (order.petpoojaOrderId || order.petpoojaAcceptedNoId) {
+  if (hasSettledPosPushMarker(order)) {
     // W2-R6-F1: an acceptance marker must never be a BARE return. If the row
     // still carries a non-acceptance status (a crashed ack write, a non-atomic
     // queue stamp, an operator resolution), answer "already pushed" AND record
@@ -3856,7 +3874,7 @@ export async function pushOrderToPetpooja(
         // W2-R6-F1: the same transaction RECORDS the canonical acceptance
         // status when the marker landed without it (a crashed ack write can
         // leave `processing` behind), so a claimed row cannot be stranded here.
-        if (data.petpoojaOrderId || data.petpoojaAcceptedNoId) {
+        if (hasSettledPosPushMarker(data)) {
           const repair = strandedAcceptanceRepairPatch(data);
           if (repair) {
             tx.set(orderDoc.ref, repair, { merge: true });
