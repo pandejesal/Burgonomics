@@ -74,6 +74,7 @@ export default defineConfig({
             "tests/rules.notifications-brand-mask.emulator.test.ts",
             "tests/rules.public-surfaces.emulator.test.ts",
             "tests/rules.registry-branch-scope.emulator.test.ts",
+            "tests/rules.petpooja-server-owned.emulator.test.ts",
           ]),
     ],
   },
