@@ -9,10 +9,10 @@ it. Items marked **[BLOCKING]** hold up store submission or legal compliance.
 > Nothing here is a secret — but production keys (section E) must be set in the
 > hosting dashboard / `functions/.env`, NEVER pasted into chat or docs.
 
-> **HL Road readiness (2026-12-22):** Petpooja live production keys/endpoints,
+> **HL Road readiness (2026-12-23):** Petpooja live production keys/endpoints,
 > the HL Road outlet binding (`petpoojaStoreId: dzk8i3gy`, numeric alias
 > `135148`), the 47 POS-mapped products and a live menu sync are verified, and
-> production Firestore readiness is 13/13 PASS. Borzo production credentials and
+> production Firestore readiness is 12/13 PASS (the hourly menu sync is 35h stale > 24h because the api-only deployment has no scheduler job). Borzo production credentials and
 > the callback are configured (read-only quotes: 69.49 before the pin correction,
 > 75.07 after; callbacks confirmed enabled, no IP whitelist needed; wallet still
 > pending), and the Shadowfax Hyperlocal request was submitted. The two-day HL
