@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `526730c` (historical folder label `2026-12-17`) — **provenance caveat (2026-12-22): partner HEAD has since advanced through `633e292` to `a63f98d`, so this artifact predates the rules/test hardening and must be rebuilt from current HEAD before it is treated as the production upload candidate**; checklist last reviewed 2026-12-22
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `526730c` (historical folder label `2026-12-17`) — **provenance caveat (2026-12-22): partner HEAD has since advanced through `633e292` to `0ade948`, so this artifact predates the rules/test hardening and must be rebuilt from current HEAD before it is treated as the production upload candidate**; checklist last reviewed 2026-12-22
 
 ---
 
@@ -140,7 +140,7 @@ All required **binaries** are organized (the
 current signed partner build is a locally signed production build from partner
 HEAD `526730c` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); **provenance caveat
-(2026-12-22): partner HEAD is now `a63f98d`, so rebuild the signed partner AAB
+(2026-12-22): partner HEAD is now `0ade948`, so rebuild the signed partner AAB
 from current HEAD before treating this folder as the final production upload
 candidate**; the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
@@ -184,7 +184,7 @@ client-handover/
 > upload that artifact. Partner's `code3` artifact (locally built from
 > HEAD `526730c`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
 > historical; not a CI lane version bump) is a production build but its source
-> `526730c` predates current partner HEAD `a63f98d` — rebuild the signed partner
+> `526730c` predates current partner HEAD `0ade948` — rebuild the signed partner
 > AAB from current HEAD before treating it as the final upload candidate; it
 > supersedes the 2026-12-16 `code2` build.
 
@@ -292,7 +292,7 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **Phone Screenshots**: `[NEEDS: authenticated re-capture of the current build (owner/test credentials)]` The existing local PNGs under `client-handover/screens/02-partner-app-new/` are unverified 2026-09 captures (several are identical login screens) and must NOT be uploaded. Re-capture after sign-in, then pick verified screens.
 4. Under **Releases**:
    - Upload `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-     (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`) **only after rebuilding it from current partner HEAD `a63f98d`** — the 2026-12-20 artifact was built from older source `526730c` and is not the current production upload candidate without that rebuild.
+     (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`) **only after rebuilding it from current partner HEAD `0ade948`** — the 2026-12-20 artifact was built from older source `526730c` and is not the current production upload candidate without that rebuild.
      The older `2026-12-16/...-code2.aab` is superseded - do not upload it.
    - Review and rollout.
 
