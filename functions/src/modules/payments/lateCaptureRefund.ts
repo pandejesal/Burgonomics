@@ -1,7 +1,7 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { hasRecordedPosAcceptance } from "../petpooja/orderPush";
-import { COMPLETED_STATUS_CODES, EXPIRY_SWEEP_CANCELLATION_ORIGIN, CANCELLATION_ORIGIN_FIELD } from "../orders/orderStatus";
+import { COMPLETED_STATUS_CODES, EXPIRY_SWEEP_CANCELLATION_ORIGIN, CANCELLATION_ORIGIN_FIELD, isCancelledOrderStatusCode } from "../orders/orderStatus";
 import { autoRefund } from "./razorpay.service";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 
@@ -220,7 +220,7 @@ function isCustomerInitiatedCancellation(order: any): boolean {
  * Pure and order-shaped: callers pass the freshest snapshot they hold.
  */
 export function planLateCaptureRefund(order: any): LateCaptureEligibility {
-  if (statusCodeOf(order) !== "CANCELLED") {
+  if (!isCancelledOrderStatusCode(statusCodeOf(order))) {
     // Not a cancelled order: the normal confirm path owns this capture.
     return { eligible: false, reason: "order_not_expired" };
   }
@@ -848,7 +848,7 @@ export async function refundLateCaptureOnCancelledOrder(
   }
   const order = (snap.data() || {}) as Record<string, any>;
 
-  if (statusCodeOf(order) !== "CANCELLED") {
+  if (!isCancelledOrderStatusCode(statusCodeOf(order))) {
     // Not a cancelled order: the normal confirm path owns this capture.
     return { refunded: false, reason: "order_not_expired" };
   }

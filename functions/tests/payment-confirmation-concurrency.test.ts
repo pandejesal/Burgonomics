@@ -449,6 +449,79 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(keysWithPrefix("coin_transactions/")).toHaveLength(0);
   });
 
+  it.each(["READY_FOR_PICKUP", "READY_TO_SERVE"])(
+    "isolated later-status guard: pending + %s (terminal:false) is not regressed by a late verify",
+    async (code) => {
+      control.seed(
+        "orders/order_later_1",
+        transferredOrder({
+          paymentStatus: "pending",
+          status: {
+            code,
+            label: code === "READY_FOR_PICKUP" ? "Ready for pickup" : "Ready to serve",
+            kind: "in_progress",
+            terminal: false,
+          },
+          deliveryOtpHash: "LATER_HASH",
+        }),
+      );
+
+      const res: any = await verifyPayment(
+        validParams("order_later_1", "pay_later_1"),
+      );
+
+      const order = docs.get("orders/order_later_1")!.data;
+      expect(order.status).toMatchObject({ code });
+      expect(order.deliveryOtpHash).toBe("LATER_HASH");
+      expect(order.paymentStatus).not.toBe("completed");
+      expect(res.deliveryOtp).toBeUndefined();
+      expect(confirmAudits()).toHaveLength(0);
+      expect(keysWithPrefix("coin_transactions/")).toHaveLength(0);
+    }
+  );
+
+  it.each([
+    ["bare string", { status: "CANCELED" }],
+    [
+      "status object without terminal flag",
+      { status: { code: "CANCELED", label: "Canceled", kind: "cancelled" } },
+    ],
+  ])(
+    "legacy CANCELED alias (%s) is never confirmed by verify and follows the late-capture refund path",
+    async (_label, statusExtra) => {
+      control.seed(
+        "orders/order_cancel_1",
+        transferredOrder({
+          paymentStatus: "pending",
+          cancellationReason: "payment_not_completed",
+          cancellationOrigin: "expiry_sweep",
+          ...statusExtra,
+        }),
+      );
+
+      const err: any = await verifyPayment(
+        validParams("order_cancel_1", "pay_cancel_1"),
+      ).then(
+        (x) => x,
+        (e) => e,
+      );
+      expect(err?.code).toBe("ORDER_TERMINAL");
+      expect(err?.statusCode).toBe(409);
+
+      const order = docs.get("orders/order_cancel_1")!.data;
+      expect(order.status).toEqual(statusExtra.status);
+      expect(order.paymentStatus).not.toBe("completed");
+      expect(order.payment?.razorpayPaymentId).toBe("pay_cancel_1");
+      expect(order.refundedTotalPaise).toBeGreaterThan(0);
+      expect(docs.get("unmatched_payments/ump_term_pay_cancel_1")!.data).toMatchObject({
+        status: "auto_refunded",
+        reason: "capture_after_expiry_refunded",
+        orderStatus: "CANCELED",
+      });
+      expect(confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))).toHaveLength(0);
+    }
+  );
+
   it("isolated terminal guard: pending + DELIVERED (terminal) is not regressed by a late verify", async () => {
     control.seed(
       "orders/order_term_1",

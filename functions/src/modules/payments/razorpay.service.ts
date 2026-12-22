@@ -21,7 +21,7 @@ import {
   markPaymentVerificationInFlight,
   clearPaymentVerificationInFlight,
 } from "../orders/paymentGate";
-import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { COMPLETED_STATUS_CODES, isCancelledOrderStatusCode } from "../orders/orderStatus";
 import { cancelRefundRequestId } from "../orders/cancelRefundObligation";
 import { isOrderOwnedByCanonicalUid } from "../orders/orderOwnership";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
@@ -470,10 +470,13 @@ export function deriveConfirmedLaterStatuses(
   return new Set<string>([
     "PREPARING",
     "READY",
+    "READY_FOR_PICKUP",
+    "READY_TO_SERVE",
     "OUT_FOR_DELIVERY",
     "IN_TRANSIT",
     ...completedCodes,
     "CANCELLED",
+    "CANCELED",
     "REFUNDED",
   ]);
 }
@@ -1037,7 +1040,7 @@ async function handleTerminalLateCapture(args: {
   let lateCaptureRefunded = false;
   let lateCaptureRefundId: string | null = null;
   let lateCaptureParkReason: string | null = null;
-  if (!isRefunded && orderStatus === "CANCELLED") {
+  if (!isRefunded && isCancelledOrderStatusCode(orderStatus)) {
     try {
       const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
       const outcome: any = await refundLateCaptureOnCancelledOrder({
@@ -2496,7 +2499,8 @@ export async function verifyPayment(
     };
   });
   const statusBeforeSplit = preSplitTruth.statusCode;
-  const TERMINAL_CANCEL_REFUND = statusBeforeSplit === "CANCELLED" || statusBeforeSplit === "REFUNDED";
+  const TERMINAL_CANCEL_REFUND =
+    isCancelledOrderStatusCode(statusBeforeSplit) || statusBeforeSplit === "REFUNDED";
   if (TERMINAL_CANCEL_REFUND) {
     // P1-C layer 2 — the cancellation race's tail. Razorpay cannot close an
     // order, so a capture can still land after the order was cancelled. Parking
@@ -2513,7 +2517,7 @@ export async function verifyPayment(
     // generic `capture_on_cancelled_order` erased the only explanation ops had
     // (R29 used to pin that loss).
     let lateCaptureParkReason: string | null = null;
-    if (statusBeforeSplit === "CANCELLED") {
+    if (isCancelledOrderStatusCode(statusBeforeSplit)) {
       const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
       const outcome = await refundLateCaptureOnCancelledOrder({
         orderId,
@@ -3617,7 +3621,7 @@ async function finishVerifiedPayment(args: {
       fresh?.terminal === true;
     const terminalCheck = isOrderTerminalForRouteTransfer(fresh);
     const terminalCanceledOrRefunded =
-      normalized === "CANCELLED" ||
+      isCancelledOrderStatusCode(normalized) ||
       normalized === "REFUNDED" ||
       terminalCheck.isTerminal;
     const hasHash = hasDeliveryOtpHash(fresh);

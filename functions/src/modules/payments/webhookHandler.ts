@@ -8,7 +8,8 @@ import { captureErrorSnapshot } from "../../core/errors";
 import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
 import { guardCaptureFulfillment, captureGateAllowsConfirm, orderStatusCode, isTerminalOrderStatus, isOrderLifecycleConfirmedOrLater } from "./captureFulfillment";
-import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { COMPLETED_STATUS_CODES, CANCELLED_STATUS_CODES, isCancelledOrderStatusCode } from "../orders/orderStatus";
+import { hasCapturedPayment } from "../orders/paymentGate";
 import { applyRefundToMonthlyFee } from "./monthlyFee";
 import { deliverCaptureRecoveryAlert, queueRefundCorrectionInTx, repairSettlementCaptureInTx } from "./settlementCaptureRecovery";
 import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
@@ -39,7 +40,7 @@ export function deriveWebhookConfirmedLater(
     "OUT_FOR_DELIVERY",
     "IN_TRANSIT",
     ...completedCodes,
-    "CANCELLED",
+    ...CANCELLED_STATUS_CODES,
     "REFUNDED",
   ]);
 }
@@ -1969,7 +1970,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             "./lateCaptureRefund"
           );
           const lateCapturePlan = planLateCaptureRefund(freshOrder);
-          const isCancelledOrder = orderStatusCode(freshOrder) === "CANCELLED";
+          const isCancelledOrder = isCancelledOrderStatusCode(orderStatusCode(freshOrder));
           const lateCaptureCapture = isCancelledOrder && !!razorpayPaymentId;
           let lateCaptureRefunded = false;
           let lateCaptureRefundId: string | null = null;
@@ -2038,7 +2039,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // this the slot stays `reserved` (counting against the cap) until the
           // expiry worker, which never frees a slot the gateway may capture.
           const freshStatus = orderStatusCode(freshOrder);
-          if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
+          if (isCancelledOrderStatusCode(freshStatus) || freshStatus === "REFUNDED") {
             // NOT status alone: CANCELLED settles only when the late-capture
             // helper proved `refunded:true`; a pending/failed/ineligible
             // (staff-queued) refund keeps the slot reserved. REFUNDED is the
@@ -2100,9 +2101,20 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             if (!fresh.exists || !orderData) {
               return { outcome: "unknown" as const, orderData: undefined as any };
             }
+            const paidStatus = (value: unknown): boolean => {
+              const status = String(value ?? "").trim().toLowerCase();
+              return status === "completed" || status === "captured" || status === "paid";
+            };
+            // Monotonic guard covers the full captured/paid family: legacy
+            // orders may record capture only as a nested/dotted payment.status,
+            // a positive captured amount, or the top-level paymentStatus. The
+            // bare top-level status is included only for this no-downgrade
+            // check (never as kitchen admission proof).
             const alreadyPaid =
-              orderData.paymentStatus === "completed" ||
-              orderData?.payment?.status === "completed";
+              paidStatus(orderData.paymentStatus) ||
+              paidStatus(orderData?.payment?.status) ||
+              paidStatus(orderData?.["payment.status"]) ||
+              hasCapturedPayment(orderData);
             const recordedPaymentId =
               orderData.payment?.razorpayPaymentId ??
               orderData["payment.razorpayPaymentId"] ??

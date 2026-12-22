@@ -317,6 +317,47 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
     }
   });
 
+  it("treats a legacy US-spelled CANCELED status (bare or object) as cancelled and refunds its late capture", async () => {
+    savedDocs["orders/ord_cust_canceled_bare"] = customerCancelledBeforeAcceptance(
+      "ord_cust_canceled_bare",
+      { status: "CANCELED" }
+    );
+    savedDocs["orders/ord_cust_canceled_obj"] = customerCancelledBeforeAcceptance(
+      "ord_cust_canceled_obj",
+      {
+        status: { code: "CANCELED", label: "Canceled", kind: "cancelled", terminal: true },
+      }
+    );
+    try {
+      for (const orderId of ["ord_cust_canceled_bare", "ord_cust_canceled_obj"]) {
+        const outcome = await refundLateCaptureOnCancelledOrder({
+          orderId,
+          razorpayPaymentId: `pay_${orderId}`,
+          razorpayOrderId: `rzp_${orderId}`,
+          capturedAmountPaise: 25000,
+          source: "webhook_capture_after_cancellation",
+        });
+        expect(outcome).toMatchObject({
+          refunded: true,
+          reason: "captured_after_customer_cancel",
+        });
+        const order = savedDocs[`orders/${orderId}`];
+        // Never resurrected/overwritten: the legacy status spelling survives.
+        expect(order.status).toEqual(
+          orderId.endsWith("_bare") ? "CANCELED" : expect.objectContaining({ code: "CANCELED" })
+        );
+        expect(order.refundedTotalPaise).toBe(25000);
+        expect(parkedDoc(`pay_${orderId}`)).toMatchObject({
+          status: "auto_refunded",
+          reason: "capture_after_customer_cancel_refunded",
+        });
+      }
+      expect(control.refundPosts).toHaveLength(2);
+    } finally {
+      restore();
+    }
+  });
+
   it("does NOT refund a cancellation that happened AFTER kitchen acceptance — still needs_review", async () => {
     // The customer cancelled while the kitchen was cooking (the owner window
     // allows cancelling up to PREPARING). Food exists; a human decides.
@@ -987,6 +1028,21 @@ describe("planLateCaptureRefund — the capability boundary", () => {
         })
       )
     ).toEqual({ eligible: false, reason: "kitchen_ticket_accepted" });
+    // Legacy US spelling is the same cancelled state (bare string and object).
+    expect(
+      planLateCaptureRefund(
+        customerCancelledBeforeAcceptance("ord_canceled_bare", {
+          status: "CANCELED",
+        })
+      )
+    ).toEqual({ eligible: true, kind: "customer_cancelled_before_acceptance" });
+    expect(
+      planLateCaptureRefund(
+        customerCancelledBeforeAcceptance("ord_canceled_obj", {
+          status: { code: "CANCELED", label: "Canceled", kind: "cancelled", terminal: true },
+        })
+      )
+    ).toEqual({ eligible: true, kind: "customer_cancelled_before_acceptance" });
     // Live orders belong to the normal confirm path.
     expect(
       planLateCaptureRefund({

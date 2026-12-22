@@ -946,7 +946,10 @@ describe("handlePetpoojaWebhook — untrusted terminal status (POS-03)", () => {
       { authenticated: false }
     );
     const park = savedDocs["unmatched_petpooja_orders/upo_ord_pos3_long"];
-    expect(park.reason).toBe("untrusted_terminal_status");
+    // The oversized orderID is not a valid doc-id candidate (isSafeDocId
+    // length limit), so the event parks early as unsafe_order_id; every
+    // caller-controlled field in the review record is still bounded below.
+    expect(park.reason).toMatch(/^unsafe_order_id\b/);
     expect(typeof park.rawStatus).toBe("string");
     expect(park.rawStatus.startsWith("CANCELLED")).toBe(true);
     expect(park.rawStatus.length).toBeLessThanOrEqual(200);

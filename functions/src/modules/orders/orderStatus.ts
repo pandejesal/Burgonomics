@@ -146,6 +146,20 @@ export const COMPLETED_STATUS_CODES: ReadonlySet<string> = Object.freeze(
 );
 
 /**
+ * Both spellings of the cancelled end-state. Legacy documents and the US
+ * spelling still arrive as `CANCELED`; `bumpStatus` and route transfers already
+ * honour it, so payment confirmation/refund lanes must treat the alias as the
+ * same cancelled order (never confirmed, always late-capture refunded/parked).
+ */
+export const CANCELLED_STATUS_CODES: ReadonlySet<string> = Object.freeze(
+  new Set<string>(["CANCELLED", "CANCELED"])
+);
+
+export function isCancelledOrderStatusCode(code: unknown): boolean {
+  return CANCELLED_STATUS_CODES.has(String(code ?? "").trim().toUpperCase());
+}
+
+/**
  * Normalizes an `expectedStatus` into the set of Delivery codes that count as
  * THE SAME visible state (G1): the raw value when the caller already speaks
  * canonical Delivery vocabulary (case-insensitively), plus the fulfillment-

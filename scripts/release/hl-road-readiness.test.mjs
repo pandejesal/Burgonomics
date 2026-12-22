@@ -1102,7 +1102,19 @@ function deployedCheckById(result) {
   return Object.fromEntries(result.checks.map((c) => [c.id, c]));
 }
 
+const DEPLOYED_PETPOOJA_ENV = {
+  PETPOOJA_ENABLED: "true",
+  PETPOOJA_APP_KEY: "present-app-key",
+  PETPOOJA_APP_SECRET: "present-app-secret",
+  PETPOOJA_ACCESS_TOKEN: "present-access-token",
+  PETPOOJA_WEBHOOK_SECRET: "present-petpooja-hook",
+  PETPOOJA_MENU_URL: "https://pponlineordercb.petpooja.com/mapped_restaurant_menus",
+  PETPOOJA_ORDER_URL: "https://pponlineordercb.petpooja.com/save_order",
+  PETPOOJA_CANCEL_URL: "https://pponlineordercb.petpooja.com/update_order_status",
+};
+
 const DEPLOYED_AUDIT_ENV = {
+  ...DEPLOYED_PETPOOJA_ENV,
   PETPOOJA_ONLY: "true",
   RAZORPAY_KEY_ID: "",
   RAZORPAY_KEY_SECRET: "",
@@ -1114,6 +1126,7 @@ const DEPLOYED_AUDIT_ENV = {
 };
 
 const DEPLOYED_FULL_ROLLOUT_ENV = {
+  ...DEPLOYED_PETPOOJA_ENV,
   PETPOOJA_ONLY: "false",
   RAZORPAY_KEY_ID: "rzp_live_TestKey123456",
   RAZORPAY_KEY_SECRET: "present-key-secret",
@@ -1334,6 +1347,99 @@ test("deployed runtime checks VPC connector/egress when the snapshot carries vpc
   )["live.deployed_function.vpc"];
   assert.equal(wrongEgress.status, "BLOCK");
   assert.match(wrongEgress.detail, /ALL_TRAFFIC/);
+});
+
+test("deployed runtime blocks missing or disabled Petpooja bridge configuration", () => {
+  const checkFor = (env, secretNames = []) =>
+    deployedCheckById(evaluateDeployedFunctionReadiness(deployedFullSnapshot(env)))["live.deployed_function.petpooja"];
+
+  const base = deployedCheckById(evaluateDeployedFunctionReadiness(deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV)));
+  assert.equal(base["live.deployed_function.petpooja"].status, "PASS");
+  assert.match(base["live.deployed_function.petpooja"].detail, /PETPOOJA_ENABLED/);
+
+  for (const value of ["false", "0", "no", "off", "maybe", ""]) {
+    const check = checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, PETPOOJA_ENABLED: value });
+    assert.equal(check.status, "BLOCK", JSON.stringify(value));
+    assert.match(check.detail, /PETPOOJA_ENABLED/);
+  }
+  for (const value of ["1", "yes", "on", "TRUE", " On "]) {
+    const check = checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, PETPOOJA_ENABLED: value });
+    assert.equal(check.status, "PASS", JSON.stringify(value));
+  }
+
+  for (const name of [
+    "PETPOOJA_APP_KEY",
+    "PETPOOJA_APP_SECRET",
+    "PETPOOJA_ACCESS_TOKEN",
+    "PETPOOJA_WEBHOOK_SECRET",
+  ]) {
+    const env = { ...DEPLOYED_FULL_ROLLOUT_ENV, [name]: "" };
+    const check = checkFor(env);
+    assert.equal(check.status, "BLOCK", name);
+    assert.match(check.detail, new RegExp(`${name} is missing`));
+  }
+
+  const placeholder = checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, PETPOOJA_APP_KEY: "mock-app-key" });
+  assert.equal(placeholder.status, "BLOCK");
+  assert.match(placeholder.detail, /PETPOOJA_APP_KEY looks like a placeholder/);
+  assert.doesNotMatch(placeholder.detail, /mock-app-key/);
+
+  for (const name of ["PETPOOJA_MENU_URL", "PETPOOJA_ORDER_URL", "PETPOOJA_CANCEL_URL"]) {
+    assert.match(checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, [name]: "" }).detail, new RegExp(`${name} is missing`));
+    assert.match(
+      checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, [name]: "http://pponlineordercb.petpooja.com/x" }).detail,
+      new RegExp(`${name} is not a clean https URL`),
+    );
+    assert.match(
+      checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, [name]: "https://abc.execute-api.ap-south-1.amazonaws.com/x" }).detail,
+      new RegExp(`${name} points at a staging/sandbox host`),
+    );
+    const otherHost = checkFor({ ...DEPLOYED_FULL_ROLLOUT_ENV, [name]: "https://example.invalid/x" });
+    assert.equal(otherHost.status, "BLOCK");
+    assert.match(otherHost.detail, new RegExp(`${name} host is not the documented live host`));
+  }
+
+  // Secret Manager references count as present (the value is intentionally
+  // unavailable to this read-only check, so no placeholder check can run).
+  const secretSnapshot = {
+    functions: [
+      {
+        name: "api",
+        state: "ACTIVE",
+        environment: { ...DEPLOYED_FULL_ROLLOUT_ENV, PETPOOJA_APP_SECRET: "" },
+        secretEnvironmentNames: ["PETPOOJA_APP_SECRET"],
+      },
+      { name: "petpoojaScheduler", state: "ACTIVE", environment: {} },
+    ],
+    scheduler: { count: 25, error: null },
+  };
+  const secretCheck = deployedCheckById(evaluateDeployedFunctionReadiness(secretSnapshot))[
+    "live.deployed_function.petpooja"
+  ];
+  assert.equal(secretCheck.status, "PASS", secretCheck.detail);
+});
+
+test("deployed runtime inventory blocks a non-ACTIVE scheduler/worker function", () => {
+  const inventory = (snapshot) => deployedCheckById(evaluateDeployedFunctionReadiness(snapshot))["live.deployed_function.inventory"];
+
+  const failedWorker = deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV);
+  failedWorker.functions[1].state = "FAILED";
+  const failedCheck = inventory(failedWorker);
+  assert.equal(failedCheck.status, "BLOCK");
+  assert.match(failedCheck.detail, /non-ACTIVE scheduler\/worker function/);
+  assert.match(failedCheck.detail, /petpoojaScheduler \(FAILED\)/);
+
+  const deployingWorker = deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV);
+  deployingWorker.functions[2].state = "DEPLOYING";
+  const deployingCheck = inventory(deployingWorker);
+  assert.equal(deployingCheck.status, "BLOCK");
+  assert.match(deployingCheck.detail, /dispatchScheduler \(DEPLOYING\)/);
+
+  const unknownState = deployedFullSnapshot(DEPLOYED_FULL_ROLLOUT_ENV);
+  delete unknownState.functions[2].state;
+  const unknownCheck = inventory(unknownState);
+  assert.equal(unknownCheck.status, "BLOCK");
+  assert.match(unknownCheck.detail, /dispatchScheduler \(unknown\)/);
 });
 
 test("deployed runtime inventory blocks api-only, zero/unreadable scheduler and a non-ACTIVE api", () => {

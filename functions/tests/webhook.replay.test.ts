@@ -500,6 +500,73 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     expect(savedDocs["unmatched_payments/ump_evt_fail_late_1"]).toBeUndefined();
   });
 
+  it.each([
+    [
+      "nested payment.status captured",
+      { payment: { status: "captured" } },
+      "evt_fail_legacy_captured_nested",
+    ],
+    [
+      "nested payment.status paid",
+      { payment: { status: "paid" } },
+      "evt_fail_legacy_paid_nested",
+    ],
+    [
+      "dotted payment.status captured",
+      { "payment.status": "captured" },
+      "evt_fail_legacy_captured_dotted",
+    ],
+    [
+      "nested positive captured amount",
+      { payment: { status: "pending", capturedAmountPaise: 25000 } },
+      "evt_fail_legacy_amount_nested",
+    ],
+    [
+      "top-level positive captured amount",
+      { capturedAmountPaise: 25000 },
+      "evt_fail_legacy_amount_top",
+    ],
+    [
+      "top-level paymentStatus paid",
+      { paymentStatus: "paid" },
+      "evt_fail_legacy_paid_top",
+    ],
+    [
+      "top-level paymentStatus captured",
+      { paymentStatus: "captured" },
+      "evt_fail_legacy_captured_top",
+    ],
+  ])(
+    "ignores payment.failed for a legacy paid order recorded via %s (no downgrade)",
+    async (_label, extra, eventId) => {
+      savedDocs["orders/order_replay_1"] = {
+        ...savedDocs["orders/order_replay_1"],
+        ...extra,
+      };
+      const call = mockReqRes({
+        id: eventId,
+        event: "payment.failed",
+        payload: {
+          payment: {
+            entity: {
+              id: "pay_legacy_fail_1",
+              amount: 25000,
+              currency: "INR",
+              notes: { orderId: "order_replay_1" },
+            },
+          },
+        },
+      });
+      await handleRazorpayWebhook(call.req, call.res);
+      expect(call.out().statusCode).toBe(200);
+      const order = savedDocs["orders/order_replay_1"];
+      expect(order.paymentStatus).not.toBe("failed");
+      expect(order["payment.status"]).not.toBe("failed");
+      expect(order.payment?.status).not.toBe("failed");
+      expect(savedDocs[`unmatched_payments/ump_${eventId}`]).toBeUndefined();
+    }
+  );
+
   it("ignores a foreign payment attempt's failure (pay-fail-retry-pay ordering)", async () => {
     // Order already carries captured attempt B; a late failure for attempt A
     // must not fail it (that is exactly the retry-after-failure flow).

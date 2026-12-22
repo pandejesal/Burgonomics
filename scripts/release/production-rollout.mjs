@@ -313,6 +313,11 @@ function checkServerEnv(problems, env) {
       problems.push(`functions/.env.burgonomics-prod enables ${flag}=true in production`);
     }
   }
+  if (isTruthyEnv(env.ALLOW_LEGACY_CLAIM_ADMIN)) {
+    problems.push(
+      "functions/.env.burgonomics-prod enables ALLOW_LEGACY_CLAIM_ADMIN; the one-time claim-only admin bootstrap must be unset in steady-state production (admins/{uid} is the sole role authority)",
+    );
+  }
 
   const keyId = (env.RAZORPAY_KEY_ID ?? "").trim();
   const keySecret = (env.RAZORPAY_KEY_SECRET ?? "").trim();

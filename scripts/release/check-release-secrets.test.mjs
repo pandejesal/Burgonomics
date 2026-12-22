@@ -74,6 +74,31 @@ test("REGRESSION: a valid-length value that is not a keystore fails (decode alon
   assert.ok(!problems[0].includes(notAKeystore));
 });
 
+test("REGRESSION: a single 0x30 byte (MA==) or tiny/0x30-leading garbage is rejected", () => {
+  const tinyPkcs12 = Buffer.from([0x30]).toString("base64");
+  assert.equal(tinyPkcs12, "MA==");
+  const payloads = [
+    tinyPkcs12,
+    Buffer.from([0x30, 0x82, 0x02, 0x00, 0x02, 0x01, 0x03]).toString("base64"),
+    Buffer.from([0x30, 0x82, 0x02, 0x00, 0x02, 0x01, 0x03, ...Array(300).fill(0x41)]).toString("base64"),
+    Buffer.from("0" + "arbitrary text starting with ASCII 0x30 ".repeat(20)).toString("base64"),
+    Buffer.concat([Buffer.from([0x30, 0x05, 0x02, 0x01, 0x03]), Buffer.alloc(300)]).toString("base64"),
+    PKCS12_BYTES.subarray(0, 300).toString("base64"),
+  ];
+  for (const payload of payloads) {
+    const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_KEYSTORE_BASE64: payload });
+    assert.equal(problems.length, 1, `${payload.slice(0, 24)}… must be rejected: ${problems.join("\n")}`);
+    assert.match(problems[0], /does not start like a keystore/);
+  }
+});
+
+test("REGRESSION: a JKS container must have a supported version (1 or 2)", () => {
+  const wrongVersion = Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0x00, 0x00, 0x00, 0x09, ...Array(600).fill(0x00)]);
+  const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_KEYSTORE_BASE64: wrongVersion.toString("base64") });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /does not start like a keystore/);
+});
+
 test("an undecodable/empty keystore still fails closed", () => {
   const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_KEYSTORE_BASE64: "!!!!" });
   assert.ok(problems.some((p) => /does not decode to any bytes/.test(p)), problems.join("\n"));

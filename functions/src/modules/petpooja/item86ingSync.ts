@@ -146,10 +146,24 @@ function parkedDocId(prefix: "upo_" | "ss_", raw: unknown): string {
         ? raw
         : String(raw);
   const bounded = boundedParkedString(text, PARKED_REF_MAX_CHARS) || "unknown";
-  if (text.length <= PARKED_REF_MAX_CHARS) return `${prefix}${bounded}`;
-  const hash = createHash("sha256").update(text).digest("hex").slice(0, 12);
-  const capped = bounded.slice(0, PARKED_REF_MAX_CHARS - hash.length - 1);
-  return `${prefix}${capped}_${hash}`;
+  const safeFallback = () => {
+    const hash = createHash("sha256").update(text).digest("hex").slice(0, 24);
+    return `${prefix}h_${hash}`;
+  };
+  const candidate =
+    text.length <= PARKED_REF_MAX_CHARS
+      ? `${prefix}${bounded}`
+      : (() => {
+          const hash = createHash("sha256").update(text).digest("hex").slice(0, 12);
+          const capped = bounded.slice(0, PARKED_REF_MAX_CHARS - hash.length - 1);
+          return `${prefix}${capped}_${hash}`;
+        })();
+  // Firestore rejects "/" (and control characters) in document ids, and a
+  // caller-controlled ref must never turn a review-park write into a thrown
+  // 500. Keep the plain id for normal refs; hash only unsafe path shapes.
+  const hasUnsafePathChar = /[\/\u0000-\u001f\u007f]/.test(candidate);
+  if (hasUnsafePathChar || /^__.*__$/.test(candidate)) return safeFallback();
+  return candidate;
 }
 
 /**
@@ -3727,33 +3741,49 @@ export async function handlePetpoojaWebhookDetailed(
     doc: any;
     kind: "client-callback" | "client-legacy";
   }> = [];
+  // Callback-supplied refs must never reach `orders/<ref>` raw: Firestore
+  // throws on "/" or reserved `__x__` ids, which would turn a crafted callback
+  // into a 500-retry storm instead of a durable review park. Validate EVERY
+  // candidate before constructing any DocumentReference; any unsafe ref parks
+  // the whole event (no partial lookup).
+  const unsafeClientCandidate = clientCandidates.find(
+    (candidate) => !isSafeDocId(candidate.ref),
+  );
+  if (unsafeClientCandidate) {
+    parkReason = `unsafe_order_id: client ref ${boundedParkedString(
+      unsafeClientCandidate.ref,
+      PARKED_REF_MAX_CHARS,
+    )} is not a valid order document id`;
+  }
   // ONE batched read for every client reference the callback carries: they used
   // to be fetched one at a time, on a path that runs for every POS callback.
   // `getAllDocs` preserves request order (and degrades to per-ref reads where
   // getAll is unavailable), so the pairing below is positional.
-  const clientRefs = clientCandidates.map((candidate) =>
-    db.collection("orders").doc(candidate.ref),
-  );
-  const clientSnaps: Array<DocumentSnapshotLike | undefined> = await getAllDocs(
-    db,
-    clientRefs,
-  );
-  for (let index = 0; index < clientCandidates.length; index++) {
-    const candidate = clientCandidates[index];
-    const snap = clientSnaps[index];
-    if (!snap || !snap.exists) continue;
-    const docBranch = String(((snap.data() || {}) as any).branchId ?? "");
-    if (scopedBranchId && docBranch !== scopedBranchId) {
-      // Contradictory client ref/outlet: PARK. Falling through to the POS-id
-      // path could apply this callback to a different outlet's order.
-      parkReason = `client ref ${boundedParkedString(
-        candidate.ref,
-        PARKED_REF_MAX_CHARS,
-      )} belongs to branch ${docBranch || "none"}, outside callback outlet ${scopedBranchId}`;
-      clientMatches.length = 0;
-      break;
+  if (!parkReason && clientCandidates.length > 0) {
+    const clientRefs = clientCandidates.map((candidate) =>
+      db.collection("orders").doc(candidate.ref),
+    );
+    const clientSnaps: Array<DocumentSnapshotLike | undefined> = await getAllDocs(
+      db,
+      clientRefs,
+    );
+    for (let index = 0; index < clientCandidates.length; index++) {
+      const candidate = clientCandidates[index];
+      const snap = clientSnaps[index];
+      if (!snap || !snap.exists) continue;
+      const docBranch = String(((snap.data() || {}) as any).branchId ?? "");
+      if (scopedBranchId && docBranch !== scopedBranchId) {
+        // Contradictory client ref/outlet: PARK. Falling through to the POS-id
+        // path could apply this callback to a different outlet's order.
+        parkReason = `client ref ${boundedParkedString(
+          candidate.ref,
+          PARKED_REF_MAX_CHARS,
+        )} belongs to branch ${docBranch || "none"}, outside callback outlet ${scopedBranchId}`;
+        clientMatches.length = 0;
+        break;
+      }
+      clientMatches.push({ doc: snap, kind: candidate.kind });
     }
-    clientMatches.push({ doc: snap, kind: candidate.kind });
   }
 
   if (!parkReason && clientMatches.length > 0) {

@@ -105,6 +105,22 @@ export const INDEX_SHAPES = [
     source: "src/modules/settlements/settlementService.ts",
   },
   {
+    id: "orders_branch_id_created_at_asc",
+    collection: "orders",
+    filters: [
+      // Sentinel: no real branch has this id. The legacy settlement/payout
+      // month scans filter branchId == and createdAt range, ordered oldest-first.
+      // Timestamp bounds (not 0 / MAX_SAFE_INTEGER) so the live query is
+      // type-compatible with the Timestamp field the source passes.
+      { field: "branchId", op: "==", value: "__verify_indexes_no_such_branch__" },
+      { field: "createdAt", op: ">=", value: new Date("2026-12-01T00:00:00.000Z") },
+      { field: "createdAt", op: "<", value: new Date("2027-01-01T00:00:00.000Z") },
+    ],
+    orderBy: { field: "createdAt", direction: "asc" },
+    purpose: "legacy un-stamped settlement/payout month scan (branchId + createdAt range)",
+    source: "src/modules/settlements/settlementService.ts",
+  },
+  {
     id: "orders_payment_channel_razorpay_capture_unresolved_created_at_asc",
     collection: "orders",
     filters: [
@@ -233,6 +249,31 @@ export const INDEX_SHAPES = [
     source: "src/modules/branches/branchSecrets.ts",
   },
 ];
+
+/**
+ * Client-only query shapes (declared in the Partner app, checked against the
+ * same shared Firestore project/indexes). Kept separate from INDEX_SHAPES
+ * because the Functions index-shape contract test walks INDEX_SHAPES against
+ * functions/src/ only.
+ */
+export const PARTNER_INDEX_SHAPES = [
+  {
+    id: "pos_sync_divergences_branch_id_updated_at_desc",
+    collection: "pos_sync_divergences",
+    filters: [
+      // Sentinel: no real branch has this id. The Partner divergence panel
+      // listens to (branchId ==, updatedAt desc); without the composite the
+      // listener fails with FAILED_PRECONDITION and the panel never appears.
+      { field: "branchId", op: "==", value: "__verify_indexes_no_such_branch__" },
+    ],
+    orderBy: { field: "updatedAt", direction: "desc" },
+    purpose: "partner POS-sync divergence ledger: newest divergences for one outlet",
+    source: "burgonomics-partner/src/features/menu/services/posSyncDivergence.ts",
+  },
+];
+
+/** Every composite-dependent shape the preflight runs (server + shared client). */
+export const ALL_INDEX_SHAPES = [...INDEX_SHAPES, ...PARTNER_INDEX_SHAPES];
 
 const USAGE = `Firestore composite-index preflight for the Burgonomics Functions backend.
 
@@ -403,11 +444,11 @@ export async function main(argv = process.argv.slice(2)) {
 
   process.stdout.write(
     `project: ${parsed.project}\n` +
-      `shapes : ${INDEX_SHAPES.length} composite-dependent queries (read-only, limit(1))\n\n`
+      `shapes : ${ALL_INDEX_SHAPES.length} composite-dependent queries (read-only, limit(1))\n\n`
   );
 
   const results = [];
-  for (const shape of INDEX_SHAPES) {
+  for (const shape of ALL_INDEX_SHAPES) {
     // Sequential on purpose: one shape's failure never hides another's result,
     // and one limit(1) read per shape is not worth a concurrency pool.
     const result = await checkShape(db, shape);

@@ -537,6 +537,63 @@ describe("payment confirmation concurrency (webhook path)", () => {
     }
   );
 
+  it.each([
+    ["bare string", { status: "CANCELED" }],
+    [
+      "status object",
+      { status: { code: "CANCELED", label: "Canceled", kind: "cancelled" } },
+    ],
+  ])(
+    "legacy CANCELED alias (%s): payment.captured is suppressed and follows the late-capture refund path, never confirming",
+    async (_label, statusExtra) => {
+      const orderId = "order_canceled_alias";
+      const paymentId = "pay_canceled_alias";
+      const eventId = "evt_canceled_alias";
+      control.seed(`orders/${orderId}`, {
+        id: orderId,
+        branchId: "branch_surat_01",
+        pricing: { grandTotal: 250, split: {} },
+        paymentStatus: "pending",
+        cancellationReason: "order_cancelled",
+        cancelledFromStatus: "PLACED",
+        petpoojaCancelRequestedBy: "customer:cust_1",
+        ...statusExtra,
+      });
+      control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
+      control.seed(
+        `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+        monthlyFeeMet( "branch_surat_01" )
+      );
+
+      const call = mockReqRes(capturedPayload(eventId, orderId, paymentId, 25000));
+      await handleRazorpayWebhook(call.req, call.res);
+
+      expect(call.out().statusCode).toBe(200);
+      const order = docs.get(`orders/${orderId}`)!.data;
+      // Never confirmed or overwritten: the legacy status spelling survives.
+      expect(order.status).toEqual(statusExtra.status);
+      expect(order.paymentStatus, "capture must not confirm the cancelled order").toBe(
+        "pending"
+      );
+      expect(order.payment?.razorpayPaymentId).toBe(paymentId);
+      expect(order.refundedTotalPaise).toBeGreaterThan(0);
+      expect(docs.get(`unmatched_payments/ump_${eventId}`)!.data).toMatchObject({
+        status: "auto_refunded",
+        reason: "capture_after_cancellation_refunded",
+        razorpayPaymentId: paymentId,
+        claimedOrderId: orderId,
+      });
+      expect(
+        confirmAuditWrites().filter(
+          (w) => !w.path.startsWith("payment_audits/aud_rfnd_")
+        )
+      ).toHaveLength(0);
+      expect(
+        confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))
+      ).toHaveLength(0);
+    }
+  );
+
   it("foreign capture preserves recorded payment truth and runs no downstream work", async () => {
     control.seed("orders/order_race_1", {
       id: "order_race_1",

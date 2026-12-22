@@ -41,6 +41,9 @@ vi.mock("../src/core/errors", () => ({ captureErrorSnapshot: async () => null })
 vi.mock("../src/modules/petpooja/orderPush", () => ({ hasRecordedPosAcceptance: () => false }));
 vi.mock("../src/modules/orders/orderStatus", () => ({
   COMPLETED_STATUS_CODES: new Set(["DELIVERED", "COMPLETED"]),
+  CANCELLED_STATUS_CODES: new Set(["CANCELLED", "CANCELED"]),
+  isCancelledOrderStatusCode: (code: unknown) =>
+    new Set(["CANCELLED", "CANCELED"]).has(String(code ?? "").trim().toUpperCase()),
 }));
 vi.mock("../src/modules/payments/razorpay.service", () => ({ autoRefund: autoRefundSpy }));
 vi.mock("../src/modules/payments/reconciliation", () => ({

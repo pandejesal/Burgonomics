@@ -1015,6 +1015,19 @@ const COURIER_ENV_FIELDS = {
   ],
 };
 
+const PETPOOJA_CREDENTIAL_FIELDS = [
+  ["appKeyPresent", "PETPOOJA_APP_KEY"],
+  ["appSecretPresent", "PETPOOJA_APP_SECRET"],
+  ["accessTokenPresent", "PETPOOJA_ACCESS_TOKEN"],
+  ["webhookSecretPresent", "PETPOOJA_WEBHOOK_SECRET"],
+];
+
+const PETPOOJA_URL_FIELDS = [
+  ["menuUrlHostClass", "PETPOOJA_MENU_URL"],
+  ["orderUrlHostClass", "PETPOOJA_ORDER_URL"],
+  ["cancelUrlHostClass", "PETPOOJA_CANCEL_URL"],
+];
+
 function deployedEnvValue(environment, name) {
   const value = environment?.[name];
   return typeof value === "string" ? value.trim() : "";
@@ -1046,6 +1059,42 @@ function deployedHostClass(raw, liveHost, nonLiveHost) {
     const host = url.hostname.toLowerCase();
     if (host === liveHost) return "live";
     if (host === nonLiveHost || host.includes("test") || host.includes("staging")) return "non_live";
+    return "other";
+  } catch {
+    return "invalid";
+  }
+}
+
+/**
+ * Host classification for a deployed Petpooja endpoint, mirroring the local
+ * readiness guard (clean https URL, no userinfo/query/fragment, documented
+ * vendor live host, no dev/sandbox gateway). The raw URL/host is never returned.
+ */
+function deployedPetpoojaUrlHostClass(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return "absent";
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      /[?#]/.test(value)
+    ) {
+      return "invalid";
+    }
+    const host = url.hostname.toLowerCase();
+    if (host === PETPOOJA_LIVE_HOST) return "live";
+    if (
+      host.includes("execute-api") ||
+      host.includes("amazonaws.com") ||
+      host.includes("staging") ||
+      host.includes("sandbox")
+    ) {
+      return "non_live";
+    }
     return "other";
   } catch {
     return "invalid";
@@ -1086,9 +1135,28 @@ export function describeDeployedFunctionEnvironment(environment = {}, secretName
     }
     return descriptor;
   };
+  const petpoojaCredentialsPresent = {};
+  const petpoojaCredentialPlaceholders = [];
+  for (const [field, name] of PETPOOJA_CREDENTIAL_FIELDS) {
+    petpoojaCredentialsPresent[field] = present(name);
+    const visible = deployedEnvValue(environment, name);
+    if (visible.length > 0 && MOCKLIKE.test(visible)) {
+      petpoojaCredentialPlaceholders.push(name);
+    }
+  }
+  const petpoojaUrls = {};
+  for (const [field, name] of PETPOOJA_URL_FIELDS) {
+    petpoojaUrls[field] = deployedPetpoojaUrlHostClass(environment?.[name]);
+  }
   return {
     // Exact runtime semantics: index.ts gates on process.env.PETPOOJA_ONLY === "true".
     petpoojaOnly: environment?.PETPOOJA_ONLY === "true",
+    petpooja: {
+      enabled: petpoojaEnabledValue(environment?.PETPOOJA_ENABLED),
+      credentialsPresent: petpoojaCredentialsPresent,
+      credentialPlaceholders: petpoojaCredentialPlaceholders,
+      urls: petpoojaUrls,
+    },
     razorpay: {
       keyIdClass,
       keySecretPresent: present("RAZORPAY_KEY_SECRET"),
@@ -1141,6 +1209,14 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
   if (scheduler?.error) inventoryProblems.push(`scheduler jobs unreadable (${scheduler.error})`);
   else if (scheduler && Number(scheduler.count ?? 0) === 0) inventoryProblems.push("0 Cloud Scheduler jobs");
   if (api.state !== "ACTIVE") inventoryProblems.push(`api state is ${String(api.state ?? "unknown")}, not ACTIVE`);
+  const nonActiveOthers = functions
+    .map((fn) => ({ name: shortName(fn), state: String(fn?.state ?? "unknown") }))
+    .filter((fn) => fn.name && fn.name !== "api" && fn.state !== "ACTIVE");
+  if (nonActiveOthers.length > 0) {
+    inventoryProblems.push(
+      `non-ACTIVE scheduler/worker function(s): ${nonActiveOthers.map((fn) => `${fn.name} (${fn.state})`).join(", ")}`,
+    );
+  }
   checks.push(
     inventoryProblems.length === 0
       ? makeCheck("live.deployed_function.inventory", "Deployed runtime", "PASS", `deployed functions: ${names.join(", ")}; ${schedulerText}`)
@@ -1194,6 +1270,42 @@ export function evaluateDeployedFunctionReadiness(snapshot) {
           "Deployed runtime",
           "PASS",
           "PETPOOJA_ONLY is not true in the deployed api runtime (full online ordering routes are served)",
+        ),
+  );
+
+  const deployedPetpooja = described.petpooja;
+  const petpoojaProblems = [];
+  if (!deployedPetpooja.enabled) {
+    petpoojaProblems.push("PETPOOJA_ENABLED is not enabled (accepts true/1/yes/on, case-insensitive)");
+  }
+  for (const [field, name] of PETPOOJA_CREDENTIAL_FIELDS) {
+    if (!deployedPetpooja.credentialsPresent[field]) petpoojaProblems.push(`${name} is missing`);
+  }
+  for (const name of deployedPetpooja.credentialPlaceholders) {
+    petpoojaProblems.push(`${name} looks like a placeholder`);
+  }
+  for (const [field, name] of PETPOOJA_URL_FIELDS) {
+    const hostClass = deployedPetpooja.urls[field];
+    if (hostClass === "absent") petpoojaProblems.push(`${name} is missing`);
+    else if (hostClass === "invalid") petpoojaProblems.push(`${name} is not a clean https URL`);
+    else if (hostClass === "non_live") petpoojaProblems.push(`${name} points at a staging/sandbox host`);
+    else if (hostClass !== "live") {
+      petpoojaProblems.push(`${name} host is not the documented live host ${PETPOOJA_LIVE_HOST}`);
+    }
+  }
+  checks.push(
+    petpoojaProblems.length === 0
+      ? makeCheck(
+          "live.deployed_function.petpooja",
+          "Deployed runtime",
+          "PASS",
+          "PETPOOJA_ENABLED + outbound credentials + live Petpooja URLs configured in the deployed api runtime",
+        )
+      : makeCheck(
+          "live.deployed_function.petpooja",
+          "Deployed runtime",
+          "BLOCK",
+          `${petpoojaProblems.join("; ")} - the deployed server cannot serve the Petpooja bridge`,
         ),
   );
 

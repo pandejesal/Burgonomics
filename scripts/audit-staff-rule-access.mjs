@@ -226,11 +226,14 @@ export function adcToken(exec = execFileSync, platform = process.platform, env =
 
 /**
  * GET only. `label` replaces the URL in errors so a raw uid never reaches
- * output. A 404 is a missing document ONLY when the body is a Firestore JSON
- * NOT_FOUND error; an HTML 404 from a proxy or a wrong path is a hard failure,
- * never an empty (and therefore falsely passing) audit.
+ * output. A 404 is a missing document ONLY when the caller allows it (the
+ * single-document users/{uid} active read) AND the body is a Firestore JSON
+ * NOT_FOUND error. An HTML 404 from a proxy or a wrong path is a hard failure,
+ * and list calls (auth accounts / admins collection) never allow a 404: a
+ * nonexistent or misnamed project must fail the audit instead of returning
+ * empty lists and a false PASS.
  */
-async function getJson(url, token, label, project, adcKind) {
+async function getJson(url, token, label, project, adcKind, { allowNotFound = false } = {}) {
   let response;
   try {
     response = await fetch(url, {
@@ -249,7 +252,7 @@ async function getJson(url, token, label, project, adcKind) {
     throw new Error(`unexpected non-JSON response: ${label} (HTTP ${response.status})`);
   }
   if (response.status === 404) {
-    if (json?.error?.status === "NOT_FOUND") return null;
+    if (allowNotFound && json?.error?.status === "NOT_FOUND") return null;
     throw new Error(`read failed: ${label} (HTTP 404)`);
   }
   if (!response.ok) {
@@ -321,6 +324,7 @@ async function readActive(project, token, uid, cache, adcKind) {
     "firestore users/{uid} active",
     project,
     adcKind,
+    { allowNotFound: true },
   );
   const active = data === null ? null : data.fields?.active?.booleanValue === true;
   cache.set(uid, active);

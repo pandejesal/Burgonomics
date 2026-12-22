@@ -711,6 +711,34 @@ test("REGRESSION an AASA wildcard or a missing Universal Link path fails", () =>
   assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
 });
 
+test("REGRESSION: an AASA appID must be a 10-character team id + exact expected bundle suffix", () => {
+  const association = "/.well-known/apple-app-site-association";
+  const json = { headers: { "content-type": "application/json" } };
+  const cases = [
+    ["customer", ".com.burgonomics", AASA_PATHS.customer],
+    ["customer", "abcde12345.com.burgonomics", AASA_PATHS.customer],
+    ["customer", "ABCDE1234.com.burgonomics", AASA_PATHS.customer],
+    ["customer", "ABCDE123456.com.burgonomics", AASA_PATHS.customer],
+    ["customer", "ABCDE12345.com.burgonomics.partner", AASA_PATHS.customer],
+    ["customer", "TEAMID.com.burgonomics", AASA_PATHS.customer],
+    ["partner", ".com.burgonomics.partner", AASA_PATHS.partner],
+    ["partner", "ABCDE12345.com.burgonomics", AASA_PATHS.partner],
+  ];
+  for (const [site, appId, paths] of cases) {
+    const snapshot = goodSnapshot();
+    snapshot[site].pages[association] = page(aasaBody(appId, paths), json);
+    const problems = auditLiveHosting(snapshot);
+    assert.ok(
+      problems.some(
+        (problem) => problem.includes(association) && /no appID matches/.test(problem),
+      ),
+      `${site} ${appId}: ${problems.join("\n")}`,
+    );
+  }
+  // The generator's real 10-character team id format still passes for both apps.
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
 test("REGRESSION assetlinks without android_app namespace or handle_all_urls relation fails", () => {
   const snapshot = goodSnapshot();
   snapshot.partner.pages["/.well-known/assetlinks.json"] = page(
@@ -935,6 +963,66 @@ test("a source map is not scanned as a bundle (no false positive on text)", () =
     { headers: { "content-type": "application/json" } },
   );
   assert.deepEqual(auditLiveHosting(snapshot), []);
+});
+
+test("REGRESSION: a .js asset served with a non-JavaScript content-type is flagged, not scanned as code", () => {
+  for (const contentType of ["application/json", "text/plain", ""]) {
+    const snapshot = goodSnapshot();
+    snapshot.customer.bundle.assets["/assets/env-prod.js"] = page(
+      JSON.stringify({ projectId: "burgonomics-prod", other: "burgonomics-7faa8" }),
+      { headers: contentType ? { "content-type": contentType } : {} },
+    );
+    const problems = auditLiveHosting(snapshot);
+    assert.ok(
+      problems.some(
+        (problem) =>
+          problem.includes("/assets/env-prod.js") &&
+          /content-type is .*expected JavaScript/.test(problem),
+      ),
+      `${contentType || "(missing)"}: ${problems.join("\n")}`,
+    );
+  }
+
+  // JSON naming burgonomics-prod must NOT satisfy the production-project check.
+  const jsonOnly = goodSnapshot();
+  jsonOnly.customer.bundle.assets = {
+    "/assets/index-prod.js": page('import "./env-prod.js";', { headers: JS_HEADERS }),
+    "/assets/env-prod.js": page('{"projectId":"burgonomics-prod"}', {
+      headers: { "content-type": "application/json" },
+    }),
+  };
+  const problems = auditLiveHosting(jsonOnly);
+  assert.ok(
+    problems.some((problem) => /\/assets\/env-prod\.js: content-type is application\/json/.test(problem)),
+    problems.join("\n"),
+  );
+  assert.ok(
+    problems.some((problem) => /no bundle asset names the production Firebase project/.test(problem)),
+    problems.join("\n"),
+  );
+});
+
+test("legitimate JavaScript content types still pass the bundle audit", () => {
+  for (const contentType of [
+    "application/javascript",
+    "text/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "text/ecmascript",
+    "application/javascript; charset=utf-8",
+  ]) {
+    const snapshot = goodSnapshot();
+    const headers = { "content-type": contentType };
+    snapshot.customer.bundle.assets["/assets/env-prod.js"] = page(
+      'const projectId = "burgonomics-prod";',
+      { headers },
+    );
+    snapshot.customer.bundle.assets["/assets/firebase-prod.js"] = page(
+      'projectId: "burgonomics-prod"',
+      { headers },
+    );
+    assert.deepEqual(auditLiveHosting(snapshot), [], contentType);
+  }
 });
 
 test("REGRESSION: an unfetched bundle fails instead of passing by omission", () => {

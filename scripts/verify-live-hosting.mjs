@@ -169,7 +169,18 @@ export function auditBundleProject(
       problems.push(`${site.baseUrl}${assetPath}: served HTML/the SPA shell, not the JavaScript asset`);
       continue;
     }
-    if (!/javascript|ecmascript/i.test(contentType) && !/\.m?js$/i.test(assetPath)) continue;
+    const isJsAssetPath = /\.m?js$/i.test(assetPath);
+    const isJsContentType = isJavaScriptContentType(contentType);
+    if (!isJsContentType && !isJsAssetPath) continue;
+    // A .js URL answered with application/json or text/plain is not the
+    // shipped bundle; scanning JSON as code could let non-JS content satisfy
+    // (or fail) the project-id audit. Report the wrong content type instead.
+    if (!isJsContentType) {
+      problems.push(
+        `${site.baseUrl}${assetPath}: content-type is ${contentType || "(missing)"}, expected JavaScript`,
+      );
+      continue;
+    }
     const source = stripSourceMapComments(body);
     if (staging.test(source)) {
       problems.push(
@@ -267,6 +278,13 @@ function headerValue(headers, name) {
   if (!headers) return undefined;
   const key = Object.keys(headers).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
   return key === undefined ? undefined : headers[key];
+}
+
+/** Legitimate JavaScript response media types (optional charset parameter). */
+function isJavaScriptContentType(value) {
+  return /^(?:application|text)\/(?:x-)?(?:javascript|ecmascript)\s*(?:;|$)/i.test(
+    String(value ?? "").trim(),
+  );
 }
 
 /**
@@ -492,8 +510,14 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
       problems.push(`${site.baseUrl}${path}: no appIDs in applinks.details`);
       return;
     }
-    if (!appIDs.some((appID) => String(appID).endsWith(appIdSuffix))) {
-      problems.push(`${site.baseUrl}${path}: no appID ends with ${appIdSuffix}`);
+    // Apple requires `<10-character Team ID>.<bundle id>`. A bare suffix match
+    // accepted ".com.burgonomics" (no Team ID) as if it were a real app id.
+    const appIdPattern = new RegExp(
+      `^[A-Z0-9]{10}${appIdSuffix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+    );
+    const matchesAppId = (appID) => appIdPattern.test(String(appID));
+    if (!appIDs.some(matchesAppId)) {
+      problems.push(`${site.baseUrl}${path}: no appID matches ${appIdPattern.source}`);
       return;
     }
     // W25-R4-F03: a right appID with `paths: ["*"]` (or missing /tickets/*)
@@ -501,7 +525,7 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
     // set per app id.
     const expectedPaths = AASA_EXPECTED_PATHS[appIdSuffix] ?? [];
     const matchingDetails = details.filter((detail) =>
-      detailAppIds(detail).some((appID) => String(appID).endsWith(appIdSuffix)),
+      detailAppIds(detail).some(matchesAppId),
     );
     const configuredPaths = [...new Set(matchingDetails.flatMap(detailPaths))];
     const missingPaths = expectedPaths.filter((candidate) => !configuredPaths.includes(candidate));

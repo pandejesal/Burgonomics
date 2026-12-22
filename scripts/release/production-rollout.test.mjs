@@ -182,6 +182,34 @@ test("REGRESSION: an unparseable line in the production profile blocks the prefl
   }
 });
 
+test("REGRESSION: ALLOW_LEGACY_CLAIM_ADMIN truthy values are refused in the production profile", () => {
+  for (const value of ["true", "TRUE", "1", "yes", "on", " On "]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => `${text}\nALLOW_LEGACY_CLAIM_ADMIN=${value}\n`);
+      const result = auditProductionRollout(root);
+      assert.equal(result.ok, false, `${JSON.stringify(value)} must fail`);
+      assert.ok(
+        result.problems.some((problem) => problem.includes("ALLOW_LEGACY_CLAIM_ADMIN")),
+        `${JSON.stringify(value)}: ${result.problems.join("\n")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  for (const value of ["false", "0", "no", "off", ""]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => `${text}\nALLOW_LEGACY_CLAIM_ADMIN=${value}\n`);
+      const result = auditProductionRollout(root);
+      assert.deepEqual(result.problems, [], `${JSON.stringify(value)} must be accepted as disabled`);
+      assert.equal(result.ok, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("REGRESSION: reserved env prefixes in the production profile fail the preflight", () => {
   // firebase-tools 15.34.2 refuses an env file assigning X_GOOGLE_*, FIREBASE_*,
   // EXT_* or KIT_*; the runtime supplies the project/region itself.

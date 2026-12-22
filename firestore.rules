@@ -742,7 +742,29 @@ service cloud.firestore {
         return [
           'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'petpoojaRestId', 'restIDs',
           'beneficiaryName', 'accountNumber', 'ifsc', 'fundAccountId',
-          'bankUpdatedAt', 'bankUpdatedByUid'
+          'bankUpdatedAt', 'bankUpdatedByUid',
+          // Server-owned Petpooja menu-sync state (menuSyncWebhook.ts writes it
+          // via Admin SDK only): KOT tax catalogue, baseline/delist counters,
+          // packaging contract and sync stamps. A client must never rewrite
+          // these to steer KOT tax rows or clear a mass-delist refusal/ack.
+          'lastPetpoojaSync', 'packaging',
+          'petpoojaTaxes', 'petpoojaTaxesSource',
+          'petpoojaTaxesUnsupportedRowCount', 'petpoojaTaxesUpdatedAt',
+          'petpoojaItemCount', 'petpoojaItemCountHighWater',
+          'petpoojaDelistRefusalCount', 'petpoojaDelistBaselineAckCount',
+          'petpoojaDelistBaselineAckAt',
+          'petpoojaDelistBaselineAckFeedPresentCount',
+          'petpoojaDelistBaselineAckKnownFeedCount',
+          'petpoojaDelistEscalationFeedPresentCount',
+          'petpoojaDelistBaselineAckCandidateCount',
+          'petpoojaDelistBaselineAckDelistCandidateCount',
+          'petpoojaDelistEscalationCandidateCount',
+          'petpoojaDelistBaselineAckBaselineCount',
+          'petpoojaDelistBaselineAckKnownItems',
+          'petpoojaDelistEscalationBaselineCount',
+          'petpoojaDelistBaselineAckContext',
+          'petpoojaDelistBaselineLastAckCount', 'petpoojaDelistBaselineLastAckAt',
+          'petpoojaDelistBaselineResetAt', 'petpoojaDelistBaselineResetFeedSize'
         ];
       }
 
@@ -786,7 +808,7 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isBrandOwner();
+      allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 
     // SEC-11: the brand-only half of an outlet — the Petpooja outlet binding,
@@ -864,7 +886,14 @@ service cloud.firestore {
           'badges', 'tags', 'isBestSeller', 'isBestseller', 'bestseller',
           'isNew', 'new', 'isChefsSpecial', 'chefsSpecial',
           'imageUrls', 'fallbackImageUrl', 'unavailableReason',
-          'itemname', 'itemdescription', 'categoryname'
+          'itemname', 'itemdescription', 'categoryname',
+          // Server-owned Petpooja tax/sync metadata written by menuSyncWebhook
+          // (orderPush treats it as the KOT tax contract; ghost-retire and
+          // priceFromVariation gate ordering/sold-out state).
+          'petpoojaTaxInclusive', 'petpoojaItemTaxIds', 'petpoojaTaxUnsupported',
+          'petpoojaGstType', 'petpoojaItemOrderType', 'lastPetpoojaSync',
+          'priceFromVariation', 'ghostRetired', 'ghostRetiredAt',
+          'delistedFromPos', 'delistedAt'
         ])
       );
       allow update: if isBrandOwner() || (
@@ -893,6 +922,12 @@ service cloud.firestore {
           // client: without these a partner could clear the marker while the
           // SKU is still absent from the POS.
           'delistedFromPos', 'delistedAt',
+          // Server-owned Petpooja tax/sync metadata written by menuSyncWebhook
+          // (orderPush treats it as the KOT tax contract; ghost-retire and
+          // priceFromVariation gate ordering/sold-out state).
+          'petpoojaTaxInclusive', 'petpoojaItemTaxIds', 'petpoojaTaxUnsupported',
+          'petpoojaGstType', 'petpoojaItemOrderType', 'lastPetpoojaSync',
+          'priceFromVariation', 'ghostRetired', 'ghostRetiredAt',
           // r3 P2: version and lease fence the vendor stock POST and its ACK.
           'stockVersion', 'stockPushClaim'
         ])
@@ -975,7 +1010,23 @@ service cloud.firestore {
         'price', 'originalPrice', 'name', 'description', 'customizations', 'petpoojaItemId',
         // Mirror `products`: discount/margin fields and the stock-push
         // version/lease are server-owned, never branch-client writable.
-        'compareAtPrice', 'discountPercentage', 'costPrice', 'stockVersion', 'stockPushClaim'
+        'compareAtPrice', 'discountPercentage', 'costPrice', 'stockVersion', 'stockPushClaim',
+        // Identity/dietary/image/combo/delist/tax metadata (shared with the
+        // `products` branches above): the legacy public-read mirror must not
+        // let a branch role re-identify, re-image, re-diet, re-combo or
+        // delist a SKU that the customer app still renders.
+        'restId', 'branchId', 'categoryId', 'categoryName', 'id',
+        'isVeg', 'veg', 'imageUrl', 'image', 'image_url', 'itemimage_url',
+        'dietaryTag', 'item_attributeid', 'isJain', 'sortOrder', 'lastSyncedAt',
+        'isCombo', 'comboComponents', 'delistedFromPos', 'delistedAt',
+        'petpoojaTaxInclusive', 'petpoojaItemTaxIds', 'petpoojaTaxUnsupported',
+        'petpoojaGstType', 'petpoojaItemOrderType', 'lastPetpoojaSync',
+        'priceFromVariation', 'ghostRetired', 'ghostRetiredAt',
+        'packingCharge', 'priceAvailable',
+        'badges', 'tags', 'isBestSeller', 'isBestseller', 'bestseller',
+        'isNew', 'new', 'isChefsSpecial', 'chefsSpecial',
+        'imageUrls', 'fallbackImageUrl', 'unavailableReason',
+        'itemname', 'itemdescription', 'categoryname'
       ];
     }
 
@@ -1987,8 +2038,11 @@ service cloud.firestore {
         ) || (
           hasRole(['support']) && 'support_team' in resource.data.participantIds
         ) || (
-          // Branch channel reply-metadata refresh, scoped to the outlet.
+          // Branch channel reply-metadata refresh, scoped to the outlet. The
+          // room id must BE channel_<branchId>: a DM-shaped doc carrying a
+          // payload branchId is not a branch channel (mirrors read/create).
           isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId)
+            && chatChannelIdMatches(chatId, resource.data.get('branchId', null))
         )
       );
       allow delete: if false;

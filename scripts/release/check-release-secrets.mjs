@@ -30,17 +30,68 @@ export function normaliseCertPin(raw) {
 
 /**
  * A keystore is a binary container, not arbitrary bytes:
- *   - PKCS#12 (.p12/.keystore): a DER SEQUENCE, so the first byte is 0x30.
- *   - JKS (legacy .jks): the 4-byte magic 0xFEEDFACE.
- * decode-only validation accepted anything that happened to decode (a
- * truncated text secret included) and then failed later at signing time.
+ *   - PKCS#12 (.p12/.keystore): a DER SEQUENCE (0x30) with a valid DER length
+ *     covering the payload and the PFX version INTEGER 3 (02 01 03) first.
+ *   - JKS (legacy .jks): the 4-byte magic 0xFEEDFACE followed by a big-endian
+ *     version 1 or 2.
+ * A single 0x30 byte (`MA==`) or arbitrary text whose first byte happens to be
+ * 0x30 is not a container, so the gate also requires a plausible minimum size.
  */
+const MIN_KEYSTORE_BYTES = 256;
 const JKS_MAGIC = [0xfe, 0xed, 0xfa, 0xce];
 
+function pkcs12SequenceShape(bytes) {
+  if (bytes.length < 2 || bytes[0] !== 0x30) return null;
+  const firstLengthByte = bytes[1];
+  let headerLength;
+  let contentLength;
+  if (firstLengthByte < 0x80) {
+    contentLength = firstLengthByte;
+    headerLength = 2;
+  } else if (firstLengthByte >= 0x81 && firstLengthByte <= 0x84) {
+    const lengthOctets = firstLengthByte - 0x80;
+    headerLength = 2 + lengthOctets;
+    if (bytes.length < headerLength) return null;
+    if (lengthOctets > 1 && bytes[2] === 0) return null;
+    contentLength = 0;
+    for (let index = 0; index < lengthOctets; index += 1) {
+      contentLength = contentLength * 256 + bytes[2 + index];
+    }
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0x80) return null;
+  } else {
+    return null;
+  }
+  return { headerLength, contentLength };
+}
+
+function looksLikePkcs12Keystore(bytes) {
+  if (bytes.length < MIN_KEYSTORE_BYTES) return false;
+  const shape = pkcs12SequenceShape(bytes);
+  if (!shape) return false;
+  // The DER length must cover a plausible keystore payload (no truncated
+  // container and no tiny sequence with trailing garbage).
+  if (shape.headerLength + shape.contentLength < MIN_KEYSTORE_BYTES) return false;
+  if (bytes.length < shape.headerLength + shape.contentLength) return false;
+  const header = shape.headerLength;
+  // RFC 7292 PFX starts with version INTEGER 3 (DER 02 01 03).
+  return (
+    bytes.length >= header + 3 &&
+    bytes[header] === 0x02 &&
+    bytes[header + 1] === 0x01 &&
+    bytes[header + 2] === 0x03
+  );
+}
+
+function looksLikeJksKeystore(bytes) {
+  if (bytes.length < MIN_KEYSTORE_BYTES) return false;
+  if (!JKS_MAGIC.every((byte, index) => bytes[index] === byte)) return false;
+  const version =
+    ((bytes[4] << 24) | (bytes[5] << 16) | (bytes[6] << 8) | bytes[7]) >>> 0;
+  return version === 1 || version === 2;
+}
+
 function looksLikeKeystore(bytes) {
-  if (bytes.length === 0) return false;
-  if (bytes[0] === 0x30) return true;
-  return JKS_MAGIC.every((byte, index) => bytes[index] === byte);
+  return looksLikePkcs12Keystore(bytes) || looksLikeJksKeystore(bytes);
 }
 
 export function validateReleaseSecrets(env = process.env) {
@@ -59,7 +110,7 @@ export function validateReleaseSecrets(env = process.env) {
       problems.push("RELEASE_KEYSTORE_BASE64 does not decode to any bytes (corrupt or empty keystore)");
     } else if (!looksLikeKeystore(bytes)) {
       problems.push(
-        "RELEASE_KEYSTORE_BASE64 does not start like a keystore (expected PKCS#12 ASN.1 SEQUENCE 0x30 or JKS magic FEEDFACE) — re-encode the real .p12/.jks file",
+        "RELEASE_KEYSTORE_BASE64 does not start like a keystore (expected a plausible PKCS#12 ASN.1 SEQUENCE 0x30 or JKS magic FEEDFACE version 1/2, at least 256 bytes) — re-encode the real .p12/.jks file",
       );
     }
   }

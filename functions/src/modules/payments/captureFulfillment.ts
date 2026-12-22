@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { settlementCaptureUnknown, isProviderConfirmedCapture, isManuallyConfirmedCapture } from "../settlements/settlementMath";
-import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { COMPLETED_STATUS_CODES, CANCELLED_STATUS_CODES } from "../orders/orderStatus";
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -168,7 +168,7 @@ export function deriveConfirmedOrLater(
     "OUT_FOR_DELIVERY",
     "IN_TRANSIT",
     ...completedCodes,
-    "CANCELLED",
+    ...CANCELLED_STATUS_CODES,
     "REFUNDED",
   ]);
 }
@@ -223,7 +223,10 @@ export function orderStatusCode(order: any): string {
  * This is the "no sale" family, NOT the completed family: never merge it with
  * `COMPLETED_STATUS_CODES` (orderStatus.ts).
  */
-export const TERMINAL_ORDER_CODES: ReadonlySet<string> = new Set(["CANCELLED", "REFUNDED"]);
+export const TERMINAL_ORDER_CODES: ReadonlySet<string> = new Set([
+  ...CANCELLED_STATUS_CODES,
+  "REFUNDED",
+]);
 
 /** True when the order's LIFECYCLE ended without a sale (cancelled/refunded). */
 export function isTerminalOrderStatus(order: any): boolean {

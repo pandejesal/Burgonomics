@@ -76,6 +76,7 @@ const BRANCH_TWO = "branch_two";
 const CHANNEL_ONE = "channel_branch_one";
 const CHANNEL_TWO = "channel_branch_two";
 const DM_ROOM = "dm_branch_staff_dm";
+const MALFORMED_DM = "dm_branch_payload";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const tokenFor = (uid: string) =>
@@ -227,6 +228,12 @@ beforeAll(async () => {
     seed(`chats/${CHANNEL_ONE}`, branchChannel(BRANCH_ONE, OWNER_B)),
     seed(`chats/${CHANNEL_TWO}`, branchChannel(BRANCH_TWO, OWNER_TWO)),
     seed(`chats/${DM_ROOM}`, dmRoom()),
+    // A DM-shaped room that carries a branchId payload. It is NOT a branch
+    // channel; branch staff who are not participants must not edit it.
+    seed(`chats/${MALFORMED_DM}`, {
+      ...dmRoom(),
+      branchId: str(BRANCH_ONE),
+    }),
     // Seeded history rows (admin bypass) so read/list assertions do not
     // depend on create-test ordering.
     seed(`chats/${CHANNEL_ONE}/messages/hist_one_1`, staffMessage(CHANNEL_ONE, OWNER_B, "branch_owner")),
@@ -311,6 +318,21 @@ describe("branch channel thread update", () => {
     ).toBe(403);
     // Another branch's channel stays untouched.
     expect(await clientPatch(`chats/${CHANNEL_TWO}`, replyMeta, TOKENS.staffA)).toBe(403);
+  });
+
+  it("denies branch staff refreshing a DM-shaped doc that carries a payload branchId", async () => {
+    expect(
+      await clientPatch(
+        `chats/${MALFORMED_DM}`,
+        {
+          lastMessageText: str("forged reply"),
+          lastMessageSender: str(nameFor[STAFF_A]),
+          lastMessageAt: ts(NOW + 120_000),
+          updatedAt: ts(NOW + 120_000),
+        },
+        TOKENS.staffA
+      )
+    ).toBe(403);
   });
 
   it("fails closed for a suspended branch_staff account on thread update", async () => {
