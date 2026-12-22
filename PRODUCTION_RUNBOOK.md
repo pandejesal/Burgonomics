@@ -682,8 +682,8 @@ secret/variable names are in `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §2.6.
    superseded 2026-12-22:** the deployed Firestore ruleset is the 2026-12-20
    snapshot and 47/47 composite indexes are READY (all 23 preflight query shapes
    — 22 backend + 1 Partner divergence — answered OK on 2026-12-22). Repo rules
-   have advanced since (`7a8b58ee`, `3211c31f`, `87e56cc5`, `63f0c4f5`, `18f8461`)
-   and await an owner-approved `--only firestore` deploy (plus
+   have advanced since (`7a8b58ee`, `3211c31f`, `87e56cc5`, `63f0c4f5`, `18f8461`,
+   `1a5795f`) and await an owner-approved `--only firestore` deploy (plus
    Storage rules `--only storage`); do not redeploy from this historical note
    without running the readiness/rollout gates.
 1. ~~Menu pipeline~~ DONE 2026-09-04: canonical `products` collection (server

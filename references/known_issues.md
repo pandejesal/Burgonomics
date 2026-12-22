@@ -389,7 +389,7 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   order. Local Android release builds need JDK 21 (Android Studio bundled JBR).
 - **Rules/indexes/data (2026-12-21, rules status refreshed 2026-12-22):** Firestore rules deployed are the
   2026-12-20 snapshot; repo rules have since advanced (`7a8b58ee`, `3211c31f`,
-  `87e56cc5`, `63f0c4f5`, `18f8461`) and await an approved deploy (canonical and
+  `87e56cc5`, `63f0c4f5`, `18f8461`, `1a5795f`) and await an approved deploy (canonical and
   both app mirrors byte-identical SHA-256 `974D197B…`). Storage rules are one
   boundary character behind: the active
   Storage ruleset (created 2026-12-02) has `< 5 MB`, the repo has `<= 5 MB`;
@@ -397,9 +397,7 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   all 23 preflight query shapes (22 backend + 1 Partner divergence) answered OK
   on 2026-12-22. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root code `18f8461` (rules
-  included; this docs snapshot follows on root `main`), customer `21643186`,
-  partner `633e292`. Fifth hardening wave (2026-12-22): root `18f8461` rules deny
+- **Code fixes landed (repo only until deployed):** root code `1a5795f` (rules/tooling/functions included; this docs snapshot follows on root `main`; `b2480b8` excludes the new emulator rules suite from the default unit run), customer `1f9c405c`, partner `fdb7e30`. Sixth hardening wave (2026-12-22): functions hardened account erasure (checked-empty Auth identity sanitizes `users/{uid}`, `identityChecked` marker; guest ticket relink uses `support_tickets`; staff scope changes strip unjustified branch-channel membership; age-retention anonymises `requestedBy`), settlements/payouts/refunds (fail-closed payout amount validation sync+probe, transactional stale-claim marker clear, reservationless `refund.failed` replay marker, duplicate-conflict resolution restores prior recovery marker, coupon `commitNow` revalidates live caps/eligibility), Petpooja sync (outcome-aware stock-webhook branch lookup with 503 retry + park, addon contract in fail-closed stock verdict, generation-stamped pending-alert leases), and dispatch/order lifecycle (Shadowfax poller/patch terminal & rider-cancelled guards + dead dispatch-ready cleanup with paging, `DELIVERED` forward-only timestamp handling, Porter terminal/cancel parsing and cancelled-order DELIVERED refusal, Porter manual paste reconciliation/correlation fences + fresh branch reauth, timestamped/recoverable Shadowfax cancel guard persisting `remoteCancelled`, customer cancel refusal on parked reconciliation/pending-correlation orders + cancel-side-effect alert, out-for-delivery requires live courier/in-house rider). Customer `1f9c405c`: cart ignores foreign-store ready quotes and uses unserviceable delivery packaging only for delivery; root untouched. Partner `fdb7e30`: delivery/ticket/KDS86/branch controls mirror exact server write-role matrices, support/regional read-only, and stale staff-closed branch settings reopen via `isStoreClosedByStaff` sends the server gate change. Fifth hardening wave (2026-12-22): root `18f8461` rules deny
   all client writes to server-owned Petpooja branch state and branch delete when
   a close marker is present, extend products branch masks with Petpooja
   tax/sync/ghost fields, extend the legacy menu item mask to
