@@ -1075,6 +1075,8 @@ export async function sweepStaleAdmissionReceipts(
  * rider_assigned stage because the stages are strictly ordered).
  */
 const ORDER_MIRROR_KEYS_FIELD = "orderNotificationMirrorKeys";
+const ORDER_MIRROR_CLAIM_FIELD = "orderNotificationMirrorClaim";
+const ORDER_MIRROR_CLAIM_TTL_MS = 5 * 60_000;
 const ORDER_MIRROR_MAX_KEYS = 16;
 const ORDER_MIRROR_RANK: Record<string, number> = {
   rider_assigned: 1,
@@ -1116,6 +1118,61 @@ function nextMirrorMarker(currentMarker: string, delivered: Set<string>, latest:
   }
   if (!marker || mirrorRank(latest) >= mirrorRank(marker)) marker = latest;
   return marker;
+}
+
+/**
+ * Atomic per-transition claim for the delivery-mirror push. Two Eventarc
+ * invocations can both read a not-yet-marked order before either send; the
+ * transaction lets exactly one claim the transition. A claim left by a crashed
+ * invocation expires (the transition is then retryable). Environments without
+ * `runTransaction` fall back to the legacy best-effort path.
+ */
+async function claimDeliveryMirrorPush(
+  orderId: string,
+  transitionKey: string,
+): Promise<{ claimed: boolean }> {
+  const firestore: any = db as any;
+  if (typeof firestore?.runTransaction !== "function") return { claimed: true };
+  const ref = db.collection("orders").doc(orderId);
+  try {
+    return await firestore.runTransaction(async (tx: any) => {
+      const snap = await tx.get(ref);
+      const data = snap?.data?.() || {};
+      if (deliveredMirrorKeysOf(data).has(transitionKey)) {
+        return { claimed: false };
+      }
+      const claim = data?.[ORDER_MIRROR_CLAIM_FIELD];
+      const claimAt = typeof claim?.atMs === "number" ? claim.atMs : null;
+      if (
+        claim?.key === transitionKey &&
+        claimAt !== null &&
+        Date.now() - claimAt < ORDER_MIRROR_CLAIM_TTL_MS
+      ) {
+        return { claimed: false };
+      }
+      tx.set(
+        ref,
+        { [ORDER_MIRROR_CLAIM_FIELD]: { key: transitionKey, atMs: Date.now() } },
+        { merge: true },
+      );
+      return { claimed: true };
+    });
+  } catch {
+    // A transaction failure must not drop the customer update; the legacy
+    // marker check still prevents the common sequential duplicate.
+    return { claimed: true };
+  }
+}
+
+async function clearDeliveryMirrorClaim(orderId: string): Promise<void> {
+  try {
+    await db.collection("orders").doc(orderId).set(
+      { [ORDER_MIRROR_CLAIM_FIELD]: FieldValue.delete() },
+      { merge: true },
+    );
+  } catch {
+    // Best effort; an uncleared claim expires after the TTL.
+  }
 }
 
 /**
@@ -1206,6 +1263,11 @@ export async function handleOrderDeliveryMirrorChange(
       ? `A delivery partner has been assigned to order #${orderNumber}. Track it in the app.`
       : `Your delivery partner has reached the store for order #${orderNumber}. It will be on its way shortly.`;
 
+  // Atomically claim this transition before any send. A concurrent Eventarc
+  // invocation either loses here or observes the delivered marker.
+  const claim = await claimDeliveryMirrorPush(orderId, afterMirror);
+  if (!claim.claimed) return;
+
   try {
     const userDoc = await db.collection("users").doc(customerId).get();
     const fcmTokens: string[] = userDoc?.data?.()?.fcmTokens || [];
@@ -1242,10 +1304,11 @@ export async function handleOrderDeliveryMirrorChange(
       await captureErrorSnapshot({
         source: "notifications",
         severity: "medium",
-        message: `delivery-mirror push delivered zero devices and wrote no inbox row for order ${orderId} (${afterMirror}) — marker left unset for retry`,
+        message: `delivery-mirror push delivered zero devices and wrote no inbox row for order ${orderId} (${afterMirror}) - marker left unset for retry`,
         orderId,
         customerId,
       }).catch(() => undefined);
+      await clearDeliveryMirrorClaim(orderId);
       return;
     }
     deliveredKeys.add(afterMirror);
@@ -1255,6 +1318,7 @@ export async function handleOrderDeliveryMirrorChange(
       {
         orderNotificationMirror: nextMarker,
         [ORDER_MIRROR_KEYS_FIELD]: boundedKeys,
+        [ORDER_MIRROR_CLAIM_FIELD]: FieldValue.delete(),
         orderNotificationMirrorAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -1267,11 +1331,12 @@ export async function handleOrderDeliveryMirrorChange(
     await captureErrorSnapshot({
       source: "notifications",
       severity: "medium",
-      message: `delivery-mirror push failed for order ${orderId} (${afterMirror}) — customer not told the rider update`,
+      message: `delivery-mirror push failed for order ${orderId} (${afterMirror}) - customer not told the rider update`,
       orderId,
       customerId,
       errorStack: err?.stack,
     }).catch(() => undefined);
+    await clearDeliveryMirrorClaim(orderId);
   }
 }
 
