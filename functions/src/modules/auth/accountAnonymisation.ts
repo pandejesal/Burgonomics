@@ -578,13 +578,13 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
     if (rewritten === chat.title) {
       // Whole-word occurrences the ` & ` rule cannot reach ("Chat with Ada").
       // Word boundaries keep "Adam" intact when the deleted user was "Ada".
+      // When the same name appears more than once and no participant slot can
+      // attribute it, replace ALL occurrences: leaving the deleted user's name
+      // in the title forever is a worse privacy failure than relabelling a
+      // survivor who shares the same display name (their own entry in
+      // `participantNames` is still preserved).
       const pattern = new RegExp(`\\b${escapeRegExp(previous)}\\b`, "g");
-      const occurrences = chat.title.match(pattern)?.length ?? 0;
-      // A single whole-word hit is attributable; multiple hits with no DM
-      // slot mapping are ambiguous and must not rewrite a survivor's name.
-      if (occurrences === 1) {
-        rewritten = chat.title.replace(pattern, ANONYMISED_NAME);
-      }
+      rewritten = chat.title.replace(pattern, ANONYMISED_NAME);
     }
     if (rewritten !== chat.title) {
       next.title = rewritten;

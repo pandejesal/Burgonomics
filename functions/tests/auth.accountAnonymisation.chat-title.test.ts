@@ -60,6 +60,13 @@ describe("chatThreadAnonymisationPatch — DM title + participantNames (P2)", ()
     expect(patch.title).toBe(ANONYMISED_NAME);
   });
 
+  it("does not leave the deleted name unreachable when two display names collide", () => {
+    const both = chatThreadAnonymisationPatch(chat("Ada & Ada"), UID);
+    expect(both.title).toBe(`${ANONYMISED_NAME} & ${ANONYMISED_NAME}`);
+    const prose = chatThreadAnonymisationPatch(chat("Chat with Ada about Ada"), UID);
+    expect(prose.title).toBe(`Chat with ${ANONYMISED_NAME} about ${ANONYMISED_NAME}`);
+  });
+
   it("merge-sets only participantNames[uid] as a nested map, never the whole snapshot map", () => {
     const patch = chatThreadAnonymisationPatch(chat("Ada & Adam"), UID);
     // A dotted `participantNames.<uid>` key is literal under set-merge and
