@@ -260,7 +260,7 @@ Short addendum; sections above and below are unchanged. More context is in
    scheduler guard (`assertScheduledRuntime`) fails closed on an unset
    `BURGONOMICS_ENV`. For local emulator runs set it explicitly, from the repo
    root (PowerShell):
-   `$env:BURGONOMICS_ENV="dev"; firebase emulators:start --only functions,firestore`
+   `$env:BURGONOMICS_ENV="dev"; firebase emulators:start --only "functions,firestore"`
    (bash: `BURGONOMICS_ENV=dev firebase emulators:start --only functions,firestore`).
 4. **Known residual (KDS).** Low residual: on an outlet/operator scope switch,
    an order arriving before the first hydrated snapshot may be primed as
@@ -452,7 +452,7 @@ they never mint mock orders/riders.
    repo root (naming BOTH the config and the project — `.firebaserc` defaults to
    staging, so a bare `--only` deploy would hit `burgonomics-7faa8`):
    ```bash
-   firebase deploy --config firebase.json --project burgonomics-prod --only functions,firestore
+   firebase deploy --config firebase.json --project burgonomics-prod --only "functions,firestore"
    # storage.rules is not part of the rollout script; ship it explicitly when it changed:
    firebase deploy --config firebase.json --project burgonomics-prod --only storage
    ```
@@ -466,7 +466,7 @@ they never mint mock orders/riders.
    `PRODUCTION_LAUNCH_INPUTS.md` → "Blocking: frontend production build").
    Then rebuild → deploy hosting:
    ```powershell
-   firebase deploy --config firebase.json --project burgonomics-prod --only hosting:burgonomics-app,hosting:burgonomics-partner
+   firebase deploy --config firebase.json --project burgonomics-prod --only "hosting:burgonomics-app,hosting:burgonomics-partner"
    node scripts/verify-live-hosting.mjs
    ```
    The credential-free path is the manual `Deploy hosting (manual)` workflow

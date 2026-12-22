@@ -368,6 +368,31 @@ function checkAasa(report, target, publishDir, iosIdentity, allowUnresolvedTeamI
     report.pass(target, "aasa-teamid-resolved", `${appIds.length} app id(s) fully qualified`);
   }
 
+  // Optional owner-supplied pin: when APPLE_TEAM_ID is present, EVERY resolved
+  // AASA app id must name that exact team (never a stale/rotated value). This
+  // runs before the iOS-project presence checks so a checkout without `ios/`
+  // still validates the file that would actually be deployed.
+  const expectedTeam = String(process.env.APPLE_TEAM_ID || "").trim();
+  if (/^[A-Za-z0-9]{10}$/.test(expectedTeam)) {
+    const resolvedTeams = appIds
+      .map((raw) => {
+        const id = String(raw);
+        const dot = id.indexOf(".");
+        return dot === -1 ? "" : id.slice(0, dot);
+      })
+      .filter((team) => team && team !== TEAMID_PLACEHOLDER);
+    const mismatched = resolvedTeams.filter((team) => team !== expectedTeam);
+    if (mismatched.length > 0) {
+      report.fail(
+        target,
+        "aasa-teamid-pin",
+        `AASA team id(s) ${resolvedTeams.join(", ")} do not all match the configured APPLE_TEAM_ID ${expectedTeam} - universal links would be authorized for the wrong signing team`,
+      );
+    } else if (resolvedTeams.length > 0) {
+      report.pass(target, "aasa-teamid-pin", `AASA team id matches APPLE_TEAM_ID ${expectedTeam}`);
+    }
+  }
+
   // A missing platform directory is a legitimate SKIP. An existing iOS
   // project whose pbxproj is missing/unreadable or has no
   // PRODUCT_BUNDLE_IDENTIFIER used to SKIP too, i.e. an AASA authorizing a
@@ -407,23 +432,6 @@ function checkAasa(report, target, publishDir, iosIdentity, allowUnresolvedTeamI
   });
   const malformed = parsed.filter((entry) => !entry.wellFormed);
   const unknown = parsed.filter((entry) => entry.wellFormed && !knownBundleIds.has(entry.bundleId));
-  // Optional owner-supplied pin: when APPLE_TEAM_ID is present, at least one
-  // resolved AASA app id must name that exact team (never a stale/rotated value).
-  const expectedTeam = String(process.env.APPLE_TEAM_ID || "").trim();
-  if (/^[A-Za-z0-9]{10}$/.test(expectedTeam)) {
-    const teams = parsed
-      .filter((entry) => entry.wellFormed && entry.id.split(".")[0] !== TEAMID_PLACEHOLDER)
-      .map((entry) => entry.id.split(".")[0]);
-    if (teams.length > 0 && !teams.includes(expectedTeam)) {
-      report.fail(
-        target,
-        "aasa-teamid-pin",
-        `AASA team id(s) ${teams.join(", ")} do not match the configured APPLE_TEAM_ID ${expectedTeam} - universal links would be authorized for the wrong signing team`,
-      );
-    } else if (teams.length > 0) {
-      report.pass(target, "aasa-teamid-pin", `AASA team id matches APPLE_TEAM_ID ${expectedTeam}`);
-    }
-  }
   const siblings = parsed.filter(
     (entry) => entry.wellFormed && !bundleIds.includes(entry.bundleId),
   );

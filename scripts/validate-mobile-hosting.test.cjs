@@ -458,6 +458,65 @@ test("malformed firebase.json and empty hosting FAIL loudly instead of throwing"
   }
 });
 
+test("APPLE_TEAM_ID pins every AASA team, including when the iOS project is absent", () => {
+  const previous = process.env.APPLE_TEAM_ID;
+  process.env.APPLE_TEAM_ID = "ABCDE12345";
+  const matching = makeFixture({ aasa: AASA_GOOD, ios: "absent" });
+  const mismatch = makeFixture({ aasa: AASA_GOOD, ios: "absent" });
+  try {
+    process.env.APPLE_TEAM_ID = "ABCDE12345";
+    let findings = validate({ repoRoot: matching.root });
+    assert.deepEqual(levels(findings, "aasa-teamid-pin"), ["PASS"], render(findings));
+
+    process.env.APPLE_TEAM_ID = "ZZZZZ99999";
+    findings = validate({ repoRoot: mismatch.root });
+    assert.deepEqual(levels(findings, "aasa-teamid-pin"), ["FAIL"], render(findings));
+
+    const mixed = makeFixture({
+      aasa: {
+        applinks: {
+          apps: [],
+          details: [
+            { appIDs: ["ABCDE12345.com.burgonomics", "ZZZZZ99999.com.burgonomics.partner"], components: [{ "/": "/orders/*" }] },
+          ],
+        },
+        webcredentials: { apps: ["ABCDE12345.com.burgonomics"] },
+      },
+    });
+    try {
+      process.env.APPLE_TEAM_ID = "ABCDE12345";
+      findings = validate({ repoRoot: mixed.root });
+      assert.deepEqual(levels(findings, "aasa-teamid-pin"), ["FAIL"], render(findings));
+    } finally {
+      mixed.cleanup();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.APPLE_TEAM_ID;
+    else process.env.APPLE_TEAM_ID = previous;
+    matching.cleanup();
+    mismatch.cleanup();
+  }
+});
+
+test("hosting deploy lane passes APPLE_TEAM_ID to the validator and restricts app refs to main", () => {
+  const workflowPath = path.join(REPO_ROOT_FALLBACK(), ".github", "workflows", "deploy-hosting.yml");
+  const yml = fs.readFileSync(workflowPath, "utf8");
+  const validatorAt = yml.indexOf("Validate mobile hosting");
+  assert.ok(validatorAt !== -1, "validator step missing");
+  const nextStep = yml.indexOf("- name:", validatorAt + 1);
+  const block = yml.slice(validatorAt, nextStep === -1 ? yml.length : nextStep);
+  assert.match(
+    block,
+    /APPLE_TEAM_ID:\s*\$\{\{\s*secrets\.APPLE_TEAM_ID\s*\}\}/,
+    "validator step must receive APPLE_TEAM_ID for the AASA team pin",
+  );
+  assert.match(
+    yml,
+    /production hosting builds may only use main/,
+    "hosting deploy must reject app refs other than main",
+  );
+});
+
 test("hosting deploy lane sets TEAM_ID and validates before deploying (no unresolved-teamid allowance)", () => {
   const workflowPath = path.join(REPO_ROOT_FALLBACK(), ".github", "workflows", "deploy-hosting.yml");
   const yml = fs.readFileSync(workflowPath, "utf8");
