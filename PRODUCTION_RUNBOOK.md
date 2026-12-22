@@ -1,6 +1,6 @@
 # BURGONOMICS — Production Runbook
 
-> Single reference for going live and staying live. Last updated: 2026-12-22.
+> Single reference for going live and staying live. Last updated: 2026-12-23.
 > Rule: **Petpooja is the only POS.** Everything else is a dev fallback.
 
 ## 1. System map
@@ -86,9 +86,8 @@ to `firebase.json`, add a row to this table.
 
 `functions/src/index.ts` exports 25 `onSchedule` functions. Live `gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1` on 2026-12-22 returns **22 jobs** - the 2026-12-04 snapshot below was 19 and three exports are still missing on staging (`anonymiseAgedRecords`, `archiveAdminAuditLogs`, `resweepIncompleteAccountErasures`). `monthlyBranchSettlements` is **ENABLED** (not paused) in the live staging scheduler as of 2026-12-22, so it runs daily as a real staging money-statement job. Always re-read live state before reporting counts/states:
 
-```bash
-gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
-  --format="table(name.basename(), schedule, state)"
+```powershell
+gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 --format="table(name.basename(), schedule, state)"
 ```
 
 **Do not assume production scheduler state from a deploy.** The schedule in
@@ -98,9 +97,8 @@ a changed cron can lag. A partial deploy (the Petpooja-only `api` profile) may
 already have created a subset of the jobs, so read the live list before reporting
 counts or states:
 
-```bash
-gcloud scheduler jobs list --project burgonomics-prod --location asia-south1 \
-  --format="table(name.basename(), schedule, state)"
+```powershell
+gcloud scheduler jobs list --project burgonomics-prod --location asia-south1 --format="table(name.basename(), schedule, state)"
 ```
 
 A full functions deploy creates the jobs for the scheduled exports in that
@@ -338,7 +336,8 @@ Current verified state on `burgonomics-prod`:
   (already finite). All 47 POS-mapped products under `dzk8i3gy` already carry
   `branchId: hl-road` (44 in stock; 3 unavailable on all three triplet flags)
   and the 56 legacy `rest_navrangpura` products stay excluded. Live readiness
-  now reports 0 Firestore blockers/warnings. `store.pricing.packingChargePerItem=5`
+  reported 0 Firestore blockers/warnings at the 2026-12-21 snapshot; the
+  2026-12-23 run has one stale `firestore.menu_sync` blocker. `store.pricing.packingChargePerItem=5`
   exists, while the branch's Petpooja packaging sync is understood as
   `applicableOn:NONE, charge:0` (unchanged by this work).
 - **Still blocked:** live Razorpay keys (`RAZORPAY_KEY_ID`/`KEY_SECRET` empty;
@@ -458,7 +457,7 @@ they never mint mock orders/riders.
    firebase deploy --config firebase.json --project burgonomics-prod --only storage
    ```
 4. **Verify backend**: `GET …/api/health` → assert the FIELD, not the exact body:
-   `curl -s …/api/health | jq -e '.status == "healthy"'`
+   `$health = Invoke-RestMethod -Uri "https://<production-host>/api/health"; if ($health.status -ne "healthy") { throw "health check failed" }`
    (the handler returns `{status, timestamp, service}` — exact-match checks false-fail).
 5. **Flip clients (conditional)**: set `VITE_PETPOOJA_ENABLED=true` in both apps
    ONLY after Petpooja confirms `save_order` persists orders (the vendor
@@ -466,9 +465,8 @@ they never mint mock orders/riders.
    owner-supplied" item 4); until then keep `VITE_PETPOOJA_ENABLED=false` (see
    `PRODUCTION_LAUNCH_INPUTS.md` → "Blocking: frontend production build").
    Then rebuild → deploy hosting:
-   ```bash
-   firebase deploy --config firebase.json --project burgonomics-prod \
-     --only hosting:burgonomics-app,hosting:burgonomics-partner
+   ```powershell
+   firebase deploy --config firebase.json --project burgonomics-prod --only hosting:burgonomics-app,hosting:burgonomics-partner
    node scripts/verify-live-hosting.mjs
    ```
    The credential-free path is the manual `Deploy hosting (manual)` workflow

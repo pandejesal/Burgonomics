@@ -1,11 +1,11 @@
 # HL Road Real-Branch Launch Runbook (two-day readiness)
 
 **Prepared:** 2026-12-21  
-**Updated:** 2026-12-22 (dispatch/webhook, KDS/OMS, rules hardening; live readiness re-run)  
+**Updated:** 2026-12-23 (dispatch/webhook, KDS/OMS, rules hardening; live readiness re-run)\
 **Scope:** real HL Road (Navrangpura) outlet, `burgonomics-prod`, Petpooja POS, Borzo/Shadowfax courier paths, and the in-house fallback.  
 **Owner safety rule:** HL Road is a live outlet - never interrupt a real order/payment, never fabricate vendor keys, rider bookings, KOT receipts, or FSSAI facts, and never print or commit secret values.
 
-## 1. Current verified state (2026-12-22)
+## 1. Current verified state (2026-12-23)
 
 | Area | State | Evidence / note |
 |---|---|---|
