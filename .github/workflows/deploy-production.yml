@@ -32,6 +32,10 @@
 #      shared-header callback fallback and requires raw-body HMAC-SHA256) or
 #      the deploy fails closed. A disabled/unset provider is written as an
 #      explicit *_ENABLED=false because the runtime defaults to enabled.
+#   7. Rules-scope deploys (firestore/both) run the staff-access preflight
+#      (scripts/audit-staff-rule-access.mjs --project burgonomics-prod) before
+#      deploying. Functions-scope Petpooja URL/callback/token shapes are
+#      validated by production-rollout.mjs --check-petpooja-env before .env write.
 #
 # Rules/storage hotfixes (deploy_scope=firestore|storage) do NOT require live
 # Razorpay keys or OTP_HMAC_SECRET: shipping a firestore.rules or storage.rules

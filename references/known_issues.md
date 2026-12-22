@@ -376,9 +376,35 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   deploy `--only storage` after approval. 47/47 composite indexes are READY and
   21/21 backend query shapes answer. No TTL policy is registered on either
   project. No orders or payments exist in production yet.
-- **Code fixes landed (repo only until deployed):** root code `ed69c160` (rules
-  `63f0c4f`; this docs snapshot follows on root `main`), customer `092de3f8`,
-  partner `af886da4`. Third hardening wave (2026-12-22): root `ed69c160`
+- **Code fixes landed (repo only until deployed):** root code `9eb694b5` (rules
+  `63f0c4f`; this docs snapshot follows on root `main`), customer `6bbfc288`,
+  partner `a938612`. Fourth hardening wave (2026-12-22): root `9eb694b5`
+  replaces fail-open path-resolution main guards (`audit-staff-rule-access`,
+  `verify-live-hosting`, `verify-firestore-indexes`) with suffix guards so
+  symlink/case spellings cannot silently exit 0; sends `x-goog-user-project`
+  only for user ADC (service-account deploy ADC would get USER_PROJECT_DENIED);
+  refuses CSP with neither `script-src` nor `default-src`; pins production
+  client `VITE_FIREBASE_MESSAGING_SENDER_ID`/`APP_ID`/real `API_KEY`; adds
+  staging-aware `--check-petpooja-shapes` and invokes it in `deploy-staging.yml`
+  before `.env` write; contract-tests Play App Signing env binding and Petpooja
+  writer env propagation. Customer `6bbfc288`: malformed cert pins no longer
+  echo raw values; `archive_ios.py` cleanup continues past BaseException
+  cancellation without replacing a primary error and `write_claimed_profile`
+  loops over short writes; generated-config tests bound source sections and
+  check splash backgroundColor; `generate-assetlinks` tests clear
+  `ANDROID_ASSETLINKS_PINS`; customer `android-build.yml` now requires
+  environment `android-release`, repository variable `ANDROID_RELEASE_ENABLED`
+  exact `true`, and the default branch (strict first-step preflight). Partner
+  `be1f2ff7`: all 16 dev-harness PS1 scripts route adb calls through an
+  `Invoke-Adb` wrapper that throws on non-zero `$LASTEXITCODE`; `archive_ios.py`
+  rejects Unicode digits in version overrides and labels xcodebuild failures as
+  archive; `.env.example`/`NATIVE-RELEASE.md` corrected for vendor-managed stock
+  push, still-required webhook secret, x-petpooja-token header and dead push
+  flags; admin store closure routing now mirrors `resolveStoreWrite`
+  closure-in-force (POS-sourced override/branch close still routes through the
+  server resolver); KDS tests assert `{ silent: true }` priming/arming and
+  kdsAudio pins silent-arm behavior; adb wrapper uses automatic `$args` for PS 5.1.
+  Partner commit `a938612` carries the PS 5.1 wrapper update. Third hardening wave: root `ed69c160`
   fixes the POSIX staff-access token path (`gcloud` direct, no `cmd.exe`),
   matches CSP keyword-sources case-insensitively, rejects duplicate normalized
   `PETPOOJA_WEBHOOK_TOKENS` outlet IDs in both preflight and deploy-env gates

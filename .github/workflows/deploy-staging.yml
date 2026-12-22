@@ -11,8 +11,12 @@
 # it is skipped, so no OTP/Petpooja key is required; when functions are in scope
 # OTP_HMAC_SECRET is mandatory, BRANCH_SECRETS_STRICT=true is written, and
 # Petpooja ships either its full key set AND live endpoint URLs (menu/order/
-# cancel, plus stock when stock push is on) or PETPOOJA_ENABLED=false. The
-# petpooja_only scope guard is a separate, always-reachable step.
+# cancel, plus stock when stock push is on) or PETPOOJA_ENABLED=false; enabled
+# bridges pass production-rollout.mjs --check-petpooja-shapes before .env write.
+# Rules-scope deploys (firestore/both) run scripts/audit-staff-rule-access.mjs
+# --project burgonomics-7faa8 before deploying; staging currently has legacy
+# admins-doc denials (PRODUCTION_RUNBOOK.md 1b) that must be remediated first.
+# The petpooja_only scope guard is a separate, always-reachable step.
 #
 # Petpooja-only parity (`petpooja_only=true` input): the OTP requirement is
 # skipped, PETPOOJA_ONLY=true is written, and the deploy ships ONLY the

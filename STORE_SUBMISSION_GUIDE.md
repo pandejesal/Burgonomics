@@ -361,11 +361,16 @@ choose `customer`, `partner` or `both`) or each app repo's manual Android releas
   `version_code` that must strictly exceed committed; duplicate/backwards codes fail before signing);
 - require the app's production secrets (`MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICES_JSON_BASE64`) and
   release keystore secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`,
-  `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS`) — no debug/unsigned fallback;
+  `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS`) - no debug/unsigned fallback; the customer repo
+  `android-build.yml` lane additionally requires the `android-release` environment (required reviewers,
+  default branch only) and repository variable `ANDROID_RELEASE_ENABLED=true`;
 - require `RELEASE_CERT_SHA256` (64-hex SHA-256 of the upload certificate) pinned in the release
   environment and **verify the produced AAB/APK certificate SHA-256 against it** before upload; a
   missing, malformed or mismatched pin fails closed. Root lane environments are
   `android-release-customer` and `android-release-partner`.
+- for the customer App Links check, require either `PLAY_APP_SIGNING_CERT_SHA256` (64-hex Play
+  App Signing certificate fingerprint when enrolled) or the explicit repository variable
+  `PLAY_APP_SIGNING_NOT_ENROLLED=true` when NOT enrolled; neither configured fails closed.
 
 Local equivalent (for diagnosis only; production-signed artifacts should come from the pinned lane):
 ```bash

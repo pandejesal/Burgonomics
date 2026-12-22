@@ -1114,6 +1114,11 @@ test("rules-scope production and staging deploys run the staff-access preflight 
     const auditIndex = text.indexOf("name: Staff access preflight for Firestore rules");
     assert.ok(auditIndex > 0, `${name}: staff-access preflight step not found in workflow order`);
     assert.ok(deployIndex > auditIndex, `${name}: staff-access preflight must run before deploy`);
+    const adcExportIndex = text.indexOf("GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-sa.json");
+    assert.ok(
+      adcExportIndex > 0 && adcExportIndex < auditIndex,
+      `${name}: ADC credential export must precede the staff-access preflight`,
+    );
   }
 });
 

@@ -331,9 +331,11 @@ variables → Actions**:
   something the checked-in YAML proves.
 - [ ] For signed Android release lanes, pin `RELEASE_CERT_SHA256` (64-hex SHA-256 of the upload
   certificate) in each app's Android release environment (`android-release-customer` /
-  `android-release-partner` for the root `android-release-aab.yml` lane, and the per-app repository
-  secrets for the per-app Android lanes). The signed lanes verify the produced AAB/APK certificate SHA-256
-  against this pin before upload and fail closed on a missing, malformed or mismatched pin.
+  `android-release-partner` for the root `android-release-aab.yml` lane, and the customer `android-release` environment for its per-app `android-build.yml` lane). The signed lanes verify the produced AAB/APK certificate SHA-256 against this pin before upload and fail closed on a missing, malformed or mismatched pin. The customer per-app lane also requires environment `android-release` and repository variable `ANDROID_RELEASE_ENABLED=true` (approved default-branch runs only).
+- [ ] Confirm Play Console App Signing enrollment for the customer app: set secret
+  `PLAY_APP_SIGNING_CERT_SHA256` when enrolled, or repository variable
+  `PLAY_APP_SIGNING_NOT_ENROLLED=true` when not enrolled (in both the root and customer repos). The
+  customer App Links lane fails closed when neither is configured.
 
 **Version bump automation now exists:** both the Android release lanes and the iOS distribution lanes
 call the app's `scripts/bump-release-version.mjs` (`android` or `ios`) with optional dispatch inputs
