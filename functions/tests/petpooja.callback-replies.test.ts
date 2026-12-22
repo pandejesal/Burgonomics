@@ -337,7 +337,7 @@ describe("Item On/Off — documented itemID array", () => {
       { restID: "res_ahm_01", type: "item", inStock: false, itemID: [] },
       { authenticated: true }
     );
-    expect(result.outcome).toBe("ignored");
+    expect(result.outcome).toBe("refused");
     expect(result.retryable).toBe(false);
     expect(result.reason).toBe("missing item_id");
   });
@@ -361,9 +361,11 @@ describe("Item On/Off — documented itemID array", () => {
     });
   });
 
-  it("replies with the documented failure body when nothing was applied", () => {
+  it("replies 503 with the documented failure body when a parked/partial toggle did not apply", () => {
     expect(stockWebhookReply({ outcome: "ignored", retryable: false, reason: "unlinked outlet" }))
-      .toEqual({ httpStatus: 200, body: DOCUMENTED_STOCK_FAILED });
+      .toEqual({ httpStatus: 503, body: DOCUMENTED_STOCK_FAILED });
+    expect(stockWebhookReply({ outcome: "partial", retryable: false, reason: "1/2 applied" }))
+      .toEqual({ httpStatus: 503, body: DOCUMENTED_STOCK_FAILED });
   });
 
   it("keeps the fail-closed 503 for a redelivery, with the documented failure body", () => {

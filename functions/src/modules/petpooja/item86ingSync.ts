@@ -368,11 +368,10 @@ export const PETPOOJA_STOCK_FAILED = {
  * the fail-closed non-2XX (503) it has always had — the vendor must resend —
  * but the body is the documented failure body rather than an internal marker.
  *
- * A batch-level refusal (`refused`) answers HTTP 400 with the same documented
- * failure body: the vendor's own example pairs that body with 400, so an HTTP
- * 200 carrying `code: 400` was a contradiction (and read as success by any
- * status-only caller). No retry semantics are invented for it — see the
- * over-cap branch below.
+ * A batch-level refusal (`refused`) answers HTTP 400: the caller can fix it
+ * (today: more ids than one payload may carry). Parked `ignored` / `partial`
+ * outcomes answer 503 because the toggle did NOT apply; a 200 there suppressed
+ * redelivery and left the item sellable until someone noticed.
  */
 export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
   httpStatus: number;
@@ -386,6 +385,13 @@ export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
   }
   if (result?.outcome === "refused") {
     return { httpStatus: 400, body: PETPOOJA_STOCK_FAILED };
+  }
+  // A parked/partial toggle was NOT applied. Answering 200 told a status-only
+  // vendor caller "success", so a toggle parked on an unlinked outlet, a
+  // missing product or a partial batch was never redelivered after ops fixed
+  // the cause. 503 releases the replay claim and keeps the toggle retryable.
+  if (result?.outcome === "ignored" || result?.outcome === "partial") {
+    return { httpStatus: 503, body: PETPOOJA_STOCK_FAILED };
   }
   return { httpStatus: 200, body: PETPOOJA_STOCK_FAILED };
 }
@@ -613,7 +619,7 @@ export async function handlePetpoojaStockWebhook(
       message:
         "Petpooja 86ing webhook arrived without item_id — stock toggle dropped, manual review required",
     });
-    return stockIgnored("missing item_id");
+    return stockRefused("missing item_id");
   }
 
   // Addon toggles (`type: "addon"`) name an ADD-ON id, not a product: add-ons
@@ -858,7 +864,7 @@ async function applyStockToggleForItem(
       message:
         "Petpooja 86ing webhook arrived with an unsafe item_id — stock toggle dropped, manual review required",
     });
-    return stockIgnored("unsafe item_id");
+    return stockRefused("unsafe item_id");
   }
 
   // `branchId` is resolved once per payload by the caller and passed in, so the
@@ -1529,7 +1535,7 @@ async function applyAddonStockToggleForItem(
       message:
         "Petpooja addon 86ing webhook arrived with an unsafe item_id — stock toggle dropped, manual review required",
     });
-    return stockIgnored("unsafe item_id");
+    return stockRefused("unsafe item_id");
   }
 
   if (!branchId) {
