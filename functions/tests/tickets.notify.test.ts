@@ -533,7 +533,9 @@ describe("badge set/clear (H18)", () => {
     });
     const last = multicastCalls[multicastCalls.length - 1];
     expect(last.notification.body.length).toBeLessThanOrEqual(120);
-    expect(last.apns.payload.aps.badge).toBe(0);
+    // The unread count is read BEFORE the inbox doc lands, so the cost of this
+    // push is +1 (the support-reply path always writes one).
+    expect(last.apns.payload.aps.badge).toBe(1);
     expect(last.webpush.notification.body).toBe(last.notification.body);
   });
 });

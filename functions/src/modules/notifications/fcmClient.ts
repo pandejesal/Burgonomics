@@ -877,7 +877,10 @@ export async function pushToCustomer(
       return emptyCustomerPushReport(!customerId ? "missing_recipient" : "no_db");
     }
     const safeBody = truncatePushText(body);
-    const badge = typeof opts.badge === "number" ? opts.badge : await getUnreadCount(customerId);
+    const badge =
+      typeof opts.badge === "number"
+        ? opts.badge
+        : Math.min((await getUnreadCount(customerId)) + 1, 99);
     const userDoc = await db.collection("users").doc(customerId).get();
     const fcmTokens: string[] = userDoc.data()?.fcmTokens || [];
     const result = await sendMulticastFcm(

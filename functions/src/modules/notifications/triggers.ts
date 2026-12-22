@@ -520,7 +520,9 @@ export async function handleOrderStatusChanged(
   const afterStatusCode =
     typeof after.status === "object" ? after.status?.code : after.status;
 
-  const isCancelled = String(afterStatusCode || "").toUpperCase() === "CANCELLED";
+  const isCancelled =
+    String(afterStatusCode || "").trim().toUpperCase() === "CANCELLED" ||
+    String(afterStatusCode || "").trim().toUpperCase() === "CANCELED";
 
   // A write this module itself made (obligation marker / alert claim) must
   // never re-enter the reconcile below — that is the loop that produced
@@ -1312,17 +1314,36 @@ export async function handleOrderDeliveryMirrorChange(
       return;
     }
     deliveredKeys.add(afterMirror);
-    const boundedKeys = [...deliveredKeys].slice(-ORDER_MIRROR_MAX_KEYS);
-    const nextMarker = nextMirrorMarker(currentMarker, deliveredKeys, afterMirror);
-    await db.collection("orders").doc(orderId).set(
-      {
-        orderNotificationMirror: nextMarker,
-        [ORDER_MIRROR_KEYS_FIELD]: boundedKeys,
+    const ref = db.collection("orders").doc(orderId);
+    const commitKeys = async (tx: any | null, freshOrder?: any) => {
+      const keys = deliveredMirrorKeysOf(freshOrder ?? currentOrder);
+      for (const key of deliveredKeys) keys.add(key);
+      const bounded = [...keys].slice(-ORDER_MIRROR_MAX_KEYS);
+      const marker = nextMirrorMarker(
+        String(freshOrder?.orderNotificationMirror ?? currentMarker ?? "").trim().toLowerCase(),
+        keys,
+        afterMirror,
+      );
+      const payload = {
+        orderNotificationMirror: marker,
+        [ORDER_MIRROR_KEYS_FIELD]: bounded,
         [ORDER_MIRROR_CLAIM_FIELD]: FieldValue.delete(),
         orderNotificationMirrorAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+      };
+      if (tx) tx.set(ref, payload, { merge: true });
+      else await ref.set(payload, { merge: true });
+    };
+    const firestore: any = db as any;
+    if (typeof firestore.runTransaction === "function") {
+      // Re-read inside the transaction so a concurrently committed OTHER
+      // transition is merged rather than overwritten from this stale snapshot.
+      await firestore.runTransaction(async (tx: any) => {
+        const snap = await tx.get(ref);
+        await commitKeys(tx, snap?.data?.() || {});
+      });
+    } else {
+      await commitKeys(null);
+    }
   } catch (err: any) {
     console.error(
       `[onOrderDeliveryMirrorChange] delivery-mirror push failed for ${orderId}:`,

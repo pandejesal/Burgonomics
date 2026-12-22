@@ -212,7 +212,11 @@ export async function dispatchFCMWithReport(
   // counted), else count the recipient inbox now, else legacy 1. System sends
   // are badge-0 ONLY (contract §2) — never derive or accept a nonzero badge.
   const isSystem = approved.kind === "system";
-  let effectiveBadge = isSystem ? 0 : typeof badge === "number" ? badge : 1;
+  let effectiveBadge: number | undefined = isSystem
+    ? 0
+    : typeof badge === "number"
+      ? badge
+      : undefined;
   if (!isSystem && typeof badge !== "number" && approved.recipientUid) {
     const counted = await getUnreadCount(approved.recipientUid);
     // +1: this dispatch writes its inbox doc below, so count the doc about
@@ -236,7 +240,13 @@ export async function dispatchFCMWithReport(
       },
     },
     // Shared iOS/Web parity (H34): same title/body + server-computed badge.
-    ...buildParityExtras(title, safeBody, { badge: effectiveBadge }),
+    // Topic sends have no known recipient, so they must NOT overwrite the
+    // device's real badge with a legacy 1.
+    ...buildParityExtras(
+      title,
+      safeBody,
+      typeof effectiveBadge === "number" ? { badge: effectiveBadge } : {},
+    ),
   };
 
   // Customer account send: the shared primitive persists the inbox row before
