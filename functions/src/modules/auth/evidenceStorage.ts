@@ -1,5 +1,6 @@
 import {
   EVIDENCE_ROOT,
+  addressesOurStorage,
   evidenceUserPrefix,
   isEvidenceObjectPathBoundToCaller,
   isSafeEvidenceUid,
@@ -305,6 +306,36 @@ export async function deleteTicketEvidenceObjects(
   }
   const objectPaths = targets.map((target) => target.objectPath);
   const bucketNames = [...new Set(targets.map((target) => target.bucket))];
+
+  // An attachment that addresses OUR bucket but cannot be bound to this
+  // customer's folder is a real risk: the object may still be live behind the
+  // permanent download URL stored on the ticket. Refuse the whole erasure
+  // (nothing deleted, references retained) instead of reporting a success that
+  // leaves photos readable. A URL for another host/bucket is not ours to
+  // delete - dropping the reference is the entire obligation there.
+  const unboundOurs = Array.isArray(attachments)
+    ? attachments.filter((raw) => {
+        const parsed = parseEvidenceUrl(raw, buckets);
+        if (!parsed) return addressesOurStorage(raw, buckets);
+        return (
+          !parsed.objectPath.startsWith(`${EVIDENCE_ROOT}/`) ||
+          !isSafeEvidenceUid(uid) ||
+          !isEvidenceObjectPathBoundToCaller(parsed.objectPath, uid)
+        );
+      })
+    : [];
+  if (unboundOurs.length > 0) {
+    return {
+      ok: false,
+      retryable: false,
+      reason: "failed",
+      bucket: null,
+      buckets,
+      objectPaths: [],
+      filesDeleted: 0,
+      errorCode: "evidence_unbound",
+    };
+  }
 
   if (targets.length === 0) {
     return {

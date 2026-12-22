@@ -213,6 +213,52 @@ export function parseEvidenceUrl(
 }
 
 /**
+ * True when `raw` names a Storage URL that could address ONE OF OUR buckets.
+ *
+ * Erasure needs this distinction: a URL for our bucket whose object path cannot
+ * be bound to the customer's folder is a REAL risk (the object may still be
+ * live behind the permanent download URL in the ticket), so the caller must
+ * fail closed. A URL on any other host - or a Storage URL that explicitly names
+ * a different bucket - points at data this project cannot delete; dropping the
+ * Firestore reference is the whole of our obligation there.
+ *
+ * When the host is ours but the bucket segment cannot be read, the answer is
+ * `true` (fail closed): an unparseable path must never be read as "not ours".
+ */
+export function addressesOurStorage(
+  raw: unknown,
+  buckets: readonly string[] = resolveEvidenceBuckets()
+): boolean {
+  if (typeof raw !== "string" || buckets.length === 0) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+
+  const host = url.hostname.toLowerCase();
+  let bucket: string | null | undefined;
+  if (host === FIREBASE_DOWNLOAD_HOST) {
+    const match = /^\/v0\/b\/([^/]+)\/o\/(.+)$/.exec(url.pathname);
+    if (!match) return true;
+    bucket = decode(match[1]);
+  } else if (host === GCS_MEDIA_HOST) {
+    const match = /^\/([^/]+)\/(.+)$/.exec(url.pathname);
+    if (!match) return true;
+    bucket = decode(match[1]);
+  } else {
+    return false;
+  }
+  if (bucket === null || bucket === undefined) return true;
+  return buckets.includes(bucket);
+}
+
+/**
  * True when `objectPath` is inside `uid`'s own evidence folder AND is the
  * shape the upload contract (and storage.rules) produce:
  * `support-evidence/<uid>/<ticketRef>/<file>`, no empty/dot segments, no
