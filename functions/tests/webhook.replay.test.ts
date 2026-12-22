@@ -496,8 +496,71 @@ describe("Razorpay webhook idempotency (real handler)", () => {
       status: "completed",
       razorpayPaymentId: "pay_test_123",
     });
-    // Nothing parked — this is an expected non-event, not an anomaly.
+    // Nothing parked - this is an expected non-event, not an anomaly.
     expect(savedDocs["unmatched_payments/ump_evt_fail_late_1"]).toBeUndefined();
+  });
+
+  it("ignores payment.failed for an older attempt while another payment is awaiting capture", async () => {
+    // C11: an authorized-but-uncaptured payment lives as `awaiting_capture` and
+    // deliberately carries NO payment.razorpayPaymentId. A failure for the
+    // customer's PREVIOUS attempt must not overwrite that status: the sweep
+    // only scans `awaiting_capture`, so the live hold would never be re-read,
+    // paged or released - and checkout accepts `failed` and mints a second
+    // payable order while the first authorization is still live.
+    savedDocs["orders/order_replay_1"] = {
+      ...savedDocs["orders/order_replay_1"],
+      paymentStatus: "awaiting_capture",
+      "payment.status": "awaiting_capture",
+      payment: { status: "awaiting_capture", awaitingCapturePaymentId: "pay_hold_B" },
+      awaitingCapturePaymentId: "pay_hold_B",
+    };
+    const payload = {
+      id: "evt_fail_older_attempt",
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: "pay_older_A",
+            amount: 25000,
+            currency: "INR",
+            notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
+          },
+        },
+      },
+    };
+    const call = mockReqRes(payload);
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_replay_1"].paymentStatus).toBe("awaiting_capture");
+    expect(savedDocs["orders/order_replay_1"].payment).toMatchObject({
+      status: "awaiting_capture",
+      awaitingCapturePaymentId: "pay_hold_B",
+    });
+    expect(savedDocs["unmatched_payments/ump_evt_fail_older_attempt"]).toBeUndefined();
+  });
+
+  it("parks a capture correction for an order with no stored total instead of confirming blind", async () => {
+    // No pricing/totals on the order, but the same payment is already recorded
+    // with a HIGHER captured amount, so this delivery is classified a
+    // correction. A correction is not a licence to skip reconciliation: with
+    // nothing to compare it against the capture must park, never CONFIRM.
+    savedDocs["orders/order_replay_1"] = {
+      id: "order_replay_1",
+      branchId: "branch_surat_01",
+      customerPhone: "+91 90000 00000",
+      paymentStatus: "pending",
+      payment: { status: "pending", razorpayPaymentId: "pay_test_123", capturedAmountPaise: 30000 },
+    };
+    const call = mockReqRes(capturedPayload("evt_correction_no_total"));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_replay_1"].paymentStatus).not.toBe("completed");
+    expect(savedDocs["unmatched_payments/ump_evt_correction_no_total"]).toMatchObject({
+      reason: "confirm_amount_unknown",
+      captureCorrection: true,
+      status: "needs_review",
+    });
+    expect(savedDocs["orders/order_replay_1"].petpoojaStatus).toBeUndefined();
   });
 
   it.each([
@@ -505,8 +568,7 @@ describe("Razorpay webhook idempotency (real handler)", () => {
       "nested payment.status captured",
       { payment: { status: "captured" } },
       "evt_fail_legacy_captured_nested",
-    ],
-    [
+    ],    [
       "nested payment.status paid",
       { payment: { status: "paid" } },
       "evt_fail_legacy_paid_nested",

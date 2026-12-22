@@ -1237,20 +1237,26 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             reason: correctionReason,
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
-        } else if (storedPaise === null && !isCaptureCorrection) {
+        } else if (storedPaise === null) {
           // C03/B8 fail-closed park: the order doc carries no server-priced
           // total AND no sound server intent could supply one (fallback
           // above). Confirming anyway would validate the capture against
-          // nothing — the blind confirm of a legacy doc this lane exists to
+          // nothing - the blind confirm of a legacy doc this lane exists to
           // remove. The money is real, so the delivery still answers 200
           // (Razorpay must not retry captured money) and ops reconcile from
           // the park doc. No CONFIRM, no split, no coins, no KOT.
+          //
+          // A CORRECTION does not earn an exemption: the same-payment /
+          // lower-amount recognition only says this delivery is the REAL
+          // capture of a payment we already recorded. With no stored total
+          // there is nothing to compare it against, so a correction parks
+          // here exactly like any other capture.
           await captureErrorSnapshot({
             source: "payments",
             severity: "high",
             message: `Webhook ${event} amount unknown for order ${orderId}: captured ${
               capturedPaise !== null ? `${capturedPaise} paise` : "an unstated amount"
-            } but the order has no stored total and no sound server intent — refusing CONFIRM, parked for review`,
+            } but the order has no stored total and no sound server intent - refusing CONFIRM, parked for review`,
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
@@ -1263,6 +1269,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               amountSource,
+              ...(isCaptureCorrection ? { captureCorrection: true } : {}),
               receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_amount_unknown",
@@ -2119,12 +2126,27 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               orderData.payment?.razorpayPaymentId ??
               orderData["payment.razorpayPaymentId"] ??
               null;
+            // C11 hold lane: an authorized-but-uncaptured payment is recorded
+            // as `awaiting_capture` with NO `payment.razorpayPaymentId`. A
+            // failure event for a DIFFERENT (older) attempt must not fail the
+            // order: that write overwrites `paymentStatus` away from
+            // `awaiting_capture`, and the sweep only scans that status, so the
+            // live authorization would never be re-read, paged or released -
+            // while checkout accepts `failed` and mints a second payable order.
+            const awaitingPaymentId =
+              orderData.awaitingCapturePaymentId ??
+              orderData?.payment?.awaitingCapturePaymentId ??
+              null;
             // Monotonic status guard: a PAID order is never flipped back to
             // failed by a late or replayed failure, and attempt A's failure
             // never fails an order that already carries captured payment B
             // (the pay-fail-retry-pay flow lands in exactly that ordering).
+            // A held capture binds the same way: only a failure naming THAT
+            // payment may settle it.
             const foreignAttempt =
-              !!recordedPaymentId && !!failedPaymentId && recordedPaymentId !== failedPaymentId;
+              !!failedPaymentId &&
+              ((!!recordedPaymentId && recordedPaymentId !== failedPaymentId) ||
+                (!!awaitingPaymentId && awaitingPaymentId !== failedPaymentId));
             if (alreadyPaid || foreignAttempt) {
               console.warn(
                 `[Razorpay Webhook] ignored payment.failed for order ${orderId} — ` +

@@ -24,15 +24,17 @@ export interface ResolveDiscrepancyParams {
 export async function resolveDiscrepancy(params: ResolveDiscrepancyParams) {
   const { discrepancyId, resolution, note, decidedBy, caller } = params;
   const ref = db.collection("payment_discrepancies").doc(discrepancyId);
-  const snap = await ref.get();
-  if (!snap.exists) {
+  // Staff boundary needs the parked order; read it once OUTSIDE the
+  // transaction (the transaction only owns the discrepancy row).
+  const probe = await ref.get();
+  if (!probe.exists) {
     throw serviceError(
       "DISCREPANCY_NOT_FOUND",
       `Cannot resolve discrepancy ${discrepancyId}: not found.`,
       404
     );
   }
-  const data = (snap.data() || {}) as any;
+  const data = (probe.data() || {}) as any;
   // Staff boundary: confine the resolution to the caller's branches via the
   // parked order. Unresolvable linkage fails closed for scoped roles.
   if (caller) {
@@ -40,22 +42,38 @@ export async function resolveDiscrepancy(params: ResolveDiscrepancyParams) {
     const orderSnap = orderId ? await db.collection("orders").doc(orderId).get() : null;
     await assertOrderBranchAccess(caller, orderSnap && orderSnap.exists ? orderSnap.data()! : {});
   }
-  if (data.status !== "needs_review") {
-    throw serviceError(
-      "DISCREPANCY_NOT_PENDING",
-      `Cannot resolve discrepancy ${discrepancyId}: status is ${data.status || "unknown"}, only needs_review rows can be resolved.`,
-      409
-    );
-  }
-  await ref.update({
-    status: "resolved",
-    resolution: {
-      decision: resolution,
-      note: note || null,
-      decidedBy: decidedBy || "staff",
-      decidedAt: FieldValue.serverTimestamp(),
-    },
-    updatedAt: FieldValue.serverTimestamp(),
+  // The status check and the write are ONE transaction. A plain read-then-
+  // update let two staff members (or a staff click racing a retry) resolve the
+  // same row: both passed the `needs_review` check and the second write
+  // silently replaced the first decision. Re-reading inside the transaction
+  // means the loser now gets the documented 409 instead of losing a decision.
+  return await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+    const fresh = await tx.get(ref);
+    if (!fresh.exists) {
+      throw serviceError(
+        "DISCREPANCY_NOT_FOUND",
+        `Cannot resolve discrepancy ${discrepancyId}: not found.`,
+        404
+      );
+    }
+    const freshData = (fresh.data() || {}) as any;
+    if (freshData.status !== "needs_review") {
+      throw serviceError(
+        "DISCREPANCY_NOT_PENDING",
+        `Cannot resolve discrepancy ${discrepancyId}: status is ${freshData.status || "unknown"}, only needs_review rows can be resolved.`,
+        409
+      );
+    }
+    tx.update(ref, {
+      status: "resolved",
+      resolution: {
+        decision: resolution,
+        note: note || null,
+        decidedBy: decidedBy || "staff",
+        decidedAt: FieldValue.serverTimestamp(),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { id: discrepancyId, status: "RESOLVED" as const };
   });
-  return { id: discrepancyId, status: "RESOLVED" as const };
 }

@@ -4,8 +4,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // Firestore — resolution must record server-side and refuse missing/settled
 // rows loudly.
 
-const { mockDb, savedDocs } = vi.hoisted(() => {
+const { mockDb, savedDocs, control } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
+  const control: { beforeTransaction?: () => void } = {};
   const docRef = (colName: string, docId: string) => ({
     id: docId,
     path: `${colName}/${docId}`,
@@ -27,8 +28,19 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
     collection: (colName: string) => ({
       doc: (docId?: string) => docRef(colName, docId || `mock_${Math.random().toString(36).slice(2, 8)}`),
     }),
+    // Mirrors real transaction semantics for this lane: the closure runs
+    // against the CURRENT store, so a row resolved by anyone else before the
+    // closure's read is observed (the loser gets 409, never a silent rewrite).
+    runTransaction: async (fn: (tx: any) => Promise<any>) => {
+      control.beforeTransaction?.();
+      return fn({
+        get: (ref: any) => ref.get(),
+        update: (ref: any, data: any) => ref.update(data),
+        set: (ref: any, data: any, options?: any) => ref.set(data, options),
+      });
+    },
   };
-  return { mockDb, savedDocs };
+  return { mockDb, savedDocs, control };
 });
 
 vi.mock("firebase-admin", () => {
@@ -109,5 +121,34 @@ describe("resolveDiscrepancy", () => {
       resolveDiscrepancy({ discrepancyId: "dis_done", resolution: "resolved" })
     ).rejects.toMatchObject({ statusCode: 409 });
     expect(savedDocs["payment_discrepancies/dis_done"].resolution).toBeUndefined();
+  });
+
+  it("refuses a second resolution that lands between the caller's read and the write", async () => {
+    savedDocs["payment_discrepancies/dis_race"] = {
+      orderId: "ord_3",
+      status: "needs_review",
+    };
+    // Another staff member (or a retry) resolves the row after our pre-read and
+    // before the transaction's read. The loser must 409 instead of overwriting
+    // the first decision.
+    control.beforeTransaction = () => {
+      savedDocs["payment_discrepancies/dis_race"] = {
+        ...savedDocs["payment_discrepancies/dis_race"],
+        status: "resolved",
+        resolution: { decision: "first", decidedBy: "staff_a" },
+      };
+      control.beforeTransaction = undefined;
+    };
+    await expect(
+      resolveDiscrepancy({
+        discrepancyId: "dis_race",
+        resolution: "second",
+        decidedBy: "staff_b",
+      })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(savedDocs["payment_discrepancies/dis_race"].resolution).toMatchObject({
+      decision: "first",
+      decidedBy: "staff_a",
+    });
   });
 });
