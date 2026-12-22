@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import { z } from "zod";
+import { makeFirebaseTokenDocIdSchema } from "../../core/docIds";
 import { db } from "../../core/firebase";
 import { FieldValue, FieldPath } from "firebase-admin/firestore";
 import { sendMulticastFcm } from "./fcmClient";
@@ -19,6 +20,7 @@ import {
 import { TRUSTED_SERVER_ACTOR } from "./sendGate";
 import {
   MARKETING_CONSENT_PURPOSE,
+  blocksPromotionalSend,
   blocksSend,
   loadConsentDecisions,
   type ConsentDecision,
@@ -28,7 +30,19 @@ export const BroadcastSchema = z
   .object({
     title: z.string().trim().min(1, "Title is required").max(120),
     body: z.string().trim().min(1, "Body is required").max(1000),
-    data: z.record(z.string(), z.string()).optional().default({}),
+    // Same bounded map contract as the HTTP dispatch schema: a broadcast's
+    // data lands in BOTH the FCM payload (4 KB cap) and the broadcasts row.
+    // `type` is server-owned ("broadcast") and may never be supplied/overridden.
+    data: z
+      .record(z.string().min(1).max(64), z.string().max(1024))
+      .refine((data) => Object.keys(data).length <= 10, {
+        message: "data must contain at most 10 entries",
+      })
+      .refine((data) => !Object.prototype.hasOwnProperty.call(data, "type"), {
+        message: "data.type is reserved by the server",
+      })
+      .optional()
+      .default({}),
     /**
      * Server-validated operator intent. Absent falls back to `announcements`
      * (the opt-in category, default false) and is recorded as
@@ -40,8 +54,10 @@ export const BroadcastSchema = z
      * Resume token from a previous wave (`nextCursor`). The ledger is walked in
      * document-id order; starting after this id makes deferred devices
      * reachable instead of permanently starving behind the 2000-device cap.
+     * It is a `device_tokens` doc id, so use the same 1..500 token-doc schema
+     * as registration/dispatch (a 301..500-char token must be resumable).
      */
-    cursor: z.string().min(1).max(300).optional(),
+    cursor: makeFirebaseTokenDocIdSchema({ min: 1, max: 500 }).optional(),
   })
   .strict();
 
@@ -98,8 +114,17 @@ export interface BroadcastResult {
   suppressedAll: boolean;
   /** Devices withheld because the owner RECORDED a marketing withdrawal. */
   consentSuppressedCount: number;
-  /** Accounts whose consent_state row could not be read (never withheld for it). */
+  /**
+   * Devices withheld because the account's consent_state row could not be read
+   * (promotional sends fail closed instead of sending unproven marketing).
+   */
+  consentUnreadableSuppressedCount: number;
+  /** Accounts whose consent_state row could not be read (reported separately). */
   consentUnresolved: number;
+  /** Devices withheld because their canonical device_prefs read failed. */
+  prefsUnreadableSuppressedCount: number;
+  /** Non-PII reason when the wave was suppressed instead of sent. */
+  blockedReason?: "marketing_consent_withdrawn" | "consent_unreadable" | "prefs_unreadable";
   legacyUnresolved: number;
   /** Raw resume cursor — response-only, so the caller can start the next wave. Never persist it. */
   nextCursor: string | null;
@@ -133,6 +158,11 @@ export async function broadcastToDevices(
   caller: Caller
 ): Promise<BroadcastResult> {
   const input = BroadcastSchema.parse(rawInput);
+  // Defence in depth: schema rejects a client `type`; strip it anyway so even
+  // a legacy caller can never override the server's broadcast classification.
+  const broadcastData: Record<string, string> = Object.fromEntries(
+    Object.entries(input.data || {}).filter(([key]) => key !== "type")
+  );
   // No default may classify a send as marketing: omission means the opt-in
   // `announcements` category, and the defaulted flag is recorded for audit.
   const purposeDefaulted = input.purpose === undefined;
@@ -248,7 +278,7 @@ export async function broadcastToDevices(
     );
   }
 
-  const { byKey } = await loadPrefsForDevices(
+  const { byKey, failedKeys: prefsReadFailedKeys } = await loadPrefsForDevices(
     waveDevices.map((device) => ({ uid: device.uid, installationId: device.installationId }))
   );
 
@@ -257,8 +287,9 @@ export async function broadcastToDevices(
   // decision, which the settings/banner flow writes as durable evidence. An
   // explicit withdrawal wins over a device default, so a customer who said no
   // cannot keep receiving offers because another installation (or the offers
-  // default) still says yes. Absent/unreadable rows never withhold (see
-  // consentGate.ts) and are counted so the difference stays visible.
+  // default) still says yes. Absent rows never withhold, but an UNREADABLE row
+  // fails CLOSED for these promotional purposes (consentGate.ts / H9) and is
+  // still counted in `consentUnresolved` so the failure stays visible.
   const consentByUid: Map<string, ConsentDecision> = new Map();
   let consentUnresolved = 0;
   if (purpose === "offers" || purpose === "announcements") {
@@ -273,30 +304,59 @@ export async function broadcastToDevices(
   const eligible: string[] = [];
   let suppressedCount = 0;
   let consentSuppressedCount = 0;
+  let consentUnreadableSuppressedCount = 0;
+  let prefsUnreadableSuppressedCount = 0;
   let legacyUnresolved = 0;
   let customerEligible = 0;
   let staffDevices = 0;
 
   for (const device of waveDevices) {
     if (device.staff) staffDevices += 1;
+    const decision = device.uid
+      ? consentByUid.get(device.uid) ?? "absent"
+      : "absent";
+    const consentWithdrawn = blocksSend(decision);
+    const consentUnreadable = blocksPromotionalSend(decision) && !consentWithdrawn;
+    if (consentWithdrawn || consentUnreadable) {
+      if (consentWithdrawn) consentSuppressedCount += 1;
+      else consentUnreadableSuppressedCount += 1;
+      suppressedCount += 1;
+      continue;
+    }
+    const prefKey =
+      device.uid && device.installationId
+        ? `${device.uid}/${device.installationId}`
+        : "";
+    if (prefKey && prefsReadFailedKeys.has(prefKey)) {
+      // Promotional sends fail closed when the canonical prefs read failed:
+      // cannot prove the recipient enabled/unset this category.
+      prefsUnreadableSuppressedCount += 1;
+      suppressedCount += 1;
+      continue;
+    }
     const resolved = prefsForDevice(
       { uid: device.uid, installationId: device.installationId },
       byKey
     );
     if (!resolved.canonical) legacyUnresolved += 1;
-    const consentWithdrawn =
-      !!device.uid && blocksSend(consentByUid.get(device.uid) ?? "absent");
-    if (consentWithdrawn) {
-      consentSuppressedCount += 1;
-      suppressedCount += 1;
-      continue;
-    }
     if (categoryEnabled(resolved.prefs, purpose)) {
       eligible.push(device.token);
       if (!device.staff) customerEligible += 1;
     } else {
       suppressedCount += 1;
     }
+  }
+
+  let blockedReason: BroadcastResult["blockedReason"];
+  if (waveDevices.length > 0 && eligible.length === 0) {
+    if (consentUnreadableSuppressedCount > 0) blockedReason = "consent_unreadable";
+    else if (prefsUnreadableSuppressedCount > 0) blockedReason = "prefs_unreadable";
+    else if (consentSuppressedCount > 0) blockedReason = "marketing_consent_withdrawn";
+  }
+  if (consentUnresolved > 0 || prefsReadFailedKeys.size > 0) {
+    console.warn(
+      `[Broadcast] promotional fail-closed: ${consentUnresolved} consent state read(s) unreadable, ${prefsReadFailedKeys.size} device prefs read(s) unreadable`
+    );
   }
 
   const title = input.title.trim();
@@ -313,7 +373,7 @@ export async function broadcastToDevices(
       eligible,
       {
         notification: { title, body },
-        data: { type: "broadcast", ...(input.data || {}) },
+        data: { ...broadcastData, type: "broadcast" },
       },
       undefined,
       {
@@ -403,7 +463,10 @@ export async function broadcastToDevices(
     suppressedCount,
     suppressedAll: waveDevices.length > 0 && eligible.length === 0,
     consentSuppressedCount,
+    consentUnreadableSuppressedCount,
     consentUnresolved,
+    prefsUnreadableSuppressedCount,
+    ...(blockedReason ? { blockedReason } : {}),
     legacyUnresolved,
   };
   // The resume cursor is a `device_tokens` doc id — normally the raw FCM token.
@@ -420,7 +483,7 @@ export async function broadcastToDevices(
     await broadcastRef.set({
       title,
       body,
-      data: input.data || {},
+      data: broadcastData,
       ...persistedMetrics,
       // Legacy UI aliases: the same provider-acknowledgement numbers.
       successCount,

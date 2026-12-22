@@ -63,6 +63,7 @@ permissions:
 concurrency:
   group: deploy-hosting-production
   cancel-in-progress: false
+  queue: max
 
 jobs:
   # No secrets, no environment: proves the validator and this lane's contract
@@ -113,10 +114,25 @@ jobs:
   deploy-hosting:
     name: Build publish dirs, validate AASA, deploy hosting
     needs: test
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
     steps:
+      # Secret-bearing deploy job: job-level `if` admits only the exact default
+      # branch; this first step re-proves GITHUB_REF before checkout/secrets.
+      - name: Require exact default-branch ref (pre-checkout preflight)
+        env:
+          ACTUAL_REF: ${{ github.ref }}
+          EXPECTED_REF: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED_REF:-}" ] || [ -z "${ACTUAL_REF:-}" ] || [ "${ACTUAL_REF}" != "${EXPECTED_REF}" ]; then
+            echo "::error::deploy lane must run from the exact default branch (${EXPECTED_REF:-<unknown>}), got '${ACTUAL_REF:-}' — refusing to expose secrets"
+            exit 1
+          fi
+          echo "default-branch preflight OK: $ACTUAL_REF"
+
       - name: Checkout (validator + firebase.json)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -218,7 +234,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Install Firebase CLI (pinned, same as deploy-production.yml)
-        run: npm install --global firebase-tools@15.34.2
+        run: npm install --global firebase-tools@15.34.2 --ignore-scripts
 
       # Customer publish dir: burgonomics-foundation-core/dist/mobile.
       # TEAM_ID reaches prebuild (generate-aasa.mjs) so the shipped AASA

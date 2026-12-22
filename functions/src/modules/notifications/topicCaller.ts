@@ -1,7 +1,7 @@
 import { db } from "../../core/firebase";
 import * as logger from "firebase-functions/logger";
 import {
-  normalizeBranchScope,
+  authoritativeBranchScope,
   topicCallerFromClaims,
   type TopicCaller,
 } from "./topics";
@@ -42,11 +42,7 @@ export async function resolveTopicCaller(user: any): Promise<TopicCaller> {
     const snap = await db.collection("admins").doc(uid).get();
     if (!snap.exists) return caller;
     const data = (snap.data() || {}) as any;
-    const scope = normalizeBranchScope(
-      data.branchIds,
-      data.branchId,
-      data.assignedStoreId
-    );
+    const scope = authoritativeBranchScope(data);
     if (scope.length > 0) return { ...caller, branchIds: scope };
   } catch (err: any) {
     logger.warn(

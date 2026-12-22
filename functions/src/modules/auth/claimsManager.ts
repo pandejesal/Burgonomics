@@ -3,6 +3,7 @@ import { auth, db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
 import { normalizeScopeIds, resolveRegionalManagerBranchIds } from "./regionalScope";
+import { authoritativeBranchScope } from "../notifications/topics";
 import {
   emptyChannelCleanup,
   releaseStaffNotificationChannels,
@@ -262,17 +263,30 @@ async function loadExistingScope(uid: string): Promise<{ branchIds: string[]; ci
  * The authority snapshot a registry/profile row represents, used to work out
  * which FCM topics lose their justification after a change.
  */
-function scopeSnapshotFrom(data: any): StaffScopeSnapshot {
-  const role = typeof data?.role === "string" ? data.role.trim() : "";
+function scopeSnapshotFrom(data: any, fallback?: any): StaffScopeSnapshot {
+  const role =
+    typeof data?.role === "string"
+      ? data.role.trim()
+      : typeof fallback?.role === "string"
+        ? fallback.role.trim()
+        : "";
   const list = (value: unknown): string[] =>
     Array.isArray(value)
       ? value.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
   return {
     role: role || undefined,
-    branchIds: list(data?.branchIds),
-    cityIds: list(data?.cityIds),
-    isBrandAdmin: data?.isBrandAdmin === true || role === "brand_owner" || role === "developer",
+    // Legacy registry rows carry the singular `branchId` or `assignedStoreId`
+    // instead of a `branchIds` array. Use the same strict priority as the
+    // middleware (array authoritative even when empty; no cross-shape union) so
+    // a stale legacy field cannot widen or retain branch access.
+    branchIds: authoritativeBranchScope(data),
+    cityIds: list(data?.cityIds ?? fallback?.cityIds),
+    isBrandAdmin:
+      data?.isBrandAdmin === true ||
+      fallback?.isBrandAdmin === true ||
+      role === "brand_owner" ||
+      role === "developer",
   };
 }
 
@@ -442,9 +456,13 @@ async function assertCallerStillBrandAuthorized(callerUid: string): Promise<void
     }
   };
   const denied = (): never => {
-    throw new Error(
+    const error = new Error(
       "Permission denied: caller is no longer an active brand owner/developer (demoted or suspended)."
-    );
+    ) as Error & { statusCode?: number };
+    // Typed 403 so the HTTP layer maps a demoted/suspended caller to a
+    // permission refusal instead of an opaque 500.
+    error.statusCode = 403;
+    throw error;
   };
 
   const adminSnap: any = await db.collection("admins").doc(callerUid).get();
@@ -583,7 +601,7 @@ export async function setUserCustomClaims(
         profileSnap?.exists && typeof profileSnap.data === "function"
           ? profileSnap.data()
           : null;
-      const previousScope = scopeSnapshotFrom(adminData ?? profileData ?? {});
+      const previousScope = scopeSnapshotFrom(adminData ?? profileData ?? {}, adminData ? profileData : undefined);
 
       if (!profileSnap?.exists) {
         await write(userProfileRef, { ...profileFields, active: true });

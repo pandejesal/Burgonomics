@@ -13,7 +13,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  *  - an explicit `granted:false` suppresses that account's device(s) in a
  *    broadcast (offers AND announcements) and is counted honestly;
  *  - an ABSENT row changes nothing (fail-open by absence);
- *  - an unreadable row suppresses nobody and is counted separately;
+ *  - an unreadable row FAILS CLOSED for promotional sends and is counted
+ *    separately (H9); transactional purposes keep defaults/availability;
  *  - a DIRECT single-recipient offers/announcements send is refused by the
  *    send gate, while non-promotional purposes stay untouched.
  */
@@ -23,6 +24,7 @@ const h = vi.hoisted(() => {
   const consentDocs = new Map<string, any>();
   const prefDocs = new Map<string, any>();
   const unreadable = new Set<string>();
+  const prefsUnreadable = new Set<string>();
   const broadcasts: any[] = [];
   const quarantine: any[] = [];
   const sends: Array<{ tokens: string[]; opts: any }> = [];
@@ -100,6 +102,7 @@ const h = vi.hoisted(() => {
         const path = String(ref.path);
         if (path.includes("/device_prefs/")) {
           const [, uid, , installationId] = path.split("/");
+          if (prefsUnreadable.has(uid)) throw new Error("simulated prefs read failure");
           const prefs = prefDocs.get(`${uid}/${installationId}`);
           return { exists: !!prefs, data: () => prefs };
         }
@@ -126,6 +129,7 @@ const h = vi.hoisted(() => {
     consentDocs,
     prefDocs,
     unreadable,
+    prefsUnreadable,
     broadcasts,
     quarantine,
     sends,
@@ -136,6 +140,7 @@ const h = vi.hoisted(() => {
       consentDocs.clear();
       prefDocs.clear();
       unreadable.clear();
+      prefsUnreadable.clear();
       broadcasts.length = 0;
       quarantine.length = 0;
       sends.length = 0;
@@ -249,15 +254,42 @@ describe("broadcast: a recorded marketing withdrawal suppresses the account", ()
     expect(result).toMatchObject({ consentSuppressedCount: 0, consentUnresolved: 0 });
   });
 
-  it("never withholds for an unreadable row, and counts it separately", async () => {
+  it("withholds an unreadable row for promotional offers and reports it (H9 fail closed)", async () => {
     h.devices.push({ token: "tok_blip", userId: "cust_blip" });
     h.unreadable.add("cust_blip");
     const result = await broadcastToDevices(
       { title: "Offer", body: "Today only", purpose: "offers" },
       CALLER
     );
-    expect(h.sends[0].tokens).toEqual(["tok_blip"]);
-    expect(result).toMatchObject({ consentSuppressedCount: 0, consentUnresolved: 1 });
+    expect(h.sendMulticastFcm).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "no_eligible_devices",
+      eligible: 0,
+      suppressedCount: 1,
+      suppressedAll: true,
+      consentSuppressedCount: 0,
+      consentUnreadableSuppressedCount: 1,
+      consentUnresolved: 1,
+      blockedReason: "consent_unreadable",
+    });
+  });
+
+  it("withholds a broadcast device whose canonical device_prefs read fails (H9 fail closed)", async () => {
+    h.devices.push({ token: "tok_pref_fail", userId: "cust_pref_fail", installationId: "install_pf" });
+    h.prefsUnreadable.add("cust_pref_fail");
+    const result = await broadcastToDevices(
+      { title: "Offer", body: "Today only", purpose: "offers" },
+      CALLER
+    );
+    expect(h.sendMulticastFcm).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "no_eligible_devices",
+      eligible: 0,
+      suppressedCount: 1,
+      suppressedAll: true,
+      prefsUnreadableSuppressedCount: 1,
+      blockedReason: "prefs_unreadable",
+    });
   });
 
   it("all-suppressed by consent performs zero transport calls", async () => {
@@ -317,5 +349,33 @@ describe("send gate: a direct promotional send honours the withdrawal too", () =
       actor: { trusted: true },
     });
     expect(approved).toMatchObject({ kind: "customer", purpose: "offers" });
+  });
+
+  it("fails closed on an unreadable consent row for a direct promotional send (H9)", async () => {
+    h.unreadable.add("cust_blip");
+    await expect(
+      resolveSend({
+        purpose: "offers",
+        recipientUid: "cust_blip",
+        tokens: ["tok_1"],
+        actor: { trusted: true },
+        source: "unit_test",
+      })
+    ).rejects.toMatchObject({ code: "marketing_consent_unreadable" });
+    expect(h.quarantine[0]).toMatchObject({
+      reason: "marketing_consent_unreadable",
+      purpose: "offers",
+    });
+  });
+
+  it("keeps the transactional send available when consent storage is unreadable", async () => {
+    h.unreadable.add("cust_blip");
+    const approved = await resolveSend({
+      purpose: "orderUpdates",
+      recipientUid: "cust_blip",
+      tokens: ["tok_1"],
+      actor: { trusted: true },
+    });
+    expect(approved).toMatchObject({ kind: "customer", purpose: "orderUpdates" });
   });
 });

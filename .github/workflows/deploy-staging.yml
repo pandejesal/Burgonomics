@@ -55,6 +55,7 @@ permissions:
 concurrency:
   group: deploy-staging
   cancel-in-progress: false
+  queue: max
 
 jobs:
   # Credential-free proof before anything deploy-shaped runs (same targeted
@@ -62,7 +63,7 @@ jobs:
   test:
     name: Targeted env/workflow contract tests (no secrets)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -78,6 +79,26 @@ jobs:
 
       - name: Install functions dependencies
         run: npm ci --ignore-scripts
+        working-directory: functions
+
+      # The manual storage scope deploys storage.rules directly; `both` is
+      # included defensively (currently functions+firestore) so a future
+      # combined scope cannot ship storage.rules unproven. The Storage rules
+      # emulator needs JDK 21 and the pinned CLI; both are credential-free.
+      - name: Set up JDK 21 (storage rules emulator)
+        if: ${{ inputs.deploy_scope == 'storage' || inputs.deploy_scope == 'both' }}
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Firebase CLI (storage rules emulator, pinned)
+        if: ${{ inputs.deploy_scope == 'storage' || inputs.deploy_scope == 'both' }}
+        run: npm install --global firebase-tools@15.34.2 --ignore-scripts
+
+      - name: Storage rules suite (emulator)
+        if: ${{ inputs.deploy_scope == 'storage' || inputs.deploy_scope == 'both' }}
+        run: npm run test:storage-rules
         working-directory: functions
 
       - name: Targeted env + workflow contract tests
@@ -97,10 +118,25 @@ jobs:
   deploy-staging:
     name: Deploy to burgonomics-7faa8 staging (never production)
     needs: test
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: staging
     steps:
+      # Secret-bearing deploy job: job-level `if` admits only the exact default
+      # branch; this first step re-proves GITHUB_REF before checkout/secrets.
+      - name: Require exact default-branch ref (pre-checkout preflight)
+        env:
+          ACTUAL_REF: ${{ github.ref }}
+          EXPECTED_REF: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED_REF:-}" ] || [ -z "${ACTUAL_REF:-}" ] || [ "${ACTUAL_REF}" != "${EXPECTED_REF}" ]; then
+            echo "::error::deploy lane must run from the exact default branch (${EXPECTED_REF:-<unknown>}), got '${ACTUAL_REF:-}' — refusing to expose secrets"
+            exit 1
+          fi
+          echo "default-branch preflight OK: $ACTUAL_REF"
+
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -406,7 +442,7 @@ jobs:
           SHADOWFAX_HMAC_CONFIRMED: ${{ vars.SHADOWFAX_HMAC_CONFIRMED }}
 
       - name: Install Firebase CLI (pinned, same as functions-ci.yml)
-        run: npm install --global firebase-tools@15.34.2
+        run: npm install --global firebase-tools@15.34.2 --ignore-scripts
 
       - name: Install functions dependencies
         run: npm ci --ignore-scripts

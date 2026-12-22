@@ -23,26 +23,26 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 const { store, mockDb } = vi.hoisted(() => {
   const store = new Map<string, any>();
 
-  function merge(target: any, patch: Record<string, any>, mergeOn: boolean): any {
-    const next = mergeOn && target ? { ...target } : {};
+  function mergeMap(target: any, patch: Record<string, any>): any {
+    const next: any = target && typeof target === "object" && !Array.isArray(target) ? { ...target } : {};
     for (const [k, v] of Object.entries(patch)) {
-      if (k.includes(".")) {
-        // Production Firestore `set(..., {merge:true})` treats a dotted key as
-        // a nested field path; the fake must do the same for the merge-set
-        // participantNames.<uid> patch.
-        const parts = k.split(".");
-        let cursor = next;
-        for (const part of parts.slice(0, -1)) {
-          if (!cursor[part] || typeof cursor[part] !== "object") cursor[part] = {};
-          cursor = cursor[part];
-        }
-        cursor[parts[parts.length - 1]] = v;
-        continue;
+      if (v === "__DELETE__") {
+        delete next[k];
+      } else if (v && typeof v === "object" && !Array.isArray(v)) {
+        // Firestore `set(..., {merge:true})` deep-merges nested plain maps
+        // (e.g. `participantNames: { [uid]: "Deleted User" }` preserves the
+        // other participants) and treats dotted keys as literal field names.
+        next[k] = mergeMap(next[k], v as Record<string, any>);
+      } else {
+        next[k] = v;
       }
-      if (v === "__DELETE__") delete next[k];
-      else next[k] = v;
     }
     return next;
+  }
+
+  function merge(target: any, patch: Record<string, any>, mergeOn: boolean): any {
+    if (!mergeOn) return mergeMap(undefined, patch);
+    return mergeMap(target, patch);
   }
 
   const docRef = (path: string): any => {

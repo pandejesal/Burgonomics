@@ -12,9 +12,11 @@ import {
   STAFF_PURPOSE,
   classifyPurpose,
   isCustomerPurpose,
+  isPromotionalPurpose,
 } from "./registry";
 import {
   MARKETING_CONSENT_PURPOSE,
+  blocksPromotionalSend,
   blocksSend,
   readConsentDecision,
 } from "../consent/consentGate";
@@ -39,6 +41,7 @@ export type SendGateReason =
   | "customer_topic_forbidden"
   | "broadcast_purpose_forbidden"
   | "marketing_consent_withdrawn"
+  | "marketing_consent_unreadable"
   | "untrusted_actor"
   | "system_recipient_missing"
   | "system_topic_forbidden"
@@ -301,21 +304,28 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
   // must win. This covers a single-recipient offers/announcements send; the
   // `all_devices` broadcast has no per-recipient identity here and is gated by
   // the same reader inside `broadcastToDevices` before any token is addressed.
-  // Absent or unreadable state never blocks (consentGate.ts).
+  // Absent state does not block (no recorded decision), but an unreadable
+  // state FAILS CLOSED for promotional purposes: a failed read cannot prove
+  // consent to market (consentGate.ts / H9).
   if (
     !broadcast &&
     kind === "customer" &&
     recipientUid &&
-    (purpose === "offers" || purpose === "announcements")
+    isPromotionalPurpose(purpose)
   ) {
     const decision = await readConsentDecision(recipientUid, MARKETING_CONSENT_PURPOSE);
-    // W8-R5-F3: ONE rule (`blocksSend`) decides what a recorded decision means;
-    // this call site must never re-implement it inline.
-    if (blocksSend(decision)) {
-      const message =
-        "notification send blocked: the recipient withdrew marketing consent (consent_state)";
+    // W8-R5-F3: the shared predicate owns what a decision means. Promotional
+    // sends additionally treat `unreadable` as blocking (blocksPromotionalSend).
+    const withdrawn = blocksSend(decision);
+    if (withdrawn || blocksPromotionalSend(decision)) {
+      const reason = withdrawn
+        ? "marketing_consent_withdrawn"
+        : "marketing_consent_unreadable";
+      const message = withdrawn
+        ? "notification send blocked: the recipient withdrew marketing consent (consent_state)"
+        : "notification send blocked: the recipient's marketing consent state could not be read (fail-closed)";
       await quarantineSendFailure({
-        reason: "marketing_consent_withdrawn",
+        reason,
         purpose,
         recipientUid,
         token: typeof request.token === "string" ? request.token : null,
@@ -324,7 +334,7 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
         payloadType: request.payloadType,
         message,
       });
-      throw new SendGateError("marketing_consent_withdrawn", message, purpose);
+      throw new SendGateError(reason, message, purpose);
     }
   }
 

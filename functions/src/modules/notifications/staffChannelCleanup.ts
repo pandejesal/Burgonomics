@@ -123,23 +123,51 @@ export async function releaseStaffNotificationChannels(params: {
       if (!token) continue;
       result.attemptedTokens += 1;
 
+      // The device_tokens row is the ONLY handle a retry has to reach this
+      // token's residual FCM topic subscriptions (FCM has no reverse lookup).
+      // Detaching it while any stale-topic unsubscribe failed would leave the
+      // demoted/suspended operator subscribed forever with nothing left to
+      // clean. Only unregister once EVERY stale topic was released.
+      let allTopicsReleased = true;
       if (unsubscribe) {
         for (const topic of releaseTopics) {
           try {
-            await unsubscribe(token, topic);
+            const topicResult: any = await unsubscribe(token, topic);
+            // FCM's unsubscribe resolves a response object on partial/failed
+            // delivery instead of always rejecting; treat a reported failure
+            // (or zero successes when counts are present) as a failed release.
+            if (
+              topicResult &&
+              typeof topicResult === "object" &&
+              ((typeof topicResult.failureCount === "number" && topicResult.failureCount > 0) ||
+                (typeof topicResult.successCount === "number" &&
+                  topicResult.successCount === 0 &&
+                  typeof topicResult.failureCount === "number"))
+            ) {
+              allTopicsReleased = false;
+              result.topicUnsubscribeFailures += 1;
+              result.errors.push("topic_unsubscribe_failed:partial");
+            }
           } catch (err) {
+            allTopicsReleased = false;
             result.topicUnsubscribeFailures += 1;
             result.errors.push(`topic_unsubscribe_failed:${errorCode(err)}`);
           }
         }
+      } else {
+        allTopicsReleased = false;
+        result.topicUnsubscribeFailures += releaseTopics.length;
+        result.errors.push("topic_unsubscribe_failed:unavailable");
       }
 
-      try {
-        await unregisterDeviceToken({ token, uid });
-        result.removedTokens += 1;
-      } catch (err) {
-        result.tokenRemovalFailures += 1;
-        result.errors.push(`token_removal_failed:${errorCode(err)}`);
+      if (allTopicsReleased) {
+        try {
+          await unregisterDeviceToken({ token, uid });
+          result.removedTokens += 1;
+        } catch (err) {
+          result.tokenRemovalFailures += 1;
+          result.errors.push(`token_removal_failed:${errorCode(err)}`);
+        }
       }
     }
   } catch (err) {

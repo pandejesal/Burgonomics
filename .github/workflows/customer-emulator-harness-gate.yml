@@ -63,6 +63,56 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # Security (self-certification): the pin validator and rules-parity
+      # copier must never execute from the PR head — a PR could rewrite them to
+      # forge a pass. On pull_request, reject any PR change under the gate's
+      # script directory and materialize the exact base-commit scripts into
+      # $RUNNER_TEMP (fetch-depth: 0 above fetched the base commit's objects).
+      # workflow_dispatch has no PR base and uses the checked-out default branch.
+      - name: Stage trusted gate scripts from base commit and reject PR script edits
+        id: gate-scripts
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          scripts_dir="$RUNNER_TEMP/trusted-harness-gate-scripts"
+          rm -rf "$scripts_dir"
+          mkdir -p "$scripts_dir"
+          validator="$scripts_dir/validate-customer-harness-pin.mjs"
+          parity="$scripts_dir/root-rule-parity.mjs"
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            if [ -z "${PR_BASE_SHA:-}" ]; then
+              echo "::error::pull_request event has no base sha — refusing to run untrusted gate scripts"
+              exit 1
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" || true
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "::error::base commit ${PR_BASE_SHA} is not available in this checkout (fetch-depth: 0 required)"
+              exit 1
+            fi
+            changed="$(git diff --name-only "$PR_BASE_SHA" HEAD -- .github/workflows/scripts)"
+            if [ -n "$changed" ]; then
+              echo "::error::pull request modifies the self-certifying harness-gate scripts (these must change on the base branch, not in a rules PR):"
+              printf '%s\n' "$changed"
+              exit 1
+            fi
+            git show "$PR_BASE_SHA:.github/workflows/scripts/validate-customer-harness-pin.mjs" > "$validator"
+            git show "$PR_BASE_SHA:.github/workflows/scripts/root-rule-parity.mjs" > "$parity"
+          else
+            cp .github/workflows/scripts/validate-customer-harness-pin.mjs "$validator"
+            cp .github/workflows/scripts/root-rule-parity.mjs "$parity"
+          fi
+          test -s "$validator"
+          test -s "$parity"
+          {
+            echo "validator=$validator"
+            echo "parity=$parity"
+          } >> "$GITHUB_OUTPUT"
+          echo "trusted harness-gate scripts staged in $scripts_dir"
+
       # Fail-closed: absent/invalid manifest -> NEEDS_FINAL_HARNESS_SHA; a
       # non-canonical repo -> refused; on a pull_request the manifest must equal
       # the base commit's copy (immutable pin, no smuggling in a rules PR).
@@ -70,13 +120,18 @@ jobs:
         name: Validate the immutable customer-harness pin
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          VALIDATOR_SCRIPT: ${{ steps.gate-scripts.outputs.validator }}
         run: |
           set -euo pipefail
+          if [ -z "${VALIDATOR_SCRIPT:-}" ] || [ ! -s "$VALIDATOR_SCRIPT" ]; then
+            echo "::error::trusted base-commit validator script is missing"
+            exit 1
+          fi
           if [ -n "${PR_BASE_SHA:-}" ]; then
-            node .github/workflows/scripts/validate-customer-harness-pin.mjs \
+            node "$VALIDATOR_SCRIPT" \
               --base-ref "$PR_BASE_SHA" .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"
           else
-            node .github/workflows/scripts/validate-customer-harness-pin.mjs \
+            node "$VALIDATOR_SCRIPT" \
               .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"
           fi
 
@@ -162,11 +217,19 @@ jobs:
         run: node --test .github/workflows/scripts/test/validate-customer-harness-pin.test.mjs .github/workflows/scripts/test/root-rule-parity.test.mjs .github/workflows/scripts/test/customer-harness-gate.workflow.test.mjs
 
       # Copy the PR's rules bytes INTO the pinned harness and prove equality:
-      # tested rule bytes == root PR canonical bytes.
+      # tested rule bytes == root PR canonical bytes. Executes the staged
+      # trusted copy (base commit on pull_request), never the PR-head script.
       - name: Route PR rules into the harness with hash parity proof
+        env:
+          PARITY_SCRIPT: ${{ steps.gate-scripts.outputs.parity }}
         run: |
+          set -euo pipefail
+          if [ -z "${PARITY_SCRIPT:-}" ] || [ ! -s "$PARITY_SCRIPT" ]; then
+            echo "::error::trusted gate parity script is missing"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/root-rules-parity"
-          node .github/workflows/scripts/root-rule-parity.mjs \
+          node "$PARITY_SCRIPT" \
             --root-rules "$GITHUB_WORKSPACE/firestore.rules" \
             --harness-rules "$GITHUB_WORKSPACE/customer-harness/firestore.rules" \
             --proof "$RUNNER_TEMP/root-rules-parity/parity-proof.json"

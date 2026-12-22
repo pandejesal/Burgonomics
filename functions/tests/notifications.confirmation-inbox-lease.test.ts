@@ -29,6 +29,7 @@ const h = vi.hoisted(() => {
   const fcmCalls: any[] = [];
   let prefsShouldThrow = false;
   let transportShouldThrow = false;
+  let inboxQueryShouldThrow = false;
 
   const copy = (value: any) => (value === undefined ? undefined : structuredClone(value));
   const apply = (path: string, data: any, merge?: boolean) => {
@@ -55,6 +56,7 @@ const h = vi.hoisted(() => {
       where: (field: string, op: string, value: any) =>
         notificationsSub(uid, [...filters, [field, op, value]]),
       limit: (_n: number) => ({ get: async () => {
+        if (inboxQueryShouldThrow) throw new Error("unit inbox query unavailable");
         const rows = [...inbox.entries()]
           .filter(([key]) => key.startsWith(`${uid}/`))
           .map(([key, row]) => ({ id: key.split("/")[1], data: () => copy(row) }))
@@ -164,6 +166,9 @@ const h = vi.hoisted(() => {
     },
     setTransportShouldThrow: (value: boolean) => {
       transportShouldThrow = value;
+    },
+    setInboxQueryShouldThrow: (value: boolean) => {
+      inboxQueryShouldThrow = value;
     },
     inboxRowsFor: (uid: string) =>
       [...inbox.entries()].filter(([key]) => key.startsWith(`${uid}/`)),
@@ -282,6 +287,7 @@ beforeEach(() => {
   h.fcmCalls.length = 0;
   h.setPrefsShouldThrow(false);
   h.setTransportShouldThrow(false);
+  h.setInboxQueryShouldThrow(false);
   senderCtl.lateThrow = false;
   h.docs.set(`users/${UID}`, { fcmTokens: [TOKEN] });
   h.owners.set(TOKEN, { userId: UID, installationId: "inst_1" });
@@ -343,6 +349,29 @@ describe("customer confirmation survives a failing transport without duplicating
     const receipt = h.docs.get(receiptPath);
     expect(receipt).toBeDefined();
     expect(receipt?.deliveredVia).toBe("inbox_only");
+  });
+
+  it("unreadable inbox evidence does not mark the admission notice sent and keeps the lease", async () => {
+    // The sender faulted AFTER persisting its row (so the report says no inbox
+    // row was kept); the follow-up inbox evidence query then fails too.
+    // Unknown evidence must NOT be treated as "found" (the old catch returned
+    // true, stamping sentAtMs and losing the notification forever) and must
+    // not release the lease either: the claimed lease stays for the sweep.
+    h.setInboxQueryShouldThrow(true);
+    senderCtl.lateThrow = true;
+    const before = onlineDraft();
+    const after = captured();
+
+    await handleOrderStatusChanged(ORDER_ID, before, after);
+
+    const receipt = h.docs.get(receiptPath);
+    expect(receipt).toBeDefined();
+    expect(receipt.sentAtMs).toBeUndefined();
+    expect(receipt.deliveredVia).toBeUndefined();
+    expect(receipt.leaseUntilMs).toEqual(expect.any(Number));
+    // Exactly the one row the sender persisted; nothing was released or
+    // double-written, and no delivery proof was claimed.
+    expect(h.inboxRowsFor(UID)).toHaveLength(1);
   });
 
   it("zero tokens still lands in the inbox with no transport call (unchanged)", async () => {

@@ -66,9 +66,8 @@ describe("support feedback schema", () => {
     expect(schema).toMatch(/comment:[\s\S]{0,160}?\.trim\(\)/);
     expect(schema).toMatch(/comment:[\s\S]{0,200}?\.max\(2000\)/);
     expect(schema).toMatch(/comment:[\s\S]{0,240}?\.optional\(\)/);
-    // orderId: optional, max 128
-    expect(schema).toMatch(/orderId:[\s\S]{0,120}?\.max\(128\)/);
-    expect(schema).toMatch(/orderId:[\s\S]{0,160}?\.optional\(\)/);
+    // orderId: optional, max 128 via the shared single-segment doc-id schema
+    expect(schema).toMatch(/orderId:\s*firestoreDocIdSchema\.optional\(\)/);
   });
 
   it("does not accept a client-supplied customerId (identity comes from the token)", () => {

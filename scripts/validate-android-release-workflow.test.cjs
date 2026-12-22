@@ -448,6 +448,37 @@ test("the AAB lane serialises the whole release lane, not one app value", () => 
   assert.doesNotMatch(group, /inputs\.app/, `concurrency.group must not interpolate inputs.app: ${group}`);
   assert.match(group, /^android-release-aab$/, `concurrency.group must be the fixed lane name: ${group}`);
   assert.match(yml, /cancel-in-progress:\s*false/, "a release run must never be cancelled mid-signing");
+  assert.match(yml, /^\s{2}queue:\s*max\s*$/m, "queued release runs must be retained (concurrency.queue: max)");
+});
+
+test("the AAB signing job requires the exact default branch before checkout", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const buildAt = yml.indexOf("\n  build-signed-aab:\n");
+  assert.ok(buildAt !== -1, "build-signed-aab job missing");
+  const nextJobAt = yml.slice(buildAt + 1).search(/\n {2}[a-zA-Z0-9_-]+:\n/);
+  const job = nextJobAt === -1 ? yml.slice(buildAt) : yml.slice(buildAt, buildAt + 1 + nextJobAt);
+  assert.match(
+    job,
+    /^ {4}if:\s*(?:\$\{\{\s*)?github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)(?:\s*\}\})?\s*$/m,
+    "signing job must require the exact default branch at job level",
+  );
+  const stepsAt = job.indexOf("    steps:\n");
+  assert.ok(stepsAt !== -1, "signing job steps missing");
+  const steps = job.slice(stepsAt);
+  const preflightAt = steps.indexOf("Require exact default-branch ref (pre-checkout preflight)");
+  const checkoutAt = steps.indexOf("uses: actions/checkout@");
+  assert.ok(preflightAt !== -1, "exact-ref preflight step missing");
+  assert.ok(checkoutAt !== -1 && preflightAt < checkoutAt, "exact-ref preflight must be the first step before checkout");
+  const between = steps.slice(0, checkoutAt);
+  assert.doesNotMatch(between, /uses:\s*actions\/checkout@/, "no checkout may precede the preflight");
+  const preflightBlock = steps.slice(preflightAt, steps.indexOf("\n      - ", preflightAt));
+  assert.match(preflightBlock, /ACTUAL_REF:\s*\$\{\{\s*github\.ref\s*\}\}/);
+  assert.match(
+    preflightBlock,
+    /EXPECTED_REF:\s*\$\{\{\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)\s*\}\}/,
+  );
+  assert.match(preflightBlock, /\[ "\$\{ACTUAL_REF\}" != "\$\{EXPECTED_REF\}" \]/);
+  assert.match(preflightBlock, /exit 1/);
 });
 
 /**
@@ -513,9 +544,10 @@ test("REGRESSION: a bare npm ci / npm install in an app-install lane is rejected
     "      - run: npm install --prefix \"$RUNNER_TEMP/ci-tool\" firebase-tools@15.34.2",
   ].join("\n");
   assert.equal(bareNpmInstallProblems("fixture.yml", doc).length, 2);
-  // The global CLI install is exempt; the project install is not.
+  // The global CLI install is exempt from the project-install rule (it still
+  // carries --ignore-scripts on every real workflow invocation).
   assert.deepEqual(
-    bareNpmInstallProblems("fixture.yml", "        run: npm install --global firebase-tools@15.34.2"),
+    bareNpmInstallProblems("fixture.yml", "        run: npm install --global firebase-tools@15.34.2 --ignore-scripts"),
     [],
   );
   assert.deepEqual(

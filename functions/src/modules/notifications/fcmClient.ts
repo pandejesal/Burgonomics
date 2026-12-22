@@ -33,6 +33,8 @@ export interface SendMulticastResult {
   providerFailed?: number;
   suppressedCount?: number;
   suppressedAll?: boolean;
+  /** Why tokens were withheld without a transport attempt (e.g. fail-closed prefs). */
+  suppressedReason?: "prefs_unreadable";
   legacyUnresolved?: number;
   /** Inbox row written before FCM (customer account sends). */
   inboxRef?: string | null;
@@ -574,6 +576,9 @@ export async function sendMulticastFcm(
             destinations,
             canonicalSnapshot
           );
+          if (suppression.blockedReason) {
+            result.suppressedReason = suppression.blockedReason;
+          }
           suppressedInChunk = suppression.suppressed.length;
           result.suppressedCount = (result.suppressedCount ?? 0) + suppressedInChunk;
           result.legacyUnresolved =
@@ -803,8 +808,8 @@ export interface CustomerPushReport {
   failureCount: number;
   /** Every candidate token was suppressed by canonical device prefs. */
   suppressedAll: boolean;
-  /** Non-PII reason when nothing was attempted. */
-  reason?: "missing_recipient" | "no_db" | "sender_threw";
+  /** Non-PII reason when nothing was attempted / withheld fail-closed. */
+  reason?: "missing_recipient" | "no_db" | "sender_threw" | "prefs_unreadable";
 }
 
 function emptyCustomerPushReport(reason: CustomerPushReport["reason"]): CustomerPushReport {
@@ -897,6 +902,7 @@ export async function pushToCustomer(
       successCount: result.successCount,
       failureCount: result.failureCount,
       suppressedAll: result.suppressedAll === true,
+      ...(result.suppressedReason ? { reason: result.suppressedReason } : {}),
     };
   } catch (err: any) {
     if (opts.critical) {

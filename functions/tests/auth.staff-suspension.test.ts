@@ -358,6 +358,55 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     ]);
   });
 
+  it.each(["branchId", "assignedStoreId"])(
+    "releases legacy %s branch topics and detaches the token on suspension",
+    async (legacyField) => {
+      savedDocs[`admins/${TARGET}`] = { role: "branch_staff", [legacyField]: "b1" };
+      savedDocs[`users/${TARGET}`] = { role: "branch_staff", active: true, [legacyField]: "b1" };
+      savedDocs["device_tokens/tok_1"] = { userId: TARGET };
+      savedDocs[`users/${TARGET}`].fcmTokens = ["tok_1"];
+
+      const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
+
+      expect(res.notificationCleanup.removedTokens).toBe(1);
+      expect(res.notificationCleanup.releasedTopics.sort()).toEqual([
+        "branch_b1_orders",
+        "branch_b1_tickets",
+      ]);
+      expect(savedDocs["device_tokens/tok_1"]).toBeUndefined();
+      expect(savedDocs[`users/${TARGET}`].fcmTokens).toEqual([]);
+      expect(topicCalls.map((c) => c.topic).sort()).toEqual([
+        "branch_b1_orders",
+        "branch_b1_tickets",
+      ]);
+    }
+  );
+
+  it("ignores stale legacy singular fields when an authoritative branchIds array is present", async () => {
+    savedDocs[`admins/${TARGET}`] = {
+      role: "branch_staff",
+      branchIds: ["b1"],
+      branchId: "b2",
+    };
+    savedDocs[`users/${TARGET}`] = {
+      role: "branch_staff",
+      active: true,
+      branchIds: ["b1"],
+      branchId: "b2",
+      fcmTokens: ["tok_1"],
+    };
+    savedDocs["device_tokens/tok_1"] = { userId: TARGET };
+
+    const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
+
+    expect(res.notificationCleanup.removedTokens).toBe(1);
+    expect(res.notificationCleanup.releasedTopics.sort()).toEqual([
+      "branch_b1_orders",
+      "branch_b1_tickets",
+    ]);
+    expect(savedDocs["device_tokens/tok_1"]).toBeUndefined();
+  });
+
   it("does not touch role, branchIds or claims while changing active", async () => {
     await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
     expect(savedDocs[`users/${TARGET}`].role).toBe("branch_staff");

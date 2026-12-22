@@ -1,5 +1,6 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import { isValidFirebaseTokenDocId, isValidFirestoreDocId } from "../../core/docIds";
 
 /**
  * Detaches a device token on logout (Loop 37/120).
@@ -73,6 +74,18 @@ export async function unregisterDeviceToken(params: {
   uid?: string;
 }): Promise<{ success: boolean; removedFromUsers: number }> {
   const { token, uid } = params;
+  if (!isValidFirebaseTokenDocId(token)) {
+    throw Object.assign(
+      new Error("unregisterDeviceToken: token is not a valid device-token document id"),
+      { statusCode: 400, code: "UNREGISTER_INVALID_TOKEN" }
+    );
+  }
+  if (uid !== undefined && !isValidFirestoreDocId(uid)) {
+    throw Object.assign(
+      new Error("unregisterDeviceToken: authenticated uid is not a valid document id"),
+      { statusCode: 400, code: "UNREGISTER_INVALID_UID" }
+    );
+  }
 
   const tokenRef = db.collection("device_tokens").doc(token);
 

@@ -51,6 +51,16 @@ export function isCustomerPurpose(value: unknown): value is CustomerPurpose {
   return typeof value === "string" && CUSTOMER_PURPOSE_SET.has(value);
 }
 
+/** Promotional purposes: gated by marketing consent + fail closed on unreadable state. */
+export const PROMOTIONAL_PURPOSES: ReadonlySet<CustomerPurpose> = new Set([
+  "offers",
+  "announcements",
+]);
+
+export function isPromotionalPurpose(value: unknown): value is CustomerPurpose {
+  return typeof value === "string" && PROMOTIONAL_PURPOSES.has(value as CustomerPurpose);
+}
+
 export function classifyPurpose(purpose: unknown): NotificationKind | "unknown" {
   if (!isNotificationPurpose(purpose)) return "unknown";
   if (purpose === STAFF_PURPOSE) return "staff";

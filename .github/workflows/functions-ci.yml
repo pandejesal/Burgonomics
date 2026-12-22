@@ -151,7 +151,7 @@ jobs:
       # dependency (the functions bundle must not ship it). Pin the version the
       # suites are known against instead of taking whatever is latest.
       - name: Install Firebase CLI
-        run: npm install --global firebase-tools@15.34.2
+        run: npm install --global firebase-tools@15.34.2 --ignore-scripts
 
       # Runs every emulator suite named in `test:firestore-rules:all` (22 suites
       # in one emulator boot as of 2026-12-17; the script's own file list is the
@@ -204,7 +204,7 @@ jobs:
       # Same pinned CLI as the firestore lane: `firebase` is not a package
       # dependency (the functions bundle must not ship it).
       - name: Install Firebase CLI
-        run: npm install --global firebase-tools@15.34.2
+        run: npm install --global firebase-tools@15.34.2 --ignore-scripts
 
       # Boots only storage+firestore (the rules call firestore.get for staff
       # tokens) against --project demo-burgonomics-storage-rules, then runs the

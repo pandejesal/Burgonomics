@@ -52,7 +52,7 @@ describe("chatThreadAnonymisationPatch — DM title + participantNames (P2)", ()
     const patch = chatThreadAnonymisationPatch(chat("Adam"), UID);
     expect(patch).not.toHaveProperty("title");
     // participantNames leaf is still scrubbed, so the patch is non-empty.
-    expect(patch[`participantNames.${UID}`]).toBe(ANONYMISED_NAME);
+    expect(patch.participantNames).toEqual({ [UID]: ANONYMISED_NAME });
   });
 
   it("replaces a lone exact-segment title", () => {
@@ -60,13 +60,14 @@ describe("chatThreadAnonymisationPatch — DM title + participantNames (P2)", ()
     expect(patch.title).toBe(ANONYMISED_NAME);
   });
 
-  it("merge-sets only participantNames.<uid>, never the whole snapshot map", () => {
+  it("merge-sets only participantNames[uid] as a nested map, never the whole snapshot map", () => {
     const patch = chatThreadAnonymisationPatch(chat("Ada & Adam"), UID);
-    expect(patch).not.toHaveProperty("participantNames");
-    expect(patch[`participantNames.${UID}`]).toBe(ANONYMISED_NAME);
-    expect(Object.keys(patch).filter((k) => k.startsWith("participantNames"))).toEqual([
-      `participantNames.${UID}`,
-    ]);
+    // A dotted `participantNames.<uid>` key is literal under set-merge and
+    // would leave the real nested map untouched. The nested map merges only
+    // this uid's entry and preserves the other participant.
+    expect(patch.participantNames).toEqual({ [UID]: ANONYMISED_NAME });
+    expect(patch.participantNames).not.toHaveProperty("u_adam");
+    expect(Object.keys(patch).some((k) => k.includes("."))).toBe(false);
   });
 
   it("still redacts own last-message preview and sender", () => {

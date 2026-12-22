@@ -652,7 +652,7 @@ describe("chat message erasure by author", () => {
       },
       UID
     );
-    expect(patch[`participantNames.${UID}`]).toBe(ANONYMISED_NAME);
+    expect(patch.participantNames).toEqual({ [UID]: ANONYMISED_NAME });
     expect(patch.title).toBe(`${ANONYMISED_NAME} & Adam`);
     expect(patch.lastMessageSender).toBe(ANONYMISED_NAME);
     expect(patch.lastMessageText).toBe(REDACTED_TEXT);

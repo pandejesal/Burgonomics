@@ -1,10 +1,17 @@
 import * as crypto from "crypto";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot, serviceError } from "../../core/errors";
+import { isValidSingleSegmentDocId } from "../../core/docIds";
 import { resolveOrderBranchId } from "../../core/middleware";
 import { autoRefund } from "../payments/razorpay.service";
 import { unboundEvidenceUrlIndices } from "./evidenceUrls";
-import { clearPendingCustomerReplyAlert, ticketTierRank } from "./ticketReminder.scheduler";
+import {
+  clearPendingCustomerEscalationNotice,
+  clearPendingCustomerReplyAlert,
+  clearPendingEscalationAlert,
+  clearPendingResolutionNotice,
+  ticketTierRank,
+} from "./ticketReminder.scheduler";
 import {
   dispatchTicketEscalationAlert,
   escalationLevelForTier,
@@ -40,6 +47,31 @@ function assertStaff(caller: TicketCaller, action: string): void {
   if (!caller.role || !STAFF_ROLES.has(caller.role)) {
     throw serviceError("TICKET_FORBIDDEN", `Forbidden: role ${caller.role || "none"} cannot ${action}`, 403);
   }
+}
+
+/**
+ * H1 — Firestore treats `/` in `.doc(id)` as a path separator (`a/b` throws,
+ * `a/b/c` addresses a nested doc; `..` is reserved). Ticket/order/reference
+ * IDs arrive from request bodies and must be a SINGLE document segment before
+ * any `.doc()` call; otherwise a crafted id becomes a 500/path-traversal
+ * instead of the documented 400 refusal.
+ */
+export function isValidTicketDocumentId(value: unknown): value is string {
+  // H1: single-segment ids only, before any `.doc()` path is built. Colon and
+  // other legal single-segment punctuation are intentionally accepted to match
+  // persisted ticket ids (the route schemas use the same predicate).
+  return isValidSingleSegmentDocId(value);
+}
+
+function assertTicketDocumentId(value: unknown, label: string): string {
+  if (!isValidTicketDocumentId(value)) {
+    throw serviceError(
+      "TICKET_INVALID_INPUT",
+      `Ticket ${label} is not a valid single document id`,
+      400
+    );
+  }
+  return value;
 }
 
 // RBAC scope classes (references/rbac.md L29-L34; NO new roles invented):
@@ -124,6 +156,14 @@ function assertTicketRefundReleaseAccess(caller: TicketCaller, action: string): 
   }
 }
 
+/** Does a support-notification outcome prove the customer can see the notice? */
+function supportNoticeOutcomeHandled(outcome: any): boolean {
+  const result = outcome?.result ?? outcome;
+  if (!result || typeof result !== "object") return false;
+  if (result.outcome === "sent" || result.outcome === "suppressed") return true;
+  return result.outcome === "failed" && result.detail === "inbox_only_no_device";
+}
+
 /**
  * P1-A — the ORDER a ticket names is a MONEY TARGET, not a label.
  *
@@ -173,6 +213,7 @@ async function assertCreateOrderBinding(params: {
   caller: TicketCaller;
 }): Promise<void> {
   const { orderId, branchId, customerId, caller } = params;
+  assertTicketDocumentId(orderId, "orderId");
   const snap = await db.collection("orders").doc(orderId).get();
   // Missing order and foreign order answer IDENTICALLY (no existence oracle).
   if (!snap.exists) throw ticketOrderRefusal();
@@ -206,6 +247,7 @@ async function assertTicketOrderStillMatches(
 ): Promise<{ order: Record<string, any>; orderBranchId: string | null } | null> {
   const orderId = typeof ticket.orderId === "string" ? ticket.orderId : "";
   if (!orderId) return null;
+  assertTicketDocumentId(orderId, "linked orderId");
   const snap = await db.collection("orders").doc(orderId).get();
   if (!snap.exists) {
     throw serviceError(
@@ -396,6 +438,7 @@ export interface ResolveNoteInput {
  */
 export async function resolveTicketNote(input: ResolveNoteInput) {
   assertStaff(input.caller, "resolve tickets");
+  assertTicketDocumentId(input.ticketId, "resolveNote ticketId");
   const actorId = input.caller?.uid || "staff";
   const actorName = "Staff";
   const ticketRef = db.collection("support_tickets").doc(input.ticketId);
@@ -418,6 +461,13 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
     actorId,
     "TICKET_NOT_PENDING"
   );
+  const transitionId = `res_${input.ticketId}_${claimToken.claimedAt}`;
+  const customerId =
+    typeof liveTicket.customerId === "string" && liveTicket.customerId
+      ? liveTicket.customerId
+      : typeof ticket.customerId === "string"
+        ? ticket.customerId
+        : "";
   let committed = false;
   try {
     // A durable pending-refund marker is money memory: a settled-but-
@@ -443,6 +493,17 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
       // No pendingResolution delete here: the guard above refused beside a
       // marker, and this path must never erase refund memory.
       timeline: FieldValue.arrayUnion(event),
+      // Durable retry marker for the post-commit customer notice. Stamped in
+      // the SAME commit as the close; cleared only once the publisher proves
+      // delivery (or the ledger already proves it). A retried API call 409s
+      // on the terminal guard, so the scheduler is the only retry path.
+      ...(customerId
+        ? {
+            pendingResolutionNoticeId: transitionId,
+            pendingResolutionNoticeRefunded: false,
+            pendingResolutionNoticeOpen: true,
+          }
+        : {}),
       updatedAt: FieldValue.serverTimestamp(),
     });
     committed = true;
@@ -458,12 +519,30 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
   // the dispatch ledger make a second send unreachable). Copy is generic: the
   // staff note is never rendered, and no refund is claimed because no money
   // moved. Dispatched after the commit; never inside the transaction.
-  await notifySupportResolution({
-    ticketId: input.ticketId,
-    customerId: ticket.customerId,
-    refunded: false,
-    transitionId: `res_${input.ticketId}_${claimToken.claimedAt}`,
-  });
+  let noticeOutcome: any = null;
+  try {
+    noticeOutcome = await notifySupportResolution({
+      ticketId: input.ticketId,
+      customerId,
+      refunded: false,
+      transitionId,
+    });
+  } catch (err: any) {
+    console.warn(
+      `[Tickets] resolution notice failed after note close for ${input.ticketId}:`,
+      err?.message || err
+    );
+  }
+  if (customerId && supportNoticeOutcomeHandled(noticeOutcome)) {
+    try {
+      await clearPendingResolutionNotice(ticketRef, transitionId);
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] failed to clear pending resolution notice for ${input.ticketId}:`,
+        err?.message || err
+      );
+    }
+  }
 
   return { success: true, ticketId: input.ticketId };
 }
@@ -597,6 +676,7 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   const ticketId = idempotencyKey
     ? deriveIdempotentDocId("tkt", customerId, idempotencyKey)
     : `tkt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  assertTicketDocumentId(ticketId, "ticketId");
   const ticketRef = db.collection("support_tickets").doc(ticketId);
   if (idempotencyKey) {
     const existing = await ticketRef.get();
@@ -751,6 +831,7 @@ function firstStoredName(data: Record<string, unknown> | undefined): string | nu
 
 async function resolveTicketSenderName(uid: string, role: string): Promise<string> {
   const isStaff = STAFF_ROLES.has(role);
+  if (!isValidTicketDocumentId(uid)) return isStaff ? "Staff" : "Customer";
   const collections = isStaff ? ["admins", "users"] : ["users"];
   for (const collectionName of collections) {
     try {
@@ -808,6 +889,80 @@ function findTimelineEvent(
  * `ticket_reopened` audit event. The stored `resolution` (the money record) is
  * never touched.
  */
+export const TICKET_MESSAGE_RATE_WINDOW_MS = 60 * 1000;
+export const TICKET_MESSAGE_RATE_MAX_PER_WINDOW = 10;
+export const TICKET_MESSAGE_RATE_FIELD = "messageRateLimit";
+const TICKET_MESSAGE_RATE_MAX_SENDERS = 32;
+
+/**
+ * H2 — per-sender, per-ticket message rate guard. Runs INSIDE the message
+ * transaction against the transaction-fresh ticket state (so concurrent
+ * sends serialize and cannot each spend the same slot). The state lives on
+ * the ticket doc itself: no extra collection/index/query, and the same write
+ * that appends the message records the consumed slot atomically. A customer
+ * reply loop can no longer fan out unbounded staff pushes.
+ */
+function consumeTicketMessageRateSlot(
+  liveTicket: Record<string, any>,
+  senderId: string,
+  nowMs: number
+): Record<string, { windowStartMs: number; count: number }> {
+  const raw = liveTicket?.[TICKET_MESSAGE_RATE_FIELD];
+  const existing: Record<string, any> =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const next: Record<string, { windowStartMs: number; count: number }> = {};
+  const inWindow = (start: unknown, count: unknown): boolean =>
+    typeof start === "number" &&
+    typeof count === "number" &&
+    Number.isFinite(start) &&
+    Number.isFinite(count) &&
+    count >= 0 &&
+    // Treat a future windowStartMs (instance clock skew) as still in-window:
+    // discarding the count on a negative elapsed time let a behind-clock
+    // instance reset another instance's quota.
+    nowMs - start < TICKET_MESSAGE_RATE_WINDOW_MS;
+
+  for (const [key, entry] of Object.entries(existing)) {
+    if (key === senderId || !entry || typeof entry !== "object") continue;
+    const start = (entry as any).windowStartMs;
+    const count = (entry as any).count;
+    if (inWindow(start, count)) {
+      next[key] = { windowStartMs: start, count };
+    }
+  }
+
+  const own = existing[senderId];
+  if (own && typeof own === "object" && inWindow((own as any).windowStartMs, (own as any).count)) {
+    const windowStartMs = (own as any).windowStartMs as number;
+    const count = (own as any).count as number;
+    if (count >= TICKET_MESSAGE_RATE_MAX_PER_WINDOW) {
+      throw serviceError(
+        "TICKET_RATE_LIMITED",
+        `Ticket message rate limit: sender ${senderId} exceeded ${TICKET_MESSAGE_RATE_MAX_PER_WINDOW} messages per ${TICKET_MESSAGE_RATE_WINDOW_MS}ms on this ticket`,
+        429
+      );
+    }
+    next[senderId] = { windowStartMs, count: count + 1 };
+    return next;
+  }
+
+  next[senderId] = { windowStartMs: nowMs, count: 1 };
+  const keys = Object.keys(next);
+  if (keys.length > TICKET_MESSAGE_RATE_MAX_SENDERS) {
+    // Bounded map: keep the current sender plus the most recent other senders.
+    const ordered = keys
+      .filter((key) => key !== senderId)
+      .sort((a, b) => next[b].windowStartMs - next[a].windowStartMs)
+      .slice(0, TICKET_MESSAGE_RATE_MAX_SENDERS - 1);
+    const bounded: Record<string, { windowStartMs: number; count: number }> = {
+      [senderId]: next[senderId],
+    };
+    for (const key of ordered) bounded[key] = next[key];
+    return bounded;
+  }
+  return next;
+}
+
 function buildTicketMessageWrite(params: {
   liveTicket: Record<string, any>;
   event: TicketTimelineEvent;
@@ -817,6 +972,7 @@ function buildTicketMessageWrite(params: {
   isInternalNote: boolean;
   isCustomerAuthor: boolean;
   messageId: string;
+  rateLimitState: Record<string, { windowStartMs: number; count: number }>;
 }): { payload: Record<string, any>; reopenEvent: TicketTimelineEvent | null } {
   const terminalStatus =
     params.liveTicket.status === "resolved" || params.liveTicket.status === "closed";
@@ -839,6 +995,8 @@ function buildTicketMessageWrite(params: {
     timeline: reopenEvent
       ? FieldValue.arrayUnion(params.event, reopenEvent)
       : FieldValue.arrayUnion(params.event),
+    // Rate-guard state rides the SAME atomic write as the message.
+    [TICKET_MESSAGE_RATE_FIELD]: params.rateLimitState,
     updatedAt: FieldValue.serverTimestamp(),
   };
 
@@ -923,6 +1081,9 @@ export async function addTicketMessage(params: {
   if (!ticketId || !senderId) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket message: missing ticketId/senderId", 400);
   }
+  // H1: single-segment ids only, before any `.doc()` path is built.
+  assertTicketDocumentId(ticketId, "message ticketId");
+  assertTicketDocumentId(senderId, "message senderId");
   const cleanText = String(text || "").trim();
   if (cleanText.length < 1) {
     throw serviceError("TICKET_MESSAGE_EMPTY", "Ticket message: empty text", 400);
@@ -1096,6 +1257,11 @@ export async function addTicketMessage(params: {
             } as MessageCommitState;
           }
         }
+        const rateLimitState = consumeTicketMessageRateSlot(
+          liveTicket,
+          senderId,
+          Date.now()
+        );
         const { payload } = buildTicketMessageWrite({
           liveTicket,
           event,
@@ -1105,6 +1271,7 @@ export async function addTicketMessage(params: {
           isInternalNote,
           isCustomerAuthor,
           messageId,
+          rateLimitState,
         });
         // The staff note and the parent marker commit in the SAME
         // transaction: the marker can never point at a missing note (or the
@@ -1138,6 +1305,7 @@ export async function addTicketMessage(params: {
       throw err;
     }
   } else {
+    const rateLimitState = consumeTicketMessageRateSlot(ticket, senderId, Date.now());
     const { payload } = buildTicketMessageWrite({
       liveTicket: ticket,
       event,
@@ -1147,6 +1315,7 @@ export async function addTicketMessage(params: {
       isInternalNote,
       isCustomerAuthor,
       messageId,
+      rateLimitState,
     });
     if (!isInternalNote) {
       await ticketRef.update(payload);
@@ -1587,6 +1756,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
   const resolvedByName = input.resolvedByName || "Staff";
   // Staff-only transition, enforced server-side even if the route miswires.
   assertStaff(input.caller, "resolve tickets");
+  assertTicketDocumentId(ticketId, "resolve ticketId");
   const actorId = input.caller?.uid || resolvedBy;
   const ticketRef = db.collection("support_tickets").doc(ticketId);
   const ticketSnap = await ticketRef.get();
@@ -1642,6 +1812,13 @@ export async function resolveTicket(input: ResolveTicketInput) {
     actorId,
     "TICKET_ALREADY_RESOLVED"
   );
+  const transitionId = `res_${ticketId}_${claimToken.claimedAt}`;
+  const customerId =
+    typeof liveTicket.customerId === "string" && liveTicket.customerId
+      ? liveTicket.customerId
+      : typeof ticket.customerId === "string"
+        ? ticket.customerId
+        : "";
 
   let resolutionCommitted = false;
   let resolution: Record<string, any> = {};
@@ -1676,6 +1853,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
         400
       );
     }
+    assertTicketDocumentId(liveTicket.orderId, "resolve linked orderId");
     const orderSnap = await db.collection("orders").doc(liveTicket.orderId).get();
     if (!orderSnap.exists) {
       throw serviceError(
@@ -1868,6 +2046,16 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // pending-resolution marker that guarded it is consumed.
     pendingResolution: FieldValue.delete(),
     timeline: FieldValue.arrayUnion(event),
+    // Durable retry marker for the post-commit customer notice, committed
+    // atomically with the resolution (a retried API call 409s as already
+    // resolved, so the scheduler is the only retry path).
+    ...(customerId
+      ? {
+          pendingResolutionNoticeId: transitionId,
+          pendingResolutionNoticeRefunded: Boolean(refundResult),
+          pendingResolutionNoticeOpen: true,
+        }
+      : {}),
     lastActivityAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   });
@@ -1891,12 +2079,32 @@ export async function resolveTicket(input: ResolveTicketInput) {
   // `supportReplies` sender: generic copy, no ticket number (contract §10),
   // refund named only when money actually moved. The claim timestamp makes the
   // resolution transition id stable, so a retried request cannot double-page.
-  await notifySupportResolution({
-    ticketId,
-    customerId: liveTicket.customerId,
-    refunded: Boolean(refundResult),
-    transitionId: `res_${ticketId}_${claimToken.claimedAt}`,
-  });
+  // Failure/unproven outcomes leave the durable marker for the scheduler;
+  // proven delivery (or an already-sent ledger record) clears it.
+  let resolutionNoticeOutcome: any = null;
+  try {
+    resolutionNoticeOutcome = await notifySupportResolution({
+      ticketId,
+      customerId,
+      refunded: Boolean(refundResult),
+      transitionId,
+    });
+  } catch (err: any) {
+    console.warn(
+      `[Tickets] resolution notice failed after resolve commit for ${ticketId}:`,
+      err?.message || err
+    );
+  }
+  if (customerId && supportNoticeOutcomeHandled(resolutionNoticeOutcome)) {
+    try {
+      await clearPendingResolutionNotice(ticketRef, transitionId);
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] failed to clear pending resolution notice for ${ticketId}:`,
+        err?.message || err
+      );
+    }
+  }
 
   return { success: true, ticketId, resolution };
 }
@@ -1909,6 +2117,7 @@ export async function escalateTicket(input: EscalateTicketInput) {
   const escalatedByName = input.escalatedByName || "Staff";
   // Staff-only transition, enforced server-side even if the route miswires.
   assertStaff(input.caller, "escalate tickets");
+  assertTicketDocumentId(ticketId, "escalate ticketId");
   const actorId = input.caller?.uid || escalatedBy;
   const ticketRef = db.collection("support_tickets").doc(ticketId);
   const ticketSnap = await ticketRef.get();
@@ -2010,14 +2219,31 @@ export async function escalateTicket(input: EscalateTicketInput) {
     actorId,
     actorName: escalatedByName,
     actorRole: "staff",
-    message: `Escalated to ${targetTier.replace("_", " ")}: ${reason}`,
+    // The parent ticket (and its timeline) is customer-readable. The operator's
+    // free-text reason can contain PII and is NOT persisted here: keep the
+    // audit event but make its message generic.
+    message: `Escalated to ${targetTier.replace("_", " ")}.`,
     timestamp: new Date().toISOString(),
   };
 
+  const escalationCustomerId =
+    typeof ticket.customerId === "string" && ticket.customerId ? ticket.customerId : "";
   const updateData: Record<string, any> = {
     status: "escalated",
     "assignedTo.tier": targetTier,
     timeline: FieldValue.arrayUnion(event),
+    // Durable post-commit staff-alert retry marker (existing scheduler
+    // pendingEscalationAlertId machinery) + customer-notice marker, stamped in
+    // the SAME transaction as the transition. Manual escalation retries 409 on
+    // the timeline marker, so the scheduler must own retry.
+    pendingEscalationAlertId: transitionId,
+    pendingEscalationTier: targetTier,
+    ...(escalationCustomerId
+      ? {
+          pendingCustomerEscalationNoticeId: transitionId,
+          pendingCustomerEscalationNoticeOpen: true,
+        }
+      : {}),
     lastActivityAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
@@ -2144,9 +2370,11 @@ export async function escalateTicket(input: EscalateTicketInput) {
     // (a transaction 409 above never reaches here). The transition id is the
     // stable key: the shared dispatch ledger makes a replay at-most-once, so a
     // retried request can never page the tier twice. Best-effort: the
-    // escalation stands even when the push fails.
+    // escalation stands even when the push fails; the pending marker then
+    // lets the scheduler retry the owed alert.
+    let staffAlertOutcome: any = null;
     try {
-      await dispatchTicketEscalationAlert({
+      staffAlertOutcome = await dispatchTicketEscalationAlert({
         ticketId,
         ticketNumber: ticket.ticketNumber || ticketId,
         branchId: ticket.branchId,
@@ -2155,6 +2383,7 @@ export async function escalateTicket(input: EscalateTicketInput) {
         // Operator reason is free text and may carry PII: never put it in a
         // push payload. Detail is reached via the ticket id.
         stableId: transitionId,
+        retryFailed: false,
       });
     } catch (err: any) {
       console.warn(
@@ -2162,15 +2391,43 @@ export async function escalateTicket(input: EscalateTicketInput) {
         err?.message || err
       );
     }
+    if (staffAlertOutcome === "sent" || staffAlertOutcome === "already_sent") {
+      try {
+        await clearPendingEscalationAlert(ticketRef, transitionId);
+      } catch (err: any) {
+        console.warn(
+          `[Tickets] failed to clear pending escalation alert for ${ticketId}:`,
+          err?.message || err
+        );
+      }
+    }
     // Customer-visible escalation notice, dispatched after the transition is
     // committed. Copy is generic (no tier internals, no ticket number, no
     // operator reason) and the transition id makes a retry idempotent.
-    await notifySupportEscalation({
-      ticketId,
-      customerId: ticket.customerId,
-      targetTier,
-      transitionId,
-    });
+    let escalationNoticeOutcome: any = null;
+    try {
+      escalationNoticeOutcome = await notifySupportEscalation({
+        ticketId,
+        customerId: ticket.customerId,
+        targetTier,
+        transitionId,
+      });
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] escalation notice failed after escalation commit for ${ticketId}:`,
+        err?.message || err
+      );
+    }
+    if (escalationCustomerId && supportNoticeOutcomeHandled(escalationNoticeOutcome)) {
+      try {
+        await clearPendingCustomerEscalationNotice(ticketRef, transitionId);
+      } catch (err: any) {
+        console.warn(
+          `[Tickets] failed to clear pending customer escalation notice for ${ticketId}:`,
+          err?.message || err
+        );
+      }
+    }
   }
 
   return { success: true, ticketId, targetTier, snapshotId };

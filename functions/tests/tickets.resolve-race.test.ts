@@ -369,7 +369,7 @@ describe("resolveTicket concurrency", () => {
     savedDocs["orders/ord_punc_1"] = { payment: { razorpayPaymentId: "pay_1" } };
     savedDocs["orders/ord_punc_2"] = { payment: { razorpayPaymentId: "pay_2" } };
 
-    savedDocs["support_tickets/tkt_sample:item/1"] = {
+    savedDocs["support_tickets/tkt_sample:item:1"] = {
       ticketNumber: "TKT-P1",
       status: "open",
       branchId: "branch_1",
@@ -383,7 +383,7 @@ describe("resolveTicket concurrency", () => {
     };
 
     await resolveTicket({
-      ticketId: "tkt_sample:item/1",
+      ticketId: "tkt_sample:item:1",
       resolvedBy: "staff_a",
       resolvedByName: "Staff A",
       action: "full_refund",

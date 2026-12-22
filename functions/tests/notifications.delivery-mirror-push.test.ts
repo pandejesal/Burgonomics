@@ -201,6 +201,78 @@ describe("A8-8 rider_assigned / at_pickup customer push", () => {
     expect(savedDocs["orders/ord_dm_1"].orderNotificationMirror).toBe("rider_assigned");
   });
 
+  it("skips an out-of-order/redelivered older rider_assigned event after at_pickup and never regresses the marker", async () => {
+    const initial = baseOrder({ delivery: { provider: "porter", providerOrderId: "POR-1", status: "pending" } });
+    const riderAssigned = baseOrder({
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "rider_assigned" },
+    });
+    const atPickup = baseOrder({
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "at_pickup" },
+    });
+
+    await handleOrderDeliveryMirrorChange("ord_dm_1", initial, riderAssigned);
+    await handleOrderDeliveryMirrorChange("ord_dm_1", riderAssigned, atPickup);
+    expect(state.multicast).toHaveLength(2);
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirror).toBe("at_pickup");
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirrorKeys).toEqual(
+      expect.arrayContaining(["rider_assigned", "at_pickup"])
+    );
+
+    // Firestore at-least-once redelivery of the OLDER transition: the old
+    // single-string marker ("at_pickup") used to differ from "rider_assigned",
+    // re-sending the stale push and regressing the marker.
+    await handleOrderDeliveryMirrorChange("ord_dm_1", initial, riderAssigned);
+    expect(state.multicast).toHaveLength(2);
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirror).toBe("at_pickup");
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirrorKeys).toEqual(
+      expect.arrayContaining(["rider_assigned", "at_pickup"])
+    );
+
+    // And redelivering the newest event is still a no-op.
+    await handleOrderDeliveryMirrorChange("ord_dm_1", riderAssigned, atPickup);
+    expect(state.multicast).toHaveLength(2);
+  });
+
+  it("migrates a legacy single-string mirror marker without re-sending or regressing", async () => {
+    // Legacy docs carry only the latest string; a new at_pickup transition
+    // after a legacy rider_assigned marker must still send once, recording both.
+    savedDocs["orders/ord_dm_1"] = {
+      ...baseOrder(),
+      orderNotificationMirror: "rider_assigned",
+    };
+    const before = baseOrder({
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "rider_assigned" },
+    });
+    const after = baseOrder({
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "at_pickup" },
+    });
+    await handleOrderDeliveryMirrorChange("ord_dm_1", before, after);
+    expect(state.multicast).toHaveLength(1);
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirror).toBe("at_pickup");
+    expect(savedDocs["orders/ord_dm_1"].orderNotificationMirrorKeys).toEqual(
+      expect.arrayContaining(["rider_assigned", "at_pickup"])
+    );
+
+    // A legacy at_pickup marker already supersedes the older rider update:
+    // an out-of-order rider_assigned event must not fire or regress it.
+    savedDocs["orders/ord_dm_2"] = {
+      ...baseOrder({ id: "ord_dm_2" }),
+      orderNotificationMirror: "at_pickup",
+    };
+    const order2Before = baseOrder({
+      id: "ord_dm_2",
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "pending" },
+    });
+    const order2After = baseOrder({
+      id: "ord_dm_2",
+      delivery: { provider: "porter", providerOrderId: "POR-1", status: "rider_assigned" },
+    });
+    state.multicast.length = 0;
+    await handleOrderDeliveryMirrorChange("ord_dm_2", order2Before, order2After);
+    expect(state.multicast).toHaveLength(0);
+    expect(savedDocs["orders/ord_dm_2"].orderNotificationMirror).toBe("at_pickup");
+  });
+
   it("never pushes on a terminal order (delivered/cancelled)", async () => {
     const before = baseOrder({
       delivery: { provider: "porter", providerOrderId: "POR-1", status: "in_transit" },

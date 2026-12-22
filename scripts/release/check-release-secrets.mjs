@@ -32,13 +32,13 @@ export function normaliseCertPin(raw) {
  * A keystore is a binary container, not arbitrary bytes:
  *   - PKCS#12 (.p12/.keystore): a DER SEQUENCE (0x30) with a valid DER length
  *     covering the payload and the PFX version INTEGER 3 (02 01 03) first.
- *   - JKS (legacy .jks): the 4-byte magic 0xFEEDFACE followed by a big-endian
+ *   - JKS (legacy .jks): the 4-byte magic 0xFEEDFEED followed by a big-endian
  *     version 1 or 2.
  * A single 0x30 byte (`MA==`) or arbitrary text whose first byte happens to be
  * 0x30 is not a container, so the gate also requires a plausible minimum size.
  */
 const MIN_KEYSTORE_BYTES = 256;
-const JKS_MAGIC = [0xfe, 0xed, 0xfa, 0xce];
+const JKS_MAGIC = [0xfe, 0xed, 0xfe, 0xed];
 
 function pkcs12SequenceShape(bytes) {
   if (bytes.length < 2 || bytes[0] !== 0x30) return null;
@@ -110,7 +110,7 @@ export function validateReleaseSecrets(env = process.env) {
       problems.push("RELEASE_KEYSTORE_BASE64 does not decode to any bytes (corrupt or empty keystore)");
     } else if (!looksLikeKeystore(bytes)) {
       problems.push(
-        "RELEASE_KEYSTORE_BASE64 does not start like a keystore (expected a plausible PKCS#12 ASN.1 SEQUENCE 0x30 or JKS magic FEEDFACE version 1/2, at least 256 bytes) — re-encode the real .p12/.jks file",
+        "RELEASE_KEYSTORE_BASE64 does not start like a keystore (expected a plausible PKCS#12 ASN.1 SEQUENCE 0x30 or JKS magic FEEDFEED version 1/2, at least 256 bytes) — re-encode the real .p12/.jks file",
       );
     }
   }

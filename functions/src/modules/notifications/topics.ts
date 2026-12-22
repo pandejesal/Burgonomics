@@ -48,6 +48,30 @@ export function normalizeBranchScope(...sources: unknown[]): string[] {
 }
 
 /**
+ * Strict-priority scope for an authority row (same contract as the RBAC
+ * middleware): a present `branchIds` array is authoritative even when empty;
+ * only when the array is absent do legacy singular fields (`branchId`, then
+ * `assignedStoreId`) apply. Never union shapes: a stale singular field must
+ * not widen or perpetuate a scope that the authoritative array no longer grants.
+ */
+export function authoritativeBranchScope(record: unknown): string[] {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return [];
+  const data = record as Record<string, unknown>;
+  if (Array.isArray(data.branchIds)) return normalizeBranchScope(data.branchIds);
+  // Legacy string-shaped plural (`branchIds: "branch_A"`) is a single value.
+  if (typeof data.branchIds === "string" && data.branchIds.trim()) {
+    return normalizeBranchScope(data.branchIds);
+  }
+  if (typeof data.branchId === "string" && data.branchId.trim()) {
+    return normalizeBranchScope(data.branchId);
+  }
+  if (typeof data.assignedStoreId === "string" && data.assignedStoreId.trim()) {
+    return normalizeBranchScope(data.assignedStoreId);
+  }
+  return [];
+}
+
+/**
  * Builds the topic caller from the authenticated claims already on `req.user`
  * (role / isBrandAdmin / branchIds / legacy branchId). No new claim is
  * introduced.
@@ -57,7 +81,7 @@ export function topicCallerFromClaims(user: any): TopicCaller {
   return {
     role,
     isBrandAdmin: user?.isBrandAdmin === true || role === "brand_owner" || role === "developer",
-    branchIds: normalizeBranchScope(user?.branchIds, user?.branchId),
+    branchIds: authoritativeBranchScope(user),
   };
 }
 
@@ -194,6 +218,21 @@ export const HTTP_TOPIC_PUBLISH_DATA_KEYS: ReadonlySet<string> = new Set([
   "stage",
 ]);
 
+/**
+ * Shared HTTP dispatch data-key allowlist check. Topic publishes and direct
+ * token sends BOTH cross the HTTP boundary, so both must confine `data` to the
+ * same server-template vocabulary (no click_action/URL smuggling, no arbitrary
+ * payload keys). Trusted server senders bypass this.
+ */
+export function areHttpDispatchDataKeysAllowed(data: unknown): boolean {
+  if (data === undefined || data === null) return true;
+  if (typeof data !== "object" || Array.isArray(data)) return false;
+  for (const key of Object.keys(data as Record<string, unknown>)) {
+    if (!HTTP_TOPIC_PUBLISH_DATA_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
 /** Fan-out topics with no branch of their own — global by definition. */
 const GLOBAL_FANOUT_TOPICS: ReadonlySet<string> = new Set([
   "regional_managers",
@@ -266,8 +305,8 @@ export function authorizeHttpTopicPublish(
   const topicBranchId = branchMatch ? branchMatch[1] : undefined;
 
   if (data && typeof data === "object" && !Array.isArray(data)) {
-    for (const key of Object.keys(data)) {
-      if (!HTTP_TOPIC_PUBLISH_DATA_KEYS.has(key)) return deny("data_keys_forbidden", topicBranchId);
+    if (!areHttpDispatchDataKeysAllowed(data)) {
+      return deny("data_keys_forbidden", topicBranchId);
     }
     const dataBranchId = data.branchId;
     if (

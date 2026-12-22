@@ -1,5 +1,6 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "./firebase";
+import { isValidFirebaseTokenDocId, isValidFirestoreDocId } from "./docIds";
 
 /**
  * Transactional ownership gate for FCM token REGISTRATION (the register seam
@@ -95,6 +96,18 @@ export async function registerDeviceToken(params: {
   // would brick the token for every future caller, including the true owner.
   if (typeof uid !== "string" || uid.length === 0) {
     throw new Error("registerDeviceToken: authenticated uid is required");
+  }
+  if (!isValidFirestoreDocId(uid)) {
+    throw Object.assign(
+      new Error("registerDeviceToken: authenticated uid is not a valid document id"),
+      { statusCode: 400, code: "REGISTER_INVALID_UID" }
+    );
+  }
+  if (typeof token !== "string" || !isValidFirebaseTokenDocId(token)) {
+    throw Object.assign(
+      new Error("registerDeviceToken: token is not a valid device-token document id"),
+      { statusCode: 400, code: "REGISTER_INVALID_TOKEN" }
+    );
   }
 
   const installationId =

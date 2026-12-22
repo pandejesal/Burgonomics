@@ -46,6 +46,13 @@ const h = vi.hoisted(() => {
                     },
                   };
                 }
+                if (sub === "consent_state") {
+                  return {
+                    doc: (_purpose: string) => ({
+                      get: async () => ({ exists: false, data: () => ({}) }),
+                    }),
+                  };
+                }
                 if (sub === "device_prefs") {
                   return {
                     limit: (_n: number) => ({

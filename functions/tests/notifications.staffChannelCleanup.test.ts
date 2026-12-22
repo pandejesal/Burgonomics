@@ -219,7 +219,7 @@ describe("staff notification channel cleanup", () => {
     expect(h.unsubscribeCalls).toHaveLength(0);
   });
 
-  it("keeps cleaning other tokens after one topic unsubscribe fails", async () => {
+  it("keeps device_tokens rows when a topic unsubscribe fails so a retry can clean them", async () => {
     h.docs["device_tokens/tokA"] = { userId: "u1" };
     h.docs["device_tokens/tokB"] = { userId: "u1" };
     h.docs["users/u1"] = { fcmTokens: ["tokA", "tokB"] };
@@ -233,9 +233,46 @@ describe("staff notification channel cleanup", () => {
 
     expect(result.status).toBe("failed");
     expect(result.topicUnsubscribeFailures).toBe(2);
-    expect(result.removedTokens).toBe(2);
+    expect(result.removedTokens).toBe(0);
+    // Unregistering a token after a failed unsubscribe made the residual FCM
+    // topic subscription unreachable (no token left for a retry). Keep both
+    // the ledger rows and the user's fan-out list intact.
+    expect(h.docs["device_tokens/tokA"]).toBeDefined();
+    expect(h.docs["device_tokens/tokB"]).toBeDefined();
+    expect(h.docs["users/u1"].fcmTokens).toEqual(["tokA", "tokB"]);
+
+    // Once FCM recovers, retry releases the topics and detaches the tokens.
+    h.state.failTopics.clear();
+    h.unsubscribeCalls.length = 0;
+    const retried = await releaseStaffNotificationChannels({
+      uid: "u1",
+      previous: { role: "branch_owner", branchIds: ["b1"] },
+      next: null,
+    });
+    expect(retried.status).toBe("succeeded");
+    expect(retried.removedTokens).toBe(2);
     expect(h.docs["device_tokens/tokA"]).toBeUndefined();
     expect(h.docs["device_tokens/tokB"]).toBeUndefined();
+  });
+
+  it("does not detach a token when FCM reports a failed unsubscribe instead of throwing", async () => {
+    h.docs["device_tokens/tokA"] = { userId: "u1" };
+    h.docs["users/u1"] = { fcmTokens: ["tokA"] };
+    h.messaging.unsubscribeFromTopic.mockImplementationOnce(async () => ({
+      successCount: 0,
+      failureCount: 1,
+    }));
+
+    const result = await releaseStaffNotificationChannels({
+      uid: "u1",
+      previous: { role: "branch_owner", branchIds: ["b1"] },
+      next: null,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.topicUnsubscribeFailures).toBe(1);
+    expect(result.removedTokens).toBe(0);
+    expect(h.docs["device_tokens/tokA"]).toBeDefined();
   });
 
   it("reports a token whose detach fails without losing the others", async () => {

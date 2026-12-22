@@ -210,7 +210,7 @@ test("PR manifests are pinned to the canonical repo and cannot drift from the ba
   );
   assert.match(pin, /--base-ref "\$PR_BASE_SHA"/, "pull requests must compare against the base copy");
   // Non-PR dispatches still validate shape + canonical repo (no base ref).
-  assert.match(pin, /else\n\s+node \.github\/workflows\/scripts\/validate-customer-harness-pin\.mjs/);
+  assert.match(pin, /else\n\s+node "\$VALIDATOR_SCRIPT" \\\n\s+\.github\/customer-emulator-harness\.json/, "non-PR dispatch must run the staged trusted validator");
 
   const rootCheckoutAt = CODE.indexOf("- uses: actions/checkout@");
   assert.ok(rootCheckoutAt > 0, "root checkout missing");
@@ -224,6 +224,97 @@ test("PR manifests are pinned to the canonical repo and cannot drift from the ba
   assert.match(validator, /export const CANONICAL_HARNESS_REPO = "pandejesal\/Burgonomics-App"/);
   assert.match(validator, /not an allowed customer-harness repository/);
   assert.match(validator, /manifestDriftProblems/);
+});
+
+/**
+ * Self-certification guard: the validator/copier scripts must execute from a
+ * trusted base-commit copy, never from PR-head paths, and a PR editing the
+ * gate's script directory must be rejected by the base-to-head diff check.
+ */
+function prScriptTrustProblems(text) {
+  const code = stripComments(text);
+  const problems = [];
+  if (!/fetch-depth:\s*0/.test(code)) {
+    problems.push("root checkout must fetch full history (fetch-depth: 0) so the base commit is available");
+  }
+  const stageAt = code.indexOf("name: Stage trusted gate scripts from base commit and reject PR script edits");
+  if (stageAt < 0) {
+    problems.push("missing trusted gate script staging step");
+  } else {
+    const stage = code.slice(stageAt, code.indexOf("\n      - ", stageAt));
+    if (!/PR_BASE_SHA:\s*\$\{\{\s*github\.event\.pull_request\.base\.sha\s*\}\}/.test(stage)) {
+      problems.push("staging step must read github.event.pull_request.base.sha");
+    }
+    if (!/git diff --name-only "\$PR_BASE_SHA" HEAD -- \.github\/workflows\/scripts/.test(stage)) {
+      problems.push("staging step must reject PR edits under .github/workflows/scripts via base-to-head diff");
+    }
+    for (const script of ["validate-customer-harness-pin.mjs", "root-rule-parity.mjs"]) {
+      if (!stage.includes(`git show "$PR_BASE_SHA:.github/workflows/scripts/${script}"`)) {
+        problems.push(`staging step must extract ${script} from the base commit with git show`);
+      }
+    }
+    if (!/echo "validator=\$validator"/.test(stage) || !/echo "parity=\$parity"/.test(stage)) {
+      problems.push("staging step must publish trusted script paths via GITHUB_OUTPUT");
+    }
+  }
+  const pinAt = code.indexOf("name: Validate the immutable customer-harness pin");
+  if (pinAt < 0) {
+    problems.push("pin validation step missing");
+  } else {
+    const pin = code.slice(pinAt, code.indexOf("\n      - ", pinAt));
+    if (!/VALIDATOR_SCRIPT:\s*\$\{\{\s*steps\.gate-scripts\.outputs\.validator\s*\}\}/.test(pin)) {
+      problems.push("pin step must consume the staged trusted validator output");
+    }
+    if (!/node "\$VALIDATOR_SCRIPT"/.test(pin)) problems.push("pin step must execute the staged validator");
+    if (/node \.github\/workflows\/scripts\/validate-customer-harness-pin\.mjs/.test(pin)) {
+      problems.push("pin step executes the PR-head validator script");
+    }
+  }
+  const parityAt = code.indexOf("name: Route PR rules into the harness with hash parity proof");
+  if (parityAt < 0) {
+    problems.push("parity routing step missing");
+  } else {
+    const parity = code.slice(parityAt, code.indexOf("\n      - ", parityAt));
+    if (!/PARITY_SCRIPT:\s*\$\{\{\s*steps\.gate-scripts\.outputs\.parity\s*\}\}/.test(parity)) {
+      problems.push("parity step must consume the staged trusted parity script output");
+    }
+    if (!/node "\$PARITY_SCRIPT"/.test(parity)) problems.push("parity step must execute the staged parity script");
+    if (/node \.github\/workflows\/scripts\/root-rule-parity\.mjs/.test(parity)) {
+      problems.push("parity step executes the PR-head parity script");
+    }
+  }
+  if (/node \.github\/workflows\/scripts\/(?:validate-customer-harness-pin|root-rule-parity)\.mjs/.test(code)) {
+    problems.push("workflow executes a gate script directly from the PR-head checkout");
+  }
+  if (stageAt >= 0 && pinAt >= 0 && stageAt > pinAt) {
+    problems.push("trusted script staging must precede pin validation");
+  }
+  return problems;
+}
+
+test("gate executes base-commit validator/copier scripts, never PR-head scripts", () => {
+  assert.deepEqual(prScriptTrustProblems(WORKFLOW), [], prScriptTrustProblems(WORKFLOW).join("\n"));
+});
+
+test("REGRESSION: PR-head script execution or missing base-commit rejection is rejected", () => {
+  const stale = [
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+    "        with:",
+    "          persist-credentials: false",
+    "      - id: pin",
+    "        name: Validate the immutable customer-harness pin",
+    "        run: |",
+    '          node .github/workflows/scripts/validate-customer-harness-pin.mjs .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"',
+    "      - name: Route PR rules into the harness with hash parity proof",
+    "        run: |",
+    "          node .github/workflows/scripts/root-rule-parity.mjs --root-rules x --harness-rules y",
+  ].join("\n");
+  const problems = prScriptTrustProblems(stale);
+  assert.ok(problems.some((p) => /fetch-depth/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /trusted gate script staging/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /PR-head validator script/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /PR-head parity script/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /directly from the PR-head checkout/.test(p)), problems.join("\n"));
 });
 
 test("parity routing: root-PR rules copied into the harness with hash proof", () => {

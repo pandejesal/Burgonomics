@@ -423,6 +423,109 @@ describe("anonymiseAgedRecordsWorker", () => {
     expect(afterSuccess.piiAnonymisedAt).toBe("MOCK_SERVER_TS");
   });
 
+  it("does not delete evidence for a later row once the per-run budget is full", async () => {
+    const fake = createFakeFirestore({
+      support_tickets: [
+        {
+          id: "t_first",
+          data: {
+            createdAt: yearsAgo(4, 10_000),
+            customerId: "u_first",
+            customerName: "First Person",
+            attachments: ["https://example.com/a.jpg"],
+          },
+        },
+        {
+          id: "t_second",
+          data: {
+            createdAt: yearsAgo(4, 5_000),
+            customerId: "u_second",
+            customerName: "Second Person",
+            attachments: ["https://example.com/b.jpg"],
+          },
+        },
+      ],
+      orders: [],
+    });
+    const seen: Array<{ attachments: unknown; uid: string }> = [];
+    const summary = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      maxUpdatesPerRun: 1,
+      logger: () => {},
+      deleteTicketEvidence: async (attachments, uid) => {
+        seen.push({ attachments, uid });
+        return { ok: true, retryable: false, reason: "deleted", filesDeleted: 1 };
+      },
+    });
+
+    // Only the committed first row may delete Storage evidence; the
+    // budget-capped second row must stay byte-identical and retryable.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ uid: "u_first" });
+    expect(summary.collections[0].truncated).toBe(true);
+    expect(summary.collections[0].evidenceDeleted).toBe(1);
+    expect(summary.collections[0].evidenceFailed).toBe(0);
+    const first = fake.store.get("support_tickets/t_first");
+    expect(first.piiAnonymisedAt).toBe("MOCK_SERVER_TS");
+    expect(first.attachments).toBeUndefined();
+    const second = fake.store.get("support_tickets/t_second");
+    expect(second.customerName).toBe("Second Person");
+    expect(second.attachments).toEqual(["https://example.com/b.jpg"]);
+    expect(second.piiAnonymisedAt).toBeUndefined();
+  });
+
+  it("keeps the row unmarked and retryable when Firestore batch commit fails after evidence deletion", async () => {
+    const fake = createFakeFirestore({
+      support_tickets: [
+        {
+          id: "old_ticket",
+          data: {
+            createdAt: yearsAgo(4),
+            customerId: "u_commit_fail",
+            customerName: "Ada Lovelace",
+            attachments: ["https://example.com/photo.jpg"],
+          },
+        },
+      ],
+      orders: [],
+    });
+    const failingDb: any = {
+      collection: fake.db.collection,
+      batch: () => {
+        const inner = fake.db.batch();
+        return {
+          set: (ref: any, data: any, options?: any) => inner.set(ref, data, options),
+          commit: async () => {
+            throw new Error("simulated batch commit failure");
+          },
+        };
+      },
+    };
+    const seen: Array<{ attachments: unknown; uid: string }> = [];
+    const summary = await anonymiseAgedRecordsWorker({
+      db: failingDb,
+      now: () => NOW,
+      logger: () => {},
+      deleteTicketEvidence: async (attachments, uid) => {
+        seen.push({ attachments, uid });
+        return { ok: true, retryable: false, reason: "deleted", filesDeleted: 1 };
+      },
+    });
+
+    // Evidence is deliberately deleted BEFORE the Firestore patch commit; a
+    // commit failure must leave the row PII-bearing and unmarked so a retry
+    // (idempotent Storage delete + fresh commit) still converges.
+    expect(seen).toHaveLength(1);
+    expect(summary.failed).toBe(1);
+    expect(summary.collections[0].failed).toBe(true);
+    expect(summary.collections[0].anonymised).toBe(0);
+    const row = fake.store.get("support_tickets/old_ticket");
+    expect(row.attachments).toEqual(["https://example.com/photo.jpg"]);
+    expect(row.customerName).toBe("Ada Lovelace");
+    expect(row.piiAnonymisedAt).toBeUndefined();
+  });
+
   it("deletes the ticket's own Storage evidence before dropping its attachment references", async () => {
     const { resolveEvidenceBuckets } = await import("../src/modules/tickets/evidenceUrls");
     const bucket = resolveEvidenceBuckets()[0];

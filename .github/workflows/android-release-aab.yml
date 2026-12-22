@@ -78,6 +78,7 @@ concurrency:
   # stays false so a queued release is never half-cancelled mid-signing.
   group: android-release-aab
   cancel-in-progress: false
+  queue: max
 
 jobs:
   # A job-level `if` cannot use the `matrix` context to select apps, so a
@@ -126,6 +127,7 @@ jobs:
   build-signed-aab:
     name: Signed AAB (${{ matrix.app }})
     needs: [prepare-matrix, test]
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -134,6 +136,21 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
     environment: ${{ matrix.environment }}
     steps:
+      # Secret-bearing signing job: the job-level `if` only admits the exact
+      # default branch; this first step re-proves the exact GITHUB_REF before
+      # any checkout or secret-bearing step runs.
+      - name: Require exact default-branch ref (pre-checkout preflight)
+        env:
+          ACTUAL_REF: ${{ github.ref }}
+          EXPECTED_REF: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED_REF:-}" ] || [ -z "${ACTUAL_REF:-}" ] || [ "${ACTUAL_REF}" != "${EXPECTED_REF}" ]; then
+            echo "::error::release lane must run from the exact default branch (${EXPECTED_REF:-<unknown>}), got '${ACTUAL_REF:-}' — refusing to expose secrets"
+            exit 1
+          fi
+          echo "default-branch preflight OK: $ACTUAL_REF"
+
       - name: Checkout (guard scripts)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

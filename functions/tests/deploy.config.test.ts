@@ -33,14 +33,14 @@ function cspDirective(csp: string, name: string): string {
 
 // E3/I-hardening (2026-11-30): the partner console never loads the Razorpay
 // checkout and uses no browser geolocation, so its CSP was tightened to least
-// privilege (Firebase-only connect, no payment frame). Sole exception:
+// privilege (Firebase-only connect, no payment frame). Required exceptions:
 // Firebase App Check on web mints tokens via ReCaptchaV3Provider
 // (burgonomics-partner/src/config/firebase.ts), which loads
-// www.google.com/recaptcha/api.js (+ www.gstatic.com subresources), so
-// google.com/gstatic.com are allowed in script-src, google.com in
-// frame-src/connect-src — partner target only, no Razorpay/apis.google.com.
+// www.google.com/recaptcha/api.js (+ www.gstatic.com / recaptcha.google.com),
+// and web getAuth()'s authDomain iframe injects apis.google.com/js/api.js and
+// frames *.firebaseapp.com - no Razorpay/Google-payment origins.
 const PARTNER_CSP_LEAST_PRIVILEGE =
-  "default-src 'self'; script-src 'self' https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com; frame-src 'self' https://www.google.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+  "default-src 'self'; script-src 'self' https://www.google.com https://recaptcha.google.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com; frame-src 'self' https://www.google.com https://recaptcha.google.com https://*.firebaseapp.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
 
 describe("hosting CSP allows phone sign-in (OPS-I)", () => {
   const config = readFirebaseJson();
@@ -71,11 +71,13 @@ describe("hosting CSP allows phone sign-in (OPS-I)", () => {
     expect(script.split(/\s+/)).not.toContain("*");
   });
 
-  it("keeps the partner CSP least-privilege plus reCAPTCHA for App Check only", () => {
+  it("keeps the partner CSP least-privilege plus Firebase auth/reCAPTCHA origins only", () => {
     const csp = cspFor(config, "burgonomics-partner");
     expect(csp).toBe(PARTNER_CSP_LEAST_PRIVILEGE);
     expect(csp).not.toContain("razorpay");
-    expect(csp).not.toContain("apis.google.com");
+    expect(csp).toContain("apis.google.com");
+    expect(csp).toContain("https://*.firebaseapp.com");
+    expect(csp).toContain("https://recaptcha.google.com");
     expect(cspDirective(csp, "script-src")).not.toContain("unsafe-inline");
     expect(cspDirective(csp, "script-src")).not.toContain("unsafe-eval");
   });

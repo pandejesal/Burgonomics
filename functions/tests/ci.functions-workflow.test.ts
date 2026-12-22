@@ -476,6 +476,7 @@ describe("Deploy workflow contracts (production + staging)", () => {
   const vettedDeployPins: Record<string, string> = {
     "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
     "actions/setup-node": "49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "actions/setup-java": "cf277c60eb25467037889841efdb72551f06f6c3",
   };
 
   for (const name of deployWorkflows) {
@@ -492,6 +493,25 @@ describe("Deploy workflow contracts (production + staging)", () => {
       const testJob = yml.slice(yml.indexOf("\n  test:\n"), yml.indexOf("\n  deploy-"));
       expect(testJob).not.toContain("${{ secrets.");
       expect(testJob).toContain("tests/env.deploy-guards.test.ts");
+    });
+
+    it(`${name} proves storage.rules in the emulator for storage/both scopes`, () => {
+      const testJob = yml.slice(yml.indexOf("\n  test:\n"), yml.indexOf("\n  deploy-"));
+      expect(testJob).toMatch(
+        /uses: actions\/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4/,
+      );
+      expect(testJob).toMatch(/Storage rules suite \(emulator\)/);
+      expect(testJob).toContain("run: npm run test:storage-rules");
+      const scopeCondition =
+        /if:\s*\$\{\{\s*inputs\.deploy_scope == 'storage' \|\| inputs\.deploy_scope == 'both'\s*\}\}/g;
+      expect((testJob.match(scopeCondition) ?? []).length).toBeGreaterThanOrEqual(3);
+      expect(testJob).not.toContain("continue-on-error");
+      const depsAt = testJob.indexOf("npm ci --ignore-scripts");
+      const cliAt = testJob.indexOf("firebase-tools@15.34.2");
+      const suiteAt = testJob.indexOf("npm run test:storage-rules");
+      expect(depsAt, `${name}: functions npm ci in test job`).toBeGreaterThan(-1);
+      expect(cliAt, `${name}: pinned Firebase CLI install`).toBeGreaterThan(depsAt);
+      expect(suiteAt, `${name}: storage rules emulator suite`).toBeGreaterThan(cliAt);
     });
 
     it(`${name} propagates the Petpooja runtime knobs + alert webhooks into functions/.env`, () => {

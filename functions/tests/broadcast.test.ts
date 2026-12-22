@@ -17,6 +17,13 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
       savedDocs[p] =
         options?.merge && savedDocs[p] ? { ...savedDocs[p], ...data } : data;
     }),
+    collection: (sub: string) => ({
+      doc: (childId: string) => ({
+        id: childId,
+        path: `${colName}/${docId}/${sub}/${childId}`,
+        get: vi.fn(async () => ({ exists: false, data: () => ({}) })),
+      }),
+    }),
   });
   let autoId = 0;
   const mockDb: any = {
@@ -85,7 +92,7 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { broadcastToDevices } from "../src/modules/notifications/broadcast";
+import { broadcastToDevices, BroadcastSchema } from "../src/modules/notifications/broadcast";
 
 const CALLER: any = { uid: "brand_1", email: "owner@burgonomics.in" };
 
@@ -146,5 +153,13 @@ describe("Readiness-8: customer broadcast", () => {
     await expect(
       broadcastToDevices({ title: "x", body: "  " }, CALLER)
     ).rejects.toThrow();
+  });
+
+  it("accepts a full 500-char token-doc cursor and rejects path/oversize cursors", () => {
+    const base = { title: "Wave", body: "Resume" };
+    expect(BroadcastSchema.safeParse({ ...base, cursor: "t".repeat(500) }).success).toBe(true);
+    expect(BroadcastSchema.safeParse({ ...base, cursor: "t".repeat(501) }).success).toBe(false);
+    expect(BroadcastSchema.safeParse({ ...base, cursor: "a/b" }).success).toBe(false);
+    expect(BroadcastSchema.safeParse({ ...base, cursor: "__reserved__" }).success).toBe(false);
   });
 });

@@ -7,6 +7,7 @@ import {
   PrefCategory,
   classifyPurpose,
   isCustomerPurpose,
+  isPromotionalPurpose,
 } from "./registry";
 
 /**
@@ -150,6 +151,11 @@ export interface SuppressionResult {
   legacyUnresolved: number;
   docsRead: number;
   readFailed: boolean;
+  /**
+   * Set when promotional tokens were withheld because preferences could not be
+   * read (fail closed); transactional purposes keep default fallback instead.
+   */
+  blockedReason?: "prefs_unreadable";
 }
 
 /**
@@ -158,6 +164,12 @@ export interface SuppressionResult {
  * Only customer purposes are suppressed. A token with no installationId, no
  * matching record, or whose read failed uses the category defaults and is
  * counted in `legacyUnresolved` — it is never withheld for being legacy.
+ *
+ * EXCEPTION (H9): if the canonical read itself failed (`snapshot.readFailed`),
+ * PROMOTIONAL sends (offers/announcements) fail CLOSED and withhold every
+ * token — a failed read cannot prove the customer enabled the category.
+ * Transactional purposes (orderUpdates/supportReplies) retain availability via
+ * the documented defaults.
  */
 export function filterTokensByPrefs(
   purpose: NotificationPurpose,
@@ -178,6 +190,18 @@ export function filterTokensByPrefs(
       legacyUnresolved: 0,
       docsRead: 0,
       readFailed: false,
+    };
+  }
+
+  if (snapshot.readFailed && isPromotionalPurpose(purpose)) {
+    return {
+      eligible: [],
+      suppressed: devices.map((device) => device.token),
+      suppressedAll: devices.length > 0,
+      legacyUnresolved: devices.length,
+      docsRead: snapshot.docsRead,
+      readFailed: true,
+      blockedReason: "prefs_unreadable",
     };
   }
 
@@ -220,11 +244,17 @@ export function filterTokensByPrefs(
  */
 export async function loadPrefsForDevices(
   devices: ReadonlyArray<{ uid?: string | null; installationId?: string | null }>
-): Promise<{ byKey: Map<string, NotificationPrefs>; docsRead: number }> {
+): Promise<{
+  byKey: Map<string, NotificationPrefs>;
+  docsRead: number;
+  /** Keys whose preference document could not be read (fail closed for promotional). */
+  failedKeys: Set<string>;
+}> {
   const byKey = new Map<string, NotificationPrefs>();
+  const failedKeys = new Set<string>();
   const seen = new Set<string>();
   const keys: Array<{ key: string; ref: any }> = [];
-  if (!db || typeof db.collection !== "function") return { byKey, docsRead: 0 };
+  if (!db || typeof db.collection !== "function") return { byKey, docsRead: 0, failedKeys };
 
   for (const device of devices) {
     const uid = typeof device.uid === "string" ? device.uid : "";
@@ -252,10 +282,12 @@ export async function loadPrefsForDevices(
         byKey.set(chunk[index].key, normalizeNotificationPrefs(snap.data?.()?.notificationPrefs));
       });
     } catch {
-      // The chunk stays unresolved; callers fall back to defaults and count it.
+      // The chunk could not be read: record every key as unresolved so
+      // callers can fail closed for promotional sends.
+      for (const entry of chunk) failedKeys.add(entry.key);
     }
   }
-  return { byKey, docsRead };
+  return { byKey, docsRead, failedKeys };
 }
 
 /** Broadcast helper: resolves a device's prefs from the batch map. */

@@ -1,4 +1,5 @@
 ﻿import { z } from "zod";
+import { firestoreDocIdSchema } from "../../core/docIds";
 
 /**
  * PURE wire/shape contract for guest migration (FIX2, C1).
@@ -40,12 +41,12 @@ export type MigratableAddress = z.infer<typeof AddressSchema>;
 export const MigrateGuestSchema = z
   .object({
     /** Upgraded UID; the verified ID token binds here first (route overrides from req.user). */
-    permanentUid: z.string().min(1).max(128),
+    permanentUid: firestoreDocIdSchema,
     // Legacy guest sources - each gets its own relink guard in the service
     // (guestSessionId + guestProof HMAC; anonymousUid authenticated against
     // Firebase Anonymous). Shape-validated here, ownership-validated there.
     guestSessionId: z.string().min(1).max(128).optional(),
-    anonymousUid: z.string().min(1).max(128).optional(),
+    anonymousUid: firestoreDocIdSchema.optional(),
     phone: z.string().max(20).optional(),
     email: z.string().email().max(254).optional(),
     name: z.string().trim().max(120).optional(),

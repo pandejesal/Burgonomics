@@ -137,7 +137,10 @@ describe("claimsManager caller authority re-verification (demotion/suspension)",
         { targetUid: "victim", role: "branch_staff", branchIds: ["b1"], cityIds: [] },
         staleBrandToken("ex_brand")
       )
-    ).rejects.toThrow(/no longer an active brand/);
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/no longer an active brand/),
+    });
     expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
     expect(customClaimsRecord["victim"]).toBeUndefined();
   });

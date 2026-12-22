@@ -15,9 +15,11 @@
  *  - the scan RESUMES from a persisted cursor (`scheduler_locks` doc) instead
  *    of restarting at the oldest (already anonymised) row after a truncated
  *    run; a completed pass wraps the cursor so skipped rows are revisited;
- *  - a ticket's Storage evidence objects are deleted BEFORE its attachment
- *    references are dropped. If Storage fails, the whole row is left untouched
- *    (no `piiAnonymisedAt`) so a later run retries it.
+ *  - a ticket's Storage evidence objects are deleted BEFORE its Firestore
+ *    patch is staged/committed (only after the per-run budget check). Missing
+ *    objects are idempotent successes, so a crash or failed batch commit
+ *    leaves the row unmarked and retryable without orphaning Storage evidence;
+ *    a failed delete skips the row so the surviving objects stay referenced.
  *
  * Ticket STATUS is deliberately not a gate: a ticket still marked open after
  * three years must not keep the customer's contact data forever. The case and
@@ -434,28 +436,33 @@ export async function anonymiseAgedRecordsWorker(
               result.skipped += 1;
               continue;
             }
-            // The patch drops the attachment references, so the Storage
-            // objects behind them must be erased FIRST: once the URLs are
-            // gone there is no way to find the photographs again. A failed
-            // delete leaves the whole row untouched (no marker) for retry.
-            if (!dryRun && attachments.length > 0) {
-              const outcome = await deleteEvidence(attachments, uid);
-              if (!outcome.ok) {
-                result.evidenceFailed += 1;
-                result.errorCode = result.errorCode ?? `evidence_${outcome.reason}`;
-                continue;
-              }
-              result.evidenceDeleted += outcome.filesDeleted;
-            }
+            // Budget check BEFORE any Storage call: a page with no room left
+            // must not delete photos for a row it will not stage and commit.
             if (staged >= room) {
               result.truncated = true;
               break;
+            }
+            if (!dryRun && attachments.length > 0) {
+              let outcome: TicketEvidenceOutcome;
+              try {
+                outcome = await deleteEvidence(attachments, uid);
+              } catch {
+                outcome = { ok: false, retryable: true, reason: "failed", filesDeleted: 0 };
+              }
+              if (!outcome.ok) {
+                result.evidenceFailed += 1;
+                result.errorCode = result.errorCode ?? `evidence_${outcome.reason}`;
+                // Never stage a patch dropping the only references to still
+                // surviving objects: leave this row untouched and retryable.
+                continue;
+              }
+              result.evidenceDeleted += outcome.filesDeleted;
             }
             if (batch) batch.set(doc.ref, patch, { merge: true });
             staged += 1;
           } catch {
             // Fail closed per row: skip the unreadable/malformed doc and
-            // keep the already-staged writes — one poison row must not
+            // keep the already-staged writes - one poison row must not
             // discard the page or block this collection on every run.
             result.skipped += 1;
           }
@@ -465,6 +472,9 @@ export async function anonymiseAgedRecordsWorker(
             result.wouldAnonymise += staged;
             totalPlanned += staged;
           } else if (batch) {
+            // Evidence is deleted before the Firestore patch is committed, so
+            // a crash/failed commit cannot orphan photos behind an anonymised
+            // row; the row stays retryable and Storage deletes are idempotent.
             await batch.commit();
             result.anonymised += staged;
             totalPlanned += staged;

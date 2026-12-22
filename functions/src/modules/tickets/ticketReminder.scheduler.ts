@@ -8,6 +8,17 @@ import {
   dispatchTicketEscalationAlert,
   escalationLevelForTier,
 } from "./notificationDispatcher";
+import {
+  claimNotificationAttempt,
+  dispatchCustomerAccountNotification,
+  notificationAttemptId,
+  recordNotificationOutcome,
+  SUPPORT_PURPOSE,
+  SUPPORT_ESCALATION_TITLE,
+  SUPPORT_ESCALATION_BODY,
+  SUPPORT_RESOLUTION_TITLE,
+  supportResolutionBody,
+} from "./supportNotifications";
 
 export type TicketEscalationTier = "branch" | "brand_support" | "developer_team";
 
@@ -119,6 +130,227 @@ export async function clearPendingCustomerReplyAlert(
     return;
   }
   await ref.update(cleared);
+}
+
+/**
+ * Durable customer-facing escalation notice marker (manual escalations).
+ *
+ * `escalateTicket` commits the escalation + this marker atomically; the
+ * post-commit customer publisher is fire-once. A failed/unproven send leaves
+ * the marker so the reminder scheduler retries the same stable transition id
+ * through the dispatch ledger; a proven sent (or already-sent ledger record)
+ * clears it conditionally.
+ */
+export function pendingCustomerEscalationNotice(ticket: any): string | null {
+  const eventId = ticket?.pendingCustomerEscalationNoticeId;
+  return typeof eventId === "string" && eventId.length > 0 ? eventId : null;
+}
+
+export async function clearPendingCustomerEscalationNotice(
+  ref: any,
+  eventId: string
+): Promise<void> {
+  const cleared = {
+    pendingCustomerEscalationNoticeId: null,
+    pendingCustomerEscalationNoticeOpen: null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await db.runTransaction(async (tx: any) => {
+      const freshSnap = await tx.get(ref);
+      if (!freshSnap.exists) return;
+      if ((freshSnap.data() || {}).pendingCustomerEscalationNoticeId !== eventId) return;
+      tx.set(ref, cleared, { merge: true });
+    });
+    return;
+  }
+  await ref.update(cleared);
+}
+
+export interface PendingResolutionNotice {
+  eventId: string;
+  refunded: boolean;
+}
+
+/** Durable customer resolution notice marker (manual resolves). */
+export function pendingResolutionNotice(ticket: any): PendingResolutionNotice | null {
+  const eventId = ticket?.pendingResolutionNoticeId;
+  if (typeof eventId !== "string" || eventId.length === 0) return null;
+  return { eventId, refunded: ticket?.pendingResolutionNoticeRefunded === true };
+}
+
+export async function clearPendingResolutionNotice(ref: any, eventId: string): Promise<void> {
+  const cleared = {
+    pendingResolutionNoticeId: null,
+    pendingResolutionNoticeOpen: null,
+    pendingResolutionNoticeRefunded: null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await db.runTransaction(async (tx: any) => {
+      const freshSnap = await tx.get(ref);
+      if (!freshSnap.exists) return;
+      if ((freshSnap.data() || {}).pendingResolutionNoticeId !== eventId) return;
+      tx.set(ref, cleared, { merge: true });
+    });
+    return;
+  }
+  await ref.update(cleared);
+}
+
+/**
+ * Clears the pending escalation-alert marker ONLY if it still names this
+ * escalation: a newer pending alert (concurrent tick/manual escalation) must
+ * never be wiped by a stale fulfilled send. Failure leaves the marker in place
+ * for the next tick. Shared by the scheduler and `escalateTicket`'s immediate
+ * post-commit staff alert so both paths use one fence.
+ */
+export async function clearPendingEscalationAlert(
+  ref: any,
+  eventId: string
+): Promise<void> {
+  const cleared = {
+    pendingEscalationAlertId: null,
+    pendingEscalationTier: null,
+    escalationAlertSentEventId: eventId,
+    lastEscalationAlertSentAt: FieldValue.serverTimestamp(),
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await db.runTransaction(async (tx: any) => {
+      const freshSnap = await tx.get(ref);
+      if (!freshSnap.exists) return;
+      const freshTicket = freshSnap.data() || {};
+      if (freshTicket.pendingEscalationAlertId !== eventId) return;
+      tx.set(ref, cleared, { merge: true });
+    });
+    return;
+  }
+  await ref.update(cleared);
+}
+
+/** Does a recorded support-notification outcome prove the customer can see it? */
+function supportNoticeOutcomeHandled(outcome: any): boolean {
+  const result = outcome?.result ?? outcome;
+  if (!result || typeof result !== "object") return false;
+  if (result.outcome === "sent" || result.outcome === "suppressed") return true;
+  return result.outcome === "failed" && result.detail === "inbox_only_no_device";
+}
+
+/**
+ * Scheduler-side retry of a customer-facing support notice through the SAME
+ * `notification_dispatch` ledger and `supportReplies` publisher the first
+ * attempt used. Only a ledger record that proves delivery (sent/suppressed/
+ * inbox fallback) is treated as already handled; failed/unknown/pending
+ * outcomes are re-opened exactly once per tick because the ticket's durable
+ * marker still records that the notice is owed. A missing ledger row is
+ * claimed fresh (e.g. the first attempt hit `ledger_unavailable`).
+ */
+async function retryCustomerSupportNotice(args: {
+  ticketId: string;
+  customerId?: string;
+  transitionId: string;
+  type: string;
+  title: string;
+  body: string;
+}): Promise<{ outcome: string; detail?: string }> {
+  if (!args.customerId || !args.transitionId) {
+    return { outcome: "failed", detail: "missing_recipient" };
+  }
+  const attemptId = notificationAttemptId(SUPPORT_PURPOSE, args.transitionId);
+  let claim:
+    | "claimed"
+    | "already_sent"
+    | "not_retryable"
+    | "ledger_unavailable"
+    | "duplicate"
+    | "missing" = "ledger_unavailable";
+  // (union includes "missing" so a transaction read of an absent ledger row
+  // falls through to the fresh claim below)
+  const handledRecord = (record: any): boolean => {
+    const outcome = String(record?.outcome || "");
+    const detail = String(record?.detail || "");
+    return (
+      outcome === "sent" ||
+      outcome === "suppressed" ||
+      (outcome === "failed" && detail === "inbox_only_no_device")
+    );
+  };
+  // Only a proven failed fan-out may be retried. `pending` can be an in-flight
+  // send and `unknown` may already have been accepted by the provider; neither
+  // may be re-sent automatically (at-most-once), matching the shared ledger.
+  const retryableRecord = (record: any): boolean =>
+    String(record?.outcome || "") === "failed" && !handledRecord(record);
+  try {
+    const ref = db.collection("notification_dispatch").doc(attemptId);
+    if (db && typeof (db as any).runTransaction === "function") {
+      claim = await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(ref);
+        if (!snap?.exists) return "missing" as const;
+        const record = snap.data() || {};
+        if (handledRecord(record)) return "already_sent" as const;
+        if (!retryableRecord(record)) return "not_retryable" as const;
+        if (typeof tx.update === "function") {
+          tx.update(ref, {
+            outcome: "pending",
+            retriedAt: FieldValue.serverTimestamp(),
+          });
+        } else {
+          tx.set(
+            ref,
+            {
+              outcome: "pending",
+              retriedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+        return "claimed" as const;
+      });
+    } else {
+      const snap = await ref.get();
+      if (!snap?.exists) {
+        claim = "missing";
+      } else if (handledRecord(snap.data() || {})) {
+        claim = "already_sent";
+      } else if (!retryableRecord(snap.data() || {})) {
+        claim = "not_retryable";
+      } else {
+        await ref.update({
+          outcome: "pending",
+          retriedAt: FieldValue.serverTimestamp(),
+        });
+        claim = "claimed";
+      }
+    }
+    if (claim === "missing") {
+      const fresh = await claimNotificationAttempt({
+        purpose: SUPPORT_PURPOSE,
+        stableId: args.transitionId,
+        recipientUid: args.customerId,
+        targetId: args.ticketId,
+      });
+      claim = fresh === "duplicate" ? "ledger_unavailable" : fresh;
+    }
+  } catch (err: any) {
+    logger.warn(
+      `[Ticket Escalator] support-notice retry ledger error for ticket ${args.ticketId}:`,
+      err?.message || err
+    );
+    return { outcome: "unknown", detail: "ledger_unavailable" };
+  }
+  if (claim === "already_sent") return { outcome: "sent", detail: "already_sent" };
+  if (claim === "not_retryable") return { outcome: "unknown", detail: "ledger_not_retryable" };
+  if (claim !== "claimed") return { outcome: "unknown", detail: claim };
+  const result = await dispatchCustomerAccountNotification({
+    purpose: SUPPORT_PURPOSE,
+    recipientUid: args.customerId,
+    targetId: args.ticketId,
+    type: args.type,
+    title: args.title,
+    body: args.body,
+  });
+  await recordNotificationOutcome(SUPPORT_PURPOSE, args.transitionId, result);
+  return result;
 }
 
 /** Best-effort millis for Firestore Timestamps, epoch numbers, and ISO strings; null when unparseable. */
@@ -382,12 +614,17 @@ export async function checkTicketInactivityReminders(): Promise<{
   // Same for the customer-reply retry marker: cleared only when the dispatch
   // proved a full fan-out (or the ledger already recorded one).
   const customerReplyAlertFlagRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
+  // Manual escalation/resolution customer publishers carry their own durable
+  // markers; their retry jobs are queued from dedicated queries after the scan.
+  const customerEscalationNoticeRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
+  const resolutionNoticeRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
   const queueEscalationAlert = (args: {
     ticketSnapshot: any;
     ticketId: string;
     ref: any;
     targetTier: TicketEscalationTier;
     eventId: string;
+    manualRetry?: boolean;
   }) => {
     const tierLabel = args.targetTier.replace("_", " ");
     escalationAlertFlagRefs.push({
@@ -395,40 +632,33 @@ export async function checkTicketInactivityReminders(): Promise<{
       jobIndex: alertJobs.length,
       eventId: args.eventId,
     });
-    alertJobs.push(() =>
-      publishTicketAlert({
+    alertJobs.push(async () => {
+      if (args.manualRetry) {
+        // Manual escalations initially dispatch through the tier-aware
+        // dispatcher + shared staffAlerts ledger. Reuse that exact path on
+        // retry (same stableId, only a recorded FAILED fan-out re-openable) so
+        // regional/executive topics and the ledger are never bypassed.
+        return dispatchTicketEscalationAlert({
+          ticketId: args.ticketId,
+          ticketNumber: args.ticketSnapshot?.ticketNumber || args.ticketId,
+          branchId: args.ticketSnapshot?.branchId,
+          escalationLevel: escalationLevelForTier(args.targetTier),
+          kind: "escalation",
+          stableId: args.eventId,
+          retryFailed: true,
+        });
+      }
+      await publishTicketAlert({
         ticket: args.ticketSnapshot,
         ticketId: args.ticketId,
         title: `Escalated: ${args.ticketSnapshot?.ticketNumber || args.ticketId}`,
-        // No free-text subject on the push (PII paste risk) — branch-first.
-        body: `Ticket auto-escalated to ${tierLabel} for lack of activity — open Tickets to view.`,
+        // No free-text subject on the push (PII paste risk) - branch-first.
+        body: `Ticket auto-escalated to ${tierLabel} for lack of activity - open Tickets to view.`,
         dataType: "ticket_escalated",
-      })
-    );
-  };
-  // Clears the pending marker ONLY if it still names this escalation: a
-  // newer pending alert (concurrent tick) must never be wiped by a stale
-  // fulfilled send. Failure leaves the marker in place for the next tick.
-  const clearEscalationAlertPending = async (ref: any, eventId: string): Promise<void> => {
-    const cleared = {
-      pendingEscalationAlertId: null,
-      pendingEscalationTier: null,
-      escalationAlertSentEventId: eventId,
-      lastEscalationAlertSentAt: FieldValue.serverTimestamp(),
-    };
-    if (db && typeof (db as any).runTransaction === "function") {
-      await db.runTransaction(async (tx: any) => {
-        const freshSnap = await tx.get(ref);
-        if (!freshSnap.exists) return;
-        const freshTicket = freshSnap.data() || {};
-        if (freshTicket.pendingEscalationAlertId !== eventId) return;
-        tx.set(ref, cleared, { merge: true });
       });
-      return;
-    }
-    await commitTicketWrite(ref, cleared);
+      return "sent";
+    });
   };
-
   for (const doc of candidateDocs) {
     const ticket = doc.data();
 
@@ -470,6 +700,9 @@ export async function checkTicketInactivityReminders(): Promise<{
         ref: doc.ref,
         targetTier: pendingAlert.targetTier,
         eventId: pendingAlert.eventId,
+        // Auto-escalation markers use `auto_esc_...`; manual transitions use
+        // `esc_...` and must retry through the tier-aware ledger dispatcher.
+        manualRetry: !pendingAlert.eventId.startsWith("auto_esc_"),
       });
       remindedCount++;
       continue;
@@ -596,6 +829,70 @@ export async function checkTicketInactivityReminders(): Promise<{
     }
   }
 
+  // Durable retry of manual-escalation / manual-resolution customer notices.
+  // These tickets may be resolved/closed or at the final tier, so they cannot
+  // rely on the open-ticket scan above; their own marker query finds them.
+  const queryPendingNoticeDocs = async (field: string): Promise<any[]> => {
+    try {
+      let query: any = db.collection("support_tickets").where(field, "==", true);
+      if (typeof query?.limit === "function") query = query.limit(MAX_CANDIDATES);
+      const snap = await query.get();
+      return Array.isArray(snap?.docs) ? snap.docs : [];
+    } catch (err: any) {
+      logger.warn(
+        `[Ticket Escalator] pending-notice query (${field}) failed:`,
+        err?.message || err
+      );
+      return [];
+    }
+  };
+
+  const escalationNoticeDocs = await queryPendingNoticeDocs("pendingCustomerEscalationNoticeOpen");
+  for (const doc of escalationNoticeDocs) {
+    const data = typeof doc?.data === "function" ? doc.data() || {} : {};
+    const eventId = pendingCustomerEscalationNotice(data);
+    if (!eventId) continue;
+    customerEscalationNoticeRefs.push({
+      ref: doc.ref,
+      jobIndex: alertJobs.length,
+      eventId,
+    });
+    alertJobs.push(() =>
+      retryCustomerSupportNotice({
+        ticketId: doc.id,
+        customerId: data.customerId,
+        transitionId: eventId,
+        type: "ticket_escalated",
+        title: SUPPORT_ESCALATION_TITLE,
+        body: SUPPORT_ESCALATION_BODY,
+      })
+    );
+    remindedCount++;
+  }
+
+  const resolutionNoticeDocs = await queryPendingNoticeDocs("pendingResolutionNoticeOpen");
+  for (const doc of resolutionNoticeDocs) {
+    const data = typeof doc?.data === "function" ? doc.data() || {} : {};
+    const marker = pendingResolutionNotice(data);
+    if (!marker) continue;
+    resolutionNoticeRefs.push({
+      ref: doc.ref,
+      jobIndex: alertJobs.length,
+      eventId: marker.eventId,
+    });
+    alertJobs.push(() =>
+      retryCustomerSupportNotice({
+        ticketId: doc.id,
+        customerId: data.customerId,
+        transitionId: marker.eventId,
+        type: "ticket_resolved",
+        title: SUPPORT_RESOLUTION_TITLE,
+        body: supportResolutionBody(marker.refunded),
+      })
+    );
+    remindedCount++;
+  }
+
   if (alertJobs.length > 0) {
     const results = await Promise.allSettled(alertJobs.map((job) => job()));
     const failed = results.filter((r) => r.status === "rejected").length;
@@ -628,15 +925,26 @@ export async function checkTicketInactivityReminders(): Promise<{
       // (without re-escalating — the retry path above never re-commits tier).
       const pendingEscalation = escalationAlertFlagRefs.find((p) => p.jobIndex === i);
       if (pendingEscalation) {
-        try {
-          await clearEscalationAlertPending(pendingEscalation.ref, pendingEscalation.eventId);
-        } catch (err: any) {
-          failures.push({
-            ticketId: pendingEscalation.ref?.id || "unknown",
-            message: err?.message || String(err),
-          });
+        const proven = r.value === "sent" || r.value === "already_sent";
+        if (proven) {
+          try {
+            await clearPendingEscalationAlert(pendingEscalation.ref, pendingEscalation.eventId);
+          } catch (err: any) {
+            failures.push({
+              ticketId: pendingEscalation.ref?.id || "unknown",
+              message: err?.message || String(err),
+            });
+            logger.warn(
+              `[Ticket Escalator] Failed to clear pending escalation alert for ticket ${pendingEscalation.ref?.id}: ${err?.message || err} - will retry next tick`
+            );
+          }
+        } else {
+          // Withheld/unknown ledger state: keep the marker (never claim a page
+          // that may not have gone out or risk a duplicate).
           logger.warn(
-            `[Ticket Escalator] Failed to clear pending escalation alert for ticket ${pendingEscalation.ref?.id}: ${err?.message || err} — will retry next tick`
+            `[Ticket Escalator] Escalation alert for ticket ${pendingEscalation.ref?.id} unresolved (${String(
+              r.value
+            )}); marker retained without re-send`
           );
         }
       }
@@ -655,6 +963,42 @@ export async function checkTicketInactivityReminders(): Promise<{
           });
           logger.warn(
             `[Ticket Escalator] Failed to clear pending customer-reply alert for ticket ${pendingReply.ref?.id}: ${err?.message || err} — will retry next tick`
+          );
+        }
+      }
+      // Customer escalation/resolution notices clear ONLY on a proven handled
+      // outcome; failed/unproven outcomes keep their marker for the next tick.
+      const pendingEscalationNotice = customerEscalationNoticeRefs.find((p) => p.jobIndex === i);
+      if (pendingEscalationNotice && supportNoticeOutcomeHandled(r.value)) {
+        try {
+          await clearPendingCustomerEscalationNotice(
+            pendingEscalationNotice.ref,
+            pendingEscalationNotice.eventId
+          );
+        } catch (err: any) {
+          failures.push({
+            ticketId: pendingEscalationNotice.ref?.id || "unknown",
+            message: err?.message || String(err),
+          });
+          logger.warn(
+            `[Ticket Escalator] Failed to clear pending customer-escalation notice for ticket ${pendingEscalationNotice.ref?.id}: ${err?.message || err} — will retry next tick`
+          );
+        }
+      }
+      const pendingResolutionNoticeRef = resolutionNoticeRefs.find((p) => p.jobIndex === i);
+      if (pendingResolutionNoticeRef && supportNoticeOutcomeHandled(r.value)) {
+        try {
+          await clearPendingResolutionNotice(
+            pendingResolutionNoticeRef.ref,
+            pendingResolutionNoticeRef.eventId
+          );
+        } catch (err: any) {
+          failures.push({
+            ticketId: pendingResolutionNoticeRef.ref?.id || "unknown",
+            message: err?.message || String(err),
+          });
+          logger.warn(
+            `[Ticket Escalator] Failed to clear pending resolution notice for ticket ${pendingResolutionNoticeRef.ref?.id}: ${err?.message || err} — will retry next tick`
           );
         }
       }

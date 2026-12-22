@@ -1,5 +1,6 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import { isValidFirestoreDocId } from "../../core/docIds";
 import { mirrorStoreOutletIds, resolveStoreOutletIds } from "./privateOutletIds";
 
 /**
@@ -102,6 +103,43 @@ const PRICING_KEYS = [
   "freeDeliveryThreshold",
   "minOrderAmount",
 ] as const;
+
+const MAX_PUBLIC_DOC_KEYS = 40;
+const MAX_TEXT_LENGTH = 500;
+const MAX_IMAGE_URL_LENGTH = 2048;
+const MAX_HOURS_TEXT_LENGTH = 32;
+const MAX_CONTAINER_ITEMS = 50;
+const MAX_NESTING_DEPTH = 3;
+const PRICING_MAX: Record<string, number> = {
+  gstRate: 100,
+  packingChargePerItem: 100000,
+  deliveryFeeFlat: 100000,
+  freeDeliveryThreshold: 100000,
+  minOrderAmount: 100000,
+};
+
+function invalidPublicDoc(message: string): never {
+  throw new ResolveStoreWriteError(400, "INVALID_PUBLIC_DOC", message);
+}
+
+/** Reject oversized/too-deep containers in the raw caller payload (defence in depth). */
+function assertBoundedContainers(value: unknown, depth: number): void {
+  if (depth > MAX_NESTING_DEPTH) invalidPublicDoc("publicDoc is nested too deeply.");
+  if (typeof value === "string") {
+    if (value.length > MAX_IMAGE_URL_LENGTH) invalidPublicDoc("A publicDoc string value is too long.");
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > MAX_CONTAINER_ITEMS) invalidPublicDoc("A publicDoc array has too many entries.");
+    for (const entry of value) assertBoundedContainers(entry, depth + 1);
+    return;
+  }
+  if (isObject(value)) {
+    const keys = Object.keys(value);
+    if (keys.length > MAX_CONTAINER_ITEMS) invalidPublicDoc("A publicDoc map has too many entries.");
+    for (const key of keys) assertBoundedContainers(value[key], depth + 1);
+  }
+}
 
 export class ResolveStoreWriteError extends Error {
   constructor(
@@ -220,22 +258,40 @@ function resultingBranchIds(finalDoc: UnknownRecord): string[] {
  */
 export function sanitizePublicStoreDoc(input: unknown): Record<string, any> {
   const source = isObject(input) ? input : {};
+  if (isObject(input)) {
+    if (Object.keys(source).length > MAX_PUBLIC_DOC_KEYS) {
+      invalidPublicDoc("publicDoc must contain at most 40 entries.");
+    }
+    assertBoundedContainers(source, 0);
+  }
   const out: Record<string, any> = {};
 
   for (const key of TEXT_KEYS) {
     const value = source[key];
-    if (typeof value === "string") out[key] = value;
+    if (typeof value === "string") {
+      const max = key === "imageUrl" ? MAX_IMAGE_URL_LENGTH : MAX_TEXT_LENGTH;
+      if (value.length > max) {
+        invalidPublicDoc(`${key} must be at most ${max} characters.`);
+      }
+      out[key] = value;
+    }
   }
 
   // Partner spelling (latitude/longitude) and customer spelling (lat/lng) are
   // mirrored from ONE validated number, exactly as the client scrub does.
   const lat = coordinate(source.lat, source.latitude);
   if (lat !== undefined) {
+    if (typeof lat === "number" && (lat < -90 || lat > 90)) {
+      invalidPublicDoc("Latitude must be between -90 and 90.");
+    }
     out.lat = lat;
     out.latitude = lat;
   }
   const lng = coordinate(source.lng, source.longitude);
   if (lng !== undefined) {
+    if (typeof lng === "number" && (lng < -180 || lng > 180)) {
+      invalidPublicDoc("Longitude must be between -180 and 180.");
+    }
     out.lng = lng;
     out.longitude = lng;
   }
@@ -244,6 +300,9 @@ export function sanitizePublicStoreDoc(input: unknown): Record<string, any> {
     const open = source.hours.open;
     const close = source.hours.close;
     if (typeof open === "string" && typeof close === "string") {
+      if (open.length > MAX_HOURS_TEXT_LENGTH || close.length > MAX_HOURS_TEXT_LENGTH) {
+        invalidPublicDoc(`hours.open and hours.close must be at most ${MAX_HOURS_TEXT_LENGTH} characters.`);
+      }
       out.hours = { open, close };
     }
   }
@@ -260,7 +319,12 @@ export function sanitizePublicStoreDoc(input: unknown): Record<string, any> {
     const pricing: Record<string, number> = {};
     for (const key of PRICING_KEYS) {
       const value = finiteNumber(source.pricing[key]);
-      if (value !== undefined) pricing[key] = value;
+      if (value !== undefined) {
+        if (value < 0 || value > (PRICING_MAX[key] ?? 100000)) {
+          invalidPublicDoc(`pricing.${key} is out of range.`);
+        }
+        pricing[key] = value;
+      }
     }
     if (Object.keys(pricing).length > 0) out.pricing = pricing;
   }
@@ -299,6 +363,10 @@ export async function resolveStoreWrite(
   if (typeof storeId !== "string" || !storeId.trim()) {
     throw new ResolveStoreWriteError(400, "INVALID_STORE_ID", "A store id is required.");
   }
+  const cleanStoreId = storeId.trim();
+  if (!isValidFirestoreDocId(cleanStoreId)) {
+    throw new ResolveStoreWriteError(400, "INVALID_STORE_ID", "storeId is not a valid document id.");
+  }
   if (typeof actorUid !== "string" || !actorUid) {
     throw new ResolveStoreWriteError(403, "FORBIDDEN", "Forbidden: authentication required.");
   }
@@ -315,7 +383,7 @@ export async function resolveStoreWrite(
 
   let result: ResolveStoreWriteResult | undefined;
   await (db as any).runTransaction(async (tx: any) => {
-    const storeRef = db.collection("admin_stores").doc(storeId);
+    const storeRef = db.collection("admin_stores").doc(cleanStoreId);
     const storeSnap = await tx.get(storeRef);
     if (!storeSnap?.exists) {
       throw new ResolveStoreWriteError(404, "STORE_NOT_FOUND", "That store does not exist.");
@@ -325,7 +393,7 @@ export async function resolveStoreWrite(
     // Ownership and closure come from the PRE-WRITE snapshot, never from the
     // submitted edit. Canonical order is partnerBranchId first, then branchId
     // — the same resolution the Partner preflight uses.
-    const { branchId: resolvedBranchId } = await resolveStoreOutletIds(storeId, existing, tx);
+    const { branchId: resolvedBranchId } = await resolveStoreOutletIds(cleanStoreId, existing, tx);
     const branchId = resolvedBranchId ?? canonicalBranchId(existing);
     if (!branchId) {
       throw new ResolveStoreWriteError(
@@ -427,9 +495,9 @@ export async function resolveStoreWrite(
     // Full replacement, not a merge: no stale private field may survive.
     // The private copies are staged in the SAME transaction, so a committed
     // public edit can never leave them pointing at an older outlet binding.
-    await mirrorStoreOutletIds(storeId, finalDoc, { branchId, reader: tx, writer: tx });
+    await mirrorStoreOutletIds(cleanStoreId, finalDoc, { branchId, reader: tx, writer: tx });
     tx.set(storeRef, finalDoc);
-    result = { success: true, storeId, branchId, closurePreserved: closureInForce };
+    result = { success: true, storeId: cleanStoreId, branchId, closurePreserved: closureInForce };
   });
 
   if (!result) {

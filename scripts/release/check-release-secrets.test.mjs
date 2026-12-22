@@ -15,10 +15,10 @@ import { validateReleaseSecrets } from "./check-release-secrets.mjs";
 
 /** A PKCS#12-shaped blob: DER SEQUENCE (0x30) followed by filler bytes. */
 const PKCS12_BYTES = Buffer.from([0x30, 0x82, 0x02, 0x00, 0x02, 0x01, 0x03, ...Array(600).fill(0x00)]);
-/** Legacy JKS magic: FEEDFACE. */
-const JKS_BYTES = Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0x00, 0x00, 0x00, 0x02, ...Array(600).fill(0x00)]);
-/** The wrong magic the old constant pinned (FEEDFEED) is not a JKS file. */
-const WRONG_JKS_MAGIC_BYTES = Buffer.from([0xfe, 0xed, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x02, ...Array(600).fill(0x00)]);
+/** Real JKS magic: FEEDFEED. */
+const JKS_BYTES = Buffer.from([0xfe, 0xed, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x02, ...Array(600).fill(0x00)]);
+/** The old wrong magic (FEEDFACE, a Mach-O fat-binary magic) is not a JKS file. */
+const WRONG_JKS_MAGIC_BYTES = Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0x00, 0x00, 0x00, 0x02, ...Array(600).fill(0x00)]);
 
 const BASE_ENV = {
   RELEASE_STORE_PASSWORD: "store-password-placeholder",
@@ -44,17 +44,17 @@ test("a JKS-shaped keystore is accepted too", () => {
   assert.deepEqual(problems, []);
 });
 
-test("REGRESSION: the JKS magic is FEEDFACE; the old FEEDFEED fixture is rejected", () => {
-  // The magic constant was [0xfe,0xed,0xfe,0xed] while the comment/error said
-  // FEEDFACE, so a real .jks was rejected and the wrong fixture passed.
-  assert.deepEqual([...JKS_BYTES.subarray(0, 4)], [0xfe, 0xed, 0xfa, 0xce]);
+test("REGRESSION: the JKS magic is FEEDFEED; the old FEEDFACE fixture is rejected", () => {
+  // The old magic constant was [0xfe,0xed,0xfa,0xce] (FEEDFACE, a Mach-O
+  // fat-binary magic) while a real .jks starts FEEDFEED [0xfe,0xed,0xfe,0xed].
+  assert.deepEqual([...JKS_BYTES.subarray(0, 4)], [0xfe, 0xed, 0xfe, 0xed]);
   const problems = validateReleaseSecrets({
     ...BASE_ENV,
     RELEASE_KEYSTORE_BASE64: WRONG_JKS_MAGIC_BYTES.toString("base64"),
   });
   assert.equal(problems.length, 1, problems.join("\n"));
   assert.match(problems[0], /does not start like a keystore/);
-  assert.match(problems[0], /FEEDFACE/);
+  assert.match(problems[0], /FEEDFEED/);
 });
 
 test("REGRESSION: a valid-length value that is not a keystore fails (decode alone is not proof)", () => {
@@ -93,7 +93,7 @@ test("REGRESSION: a single 0x30 byte (MA==) or tiny/0x30-leading garbage is reje
 });
 
 test("REGRESSION: a JKS container must have a supported version (1 or 2)", () => {
-  const wrongVersion = Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0x00, 0x00, 0x00, 0x09, ...Array(600).fill(0x00)]);
+  const wrongVersion = Buffer.from([0xfe, 0xed, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x09, ...Array(600).fill(0x00)]);
   const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_KEYSTORE_BASE64: wrongVersion.toString("base64") });
   assert.equal(problems.length, 1);
   assert.match(problems[0], /does not start like a keystore/);

@@ -47,7 +47,11 @@ const h = vi.hoisted(() => {
     throw new Error(`unsupported operator ${op}`);
   };
 
+  const state = { failInboxQueries: false };
   const query = (prefix: string, clauses: Array<{ field: string; op: string; value: any }>, max?: number) => {
+    if (state.failInboxQueries && prefix.includes("/notifications")) {
+      throw new Error("unit inbox query unavailable");
+    }
     const needle = `${prefix}/`;
     let found = [...docs.entries()]
       .filter(([key]) => key.startsWith(needle) && !key.slice(needle.length).includes("/"))
@@ -100,7 +104,15 @@ const h = vi.hoisted(() => {
     },
   };
 
-  return { docs, db, reset: () => docs.clear() };
+  return {
+    docs,
+    db,
+    state,
+    reset: () => {
+      docs.clear();
+      state.failInboxQueries = false;
+    },
+  };
 });
 
 const sends = vi.hoisted(() => ({ staff: [] as any[], customer: [] as any[] }));
@@ -293,6 +305,40 @@ describe("stale admission receipt sweep (claim-then-crash repair)", () => {
     const receipt = h.docs.get("order_notification_receipts/ord_stale_2__customer_confirmed");
     expect(receipt.recoveredFromInbox).toBe(true);
     expect(receipt.sentAtMs).toEqual(expect.any(Number));
+  });
+
+  it("unreadable inbox evidence withholds the resend and leaves the renewed lease intact", async () => {
+    h.docs.set("orders/ord_stale_inbox_fail", orderDoc("ord_stale_inbox_fail"));
+    h.docs.set(
+      "order_notification_receipts/ord_stale_inbox_fail__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_stale_inbox_fail")
+    );
+    h.state.failInboxQueries = true;
+
+    const first = await sweepStaleAdmissionReceipts({ now: NOW });
+
+    // Evidence is unknown, not "already present": no send, no sent marker,
+    // and the lease renewed by the sweep stays in place for a later retry.
+    expect(first.scanned).toBe(1);
+    expect(first.failed).toBe(1);
+    expect(first.resent).toBe(0);
+    expect(first.recovered).toBe(0);
+    expect(sends.customer).toHaveLength(0);
+    const receipt = h.docs.get("order_notification_receipts/ord_stale_inbox_fail__customer_confirmed");
+    expect(receipt.sentAtMs).toBeUndefined();
+    expect(receipt.recoveredFromInbox).toBeUndefined();
+    expect(typeof receipt.leaseUntilMs).toBe("number");
+    expect(receipt.leaseUntilMs).toBeGreaterThan(NOW);
+
+    // Once the inbox store is readable and proves the row absent, the lease
+    // expired and the sweep delivers the owed confirmation exactly once.
+    h.state.failInboxQueries = false;
+    const second = await sweepStaleAdmissionReceipts({ now: NOW + LEASE_MS + 60_000 });
+    expect(second.resent).toBe(1);
+    expect(sends.customer).toHaveLength(1);
+    expect(h.docs.get("order_notification_receipts/ord_stale_inbox_fail__customer_confirmed").sentAtMs).toEqual(
+      expect.any(Number)
+    );
   });
 
   it("parks a receipt that exhausted its retry budget and pages an operator", async () => {

@@ -338,4 +338,64 @@ describe("claimsManager staff chat participation revocation", () => {
     expect(savedDocs["chats/channel_branch_b"].participantIds).toContain(TARGET);
     expect(savedDocs["chats/dm_target_customer"].participantIds).toContain(TARGET);
   });
+
+  it.each(["branchId", "assignedStoreId"])(
+    "reassignment releases branch chats and topics for a legacy %s registry row",
+    async (legacyField) => {
+      savedDocs["admins/brand_1"] = { role: "brand_owner", branchIds: [], cityIds: [] };
+      savedDocs["users/brand_1"] = { role: "brand_owner", active: true };
+      savedDocs[`admins/${TARGET}`] = {
+        role: "branch_owner",
+        [legacyField]: "branch_a",
+        cityIds: [],
+      };
+      savedDocs[`users/${TARGET}`] = {
+        role: "branch_owner",
+        active: true,
+        [legacyField]: "branch_a",
+        cityIds: [],
+      };
+      seedChats();
+
+      const result = await setUserCustomClaims(
+        {
+          targetUid: TARGET,
+          role: "branch_staff",
+          branchIds: ["branch_b"],
+          cityIds: [],
+        },
+        BRAND_CALLER
+      );
+
+      expect(savedDocs["chats/channel_branch_a"].participantIds).not.toContain(TARGET);
+      expect(savedDocs["chats/channel_branch_b"].participantIds).toContain(TARGET);
+      expect(savedDocs["chats/dm_target_customer"].participantIds).toContain(TARGET);
+      expect(result.notificationCleanup?.releasedTopics).toEqual(
+        expect.arrayContaining(["branch_branch_a_orders", "branch_branch_a_tickets"])
+      );
+    }
+  );
+
+  it("treats an authoritative branchIds array as final over stale singular fields", async () => {
+    seedStaff("branch_staff", ["branch_a"]);
+    // A stale legacy field names branch_b, but the present array is authoritative.
+    savedDocs[`admins/${TARGET}`].branchId = "branch_b";
+    savedDocs[`users/${TARGET}`].branchId = "branch_b";
+    seedChats();
+
+    await setUserCustomClaims(
+      {
+        targetUid: TARGET,
+        role: "branch_staff",
+        branchIds: ["branch_a"],
+        cityIds: [],
+      },
+      BRAND_CALLER
+    );
+
+    // No scope change: branch_b must NOT be treated as a previous scope and
+    // stripped from the channel merely because the stale singular field names it.
+    expect(savedDocs["chats/channel_branch_b"].participantIds).toContain(TARGET);
+    expect(savedDocs["chats/channel_branch_a"].participantIds).toContain(TARGET);
+  });
 });

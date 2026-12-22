@@ -222,18 +222,26 @@ async function announceAdmittedOrder(
     await markAdmissionNoticeSent(orderId, "customer_confirmed", {
       deliveredVia: "inbox_only",
     });
-  } else if (await customerInboxHasNotice(customerId, orderId)) {
-    // The sender faulted AFTER persisting the row (so the report above says
-    // nothing was kept) but the row is real: releasing the lease would let a
-    // redelivery claim again and write a DUPLICATE. Keep the single row and
-    // mark the lease instead. The extra read runs only on the total-failure
-    // path, never on a healthy send.
-    await markAdmissionNoticeSent(orderId, "customer_confirmed", {
-      deliveredVia: "inbox_only",
-    });
   } else {
-    // Neither channel worked: give the claim back so a later retry can deliver.
-    await releaseAdmissionNotice(orderId, "customer_confirmed");
+    const inboxEvidence = await customerInboxHasNotice(customerId, orderId);
+    if (inboxEvidence === "found") {
+      // The sender faulted AFTER persisting the row (so the report above says
+      // nothing was kept) but the row is real: releasing the lease would let a
+      // redelivery claim again and write a DUPLICATE. Keep the single row and
+      // mark the lease instead. The extra read runs only on the total-failure
+      // path, never on a healthy send.
+      await markAdmissionNoticeSent(orderId, "customer_confirmed", {
+        deliveredVia: "inbox_only",
+      });
+    } else if (inboxEvidence === "missing") {
+      // Proven absent: neither channel worked, give the claim back so a later
+      // retry can deliver.
+      await releaseAdmissionNotice(orderId, "customer_confirmed");
+    }
+    // "unknown": the inbox lookup itself failed, so we can neither prove the
+    // notice was persisted (mark sent -> it could be lost forever) nor prove
+    // it was not (release -> a redelivery could write a duplicate row). Leave
+    // the claimed lease intact; the stale-lease sweep retries after expiry.
   }
 }
 
@@ -795,10 +803,21 @@ export interface StaleAdmissionSweepResult {
 }
 
 /** Result of the pre-retry inbox check for a customer confirmation. */
+export type CustomerInboxNoticeEvidence = "found" | "missing" | "unknown";
+
+/**
+ * Tri-state evidence for the customer confirmation inbox row.
+ *
+ * A read fault is NOT proof the row exists and NOT proof it is absent: the
+ * old boolean returned `true` on failure, which callers treated as "already
+ * persisted" and stamped the admission receipt sent — silently losing the
+ * confirmation forever when the lookup was the only thing broken. `unknown`
+ * lets each caller keep the lease intact for the sweep instead.
+ */
 async function customerInboxHasNotice(
   customerId: string,
   orderId: string
-): Promise<boolean> {
+): Promise<CustomerInboxNoticeEvidence> {
   try {
     const snap = await db
       .collection("users")
@@ -808,14 +827,15 @@ async function customerInboxHasNotice(
       .where("purpose", "==", "orderUpdates")
       .limit(1)
       .get();
-    return (snap?.docs?.length ?? 0) > 0;
+    return (snap?.docs?.length ?? 0) > 0 ? "found" : "missing";
   } catch (err: any) {
-    // Unreadable evidence is not proof of absence: withhold the re-send.
+    // Unreadable evidence is not proof of presence OR absence: leave the lease
+    // as-is so the stale-lease sweep can retry once the store is readable.
     console.warn(
       `[Admission Sweep] inbox evidence lookup failed for order ${orderId}:`,
       err?.message || err
     );
-    return true;
+    return "unknown";
   }
 }
 
@@ -979,9 +999,17 @@ export async function sweepStaleAdmissionReceipts(
         result.recovered++;
         continue;
       }
-      if (await customerInboxHasNotice(customerId, orderId)) {
+      const inboxEvidence = await customerInboxHasNotice(customerId, orderId);
+      if (inboxEvidence === "found") {
         await markAdmissionNoticeSent(orderId, kind, { recoveredFromInbox: true });
         result.recovered++;
+        continue;
+      }
+      if (inboxEvidence === "unknown") {
+        // Unreadable inbox evidence proves neither presence nor absence.
+        // Withhold the re-send AND do not stamp sent: the lease renewed above
+        // stays in place so the next sweep can retry once the store recovers.
+        result.failed++;
         continue;
       }
 
@@ -1038,6 +1066,59 @@ export async function sweepStaleAdmissionReceipts(
 }
 
 /**
+ * Delivery-mirror transitions are ordered (rider_assigned -> at_pickup). The
+ * legacy single-string `orderNotificationMirror` marker only remembered the
+ * LATEST transition, so an out-of-order/redelivered older event re-sent its
+ * push and regressed the marker. Dedupe now lives in a bounded per-transition
+ * key set on the order; the legacy string marker is migrated compatibly (it
+ * is treated as delivered, and a legacy "at_pickup" also covers the earlier
+ * rider_assigned stage because the stages are strictly ordered).
+ */
+const ORDER_MIRROR_KEYS_FIELD = "orderNotificationMirrorKeys";
+const ORDER_MIRROR_MAX_KEYS = 16;
+const ORDER_MIRROR_RANK: Record<string, number> = {
+  rider_assigned: 1,
+  at_pickup: 2,
+};
+
+function mirrorRank(key: string): number {
+  return ORDER_MIRROR_RANK[key] ?? -1;
+}
+
+function deliveredMirrorKeysOf(order: any): Set<string> {
+  const keys = new Set<string>();
+  const stored = order?.[ORDER_MIRROR_KEYS_FIELD];
+  if (Array.isArray(stored)) {
+    for (const entry of stored) {
+      if (typeof entry === "string" && entry) keys.add(entry.trim().toLowerCase());
+    }
+  } else if (stored && typeof stored === "object") {
+    // Tolerate a map-shaped marker if any writer/test stored one.
+    for (const [key, value] of Object.entries(stored)) {
+      if (key && value !== false && value != null) keys.add(key.trim().toLowerCase());
+    }
+  }
+  const legacy = String(order?.orderNotificationMirror ?? "").trim().toLowerCase();
+  if (legacy) {
+    keys.add(legacy);
+    // Migration: the old single string only recorded the latest transition.
+    // Since rider_assigned precedes at_pickup, a legacy at_pickup marker means
+    // the older rider update was already superseded and must not re-fire.
+    if (legacy === "at_pickup") keys.add("rider_assigned");
+  }
+  return keys;
+}
+
+function nextMirrorMarker(currentMarker: string, delivered: Set<string>, latest: string): string {
+  let marker = currentMarker || "";
+  for (const key of delivered) {
+    if (!marker || mirrorRank(key) > mirrorRank(marker)) marker = key;
+  }
+  if (!marker || mirrorRank(latest) >= mirrorRank(marker)) marker = latest;
+  return marker;
+}
+
+/**
  * A8-8 (preprod audit c11) — customer copy for DELIVERY-MIRROR transitions.
  *
  * `handleOrderStatusChanged` returns unless `status.code` changed, which is
@@ -1086,20 +1167,29 @@ export async function handleOrderDeliveryMirrorChange(
         : null;
   if (!kind) return;
 
-  // Dedupe: one push per transition, recorded on the order. The marker is read
-  // from the CURRENT document (a redelivered event carries a stale `after`
-  // snapshot from before the first send), so the guard survives replays.
-  let marker = String(after?.orderNotificationMirror ?? "");
-  if (marker !== afterMirror) {
-    try {
-      const current = await db.collection("orders").doc(orderId).get();
-      marker = String(current?.data?.()?.orderNotificationMirror ?? marker);
-    } catch {
-      // A read fault falls back to the event payload; the send is still
-      // self-guarded, and a duplicate copy is better than a silent miss.
+  // Dedupe: one push per transition, recorded on the order as a set of
+  // delivered keys (never just the latest string). Read the CURRENT document
+  // because a redelivered event carries a stale `after` snapshot from before
+  // the first send. Fall back to the event payload on a read fault.
+  let currentOrder: any = null;
+  try {
+    const current = await db.collection("orders").doc(orderId).get();
+    if (current?.exists !== false && typeof current?.data === "function") {
+      currentOrder = current.data() ?? null;
     }
+  } catch {
+    // Read fault falls through to the event payload; a duplicate copy is
+    // better than a silent miss, but already-recorded transitions stay skippable
+    // whenever the payload itself carries the keys.
   }
-  if (marker === afterMirror) return;
+  if (!currentOrder) currentOrder = after;
+  const deliveredKeys = deliveredMirrorKeysOf(currentOrder);
+  for (const key of deliveredMirrorKeysOf(after)) deliveredKeys.add(key);
+  const currentMarker = String(currentOrder?.orderNotificationMirror ?? "").trim().toLowerCase();
+  // Already sent, or superseded by a later transition that already fired:
+  // an out-of-order older event must neither re-send nor regress the marker.
+  if (deliveredKeys.has(afterMirror)) return;
+  if (mirrorRank(afterMirror) >= 0 && mirrorRank(currentMarker) > mirrorRank(afterMirror)) return;
 
   const customerId = after?.customerId || after?.userId || after?.customer?.id;
   // Same gate as every other customer send in this module: the walk-in/guest
@@ -1158,9 +1248,13 @@ export async function handleOrderDeliveryMirrorChange(
       }).catch(() => undefined);
       return;
     }
+    deliveredKeys.add(afterMirror);
+    const boundedKeys = [...deliveredKeys].slice(-ORDER_MIRROR_MAX_KEYS);
+    const nextMarker = nextMirrorMarker(currentMarker, deliveredKeys, afterMirror);
     await db.collection("orders").doc(orderId).set(
       {
-        orderNotificationMirror: afterMirror,
+        orderNotificationMirror: nextMarker,
+        [ORDER_MIRROR_KEYS_FIELD]: boundedKeys,
         orderNotificationMirrorAt: FieldValue.serverTimestamp(),
       },
       { merge: true }

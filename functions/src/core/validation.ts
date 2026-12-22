@@ -1,6 +1,29 @@
 import { Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { isAbsoluteHttpsUrl } from "../modules/tickets/evidenceUrls";
+import {
+  MAX_FIRESTORE_DOC_ID_LENGTH,
+  firestoreDocIdSchema,
+  firebaseTokenDocIdSchema,
+  makeFirestoreDocIdSchema,
+  makeFirebaseTokenDocIdSchema,
+  makeSingleSegmentDocIdSchema,
+  isValidFirestoreDocId,
+  isValidFirebaseTokenDocId,
+  isReservedFirestoreDocId,
+} from "./docIds";
+
+export {
+  MAX_FIRESTORE_DOC_ID_LENGTH,
+  firestoreDocIdSchema,
+  firebaseTokenDocIdSchema,
+  makeFirestoreDocIdSchema,
+  makeFirebaseTokenDocIdSchema,
+  makeSingleSegmentDocIdSchema,
+  isValidFirestoreDocId,
+  isValidFirebaseTokenDocId,
+  isReservedFirestoreDocId,
+} from "./docIds";
 
 /**
  * Request validation for money- and dispatch-critical routes.
@@ -93,8 +116,8 @@ export function normalizeOrderType(input: {
 export const createPaymentOrderSchema = z
   .object({
     items: z.array(pricingLineItemSchema).min(1).max(100),
-    branchId: z.string().min(1).optional(),
-    storeId: z.string().min(1).optional(),
+    branchId: firestoreDocIdSchema.optional(),
+    storeId: firestoreDocIdSchema.optional(),
     orderType: canonicalOrderType.optional(),
     fulfillment: fulfillmentAlias.optional(),
     deliveryFee: optionalNonNegative,
@@ -111,7 +134,7 @@ export const createPaymentOrderSchema = z
     // REQUIRED (PAYMENTS_CONTRACT_SPEC §1): the server verifies the internal
     // orders/{orderId} doc exists AND is unpaid AND owned by the caller
     // BEFORE minting a payable gateway order. No internal id, no checkout.
-    orderId: nonEmptyString,
+    orderId: firestoreDocIdSchema,
     idempotencyKey: z.string().min(8).max(128).optional(),
   })
   .refine((d) => d.branchId || d.storeId, {
@@ -128,9 +151,9 @@ export const createPaymentOrderSchema = z
 // accepted and ignored — old clients always sent it.
 export const verifyPaymentSchema = z
   .object({
-    orderId: nonEmptyString,
-    razorpayOrderId: nonEmptyString,
-    razorpayPaymentId: nonEmptyString,
+    orderId: firestoreDocIdSchema,
+    razorpayOrderId: firestoreDocIdSchema,
+    razorpayPaymentId: firestoreDocIdSchema,
     // Empty is ALLOWED through validation on purpose: a missing/blank
     // signature is an auth failure, not a malformed body, and must answer
     // 401 INVALID_SIGNATURE from the HMAC layer (verifyRazorpaySignature
@@ -140,8 +163,8 @@ export const verifyPaymentSchema = z
   })
   .or(
     z.object({
-      paymentId: nonEmptyString,
-      orderId: nonEmptyString,
+      paymentId: firestoreDocIdSchema,
+      orderId: firestoreDocIdSchema,
       signature: z.string(),
       method: z.string().max(32).optional(),
     })
@@ -157,8 +180,8 @@ export const refundRequestIdSchema = z
   );
 
 export const refundSchema = z.object({
-  orderId: nonEmptyString,
-  razorpayPaymentId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
+  razorpayPaymentId: firestoreDocIdSchema,
   amountRupees: z.number().finite().positive().max(100000).optional(),
   reason: z.string().max(2000).optional(),
   refundRequestId: refundRequestIdSchema.optional(),
@@ -167,7 +190,7 @@ export const refundSchema = z.object({
 // Loop 7/120: refund-request disposition (reject path). Reason is REQUIRED —
 // a rejection without a recorded reason is a silent decision.
 export const disposeRefundSchema = z.object({
-  refundId: nonEmptyString,
+  refundId: firestoreDocIdSchema,
   reason: nonEmptyString,
 });
 
@@ -179,13 +202,13 @@ export const disposeRefundSchema = z.object({
  * request cannot pull an unbounded ledger into memory.
  */
 export const listRefundsSchema = z.object({
-  branchId: nonEmptyString.max(128).optional(),
+  branchId: firestoreDocIdSchema.optional(),
   status: z.enum(["PENDING", "COMPLETED", "FAILED", "REJECTED", "WITHDRAWN"]).optional(),
-  // Server-side paging: the cursor is a Firestore document id (never a path).
-  cursor: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid cursor")
-    .optional(),
+  // Server-side paging: the cursor is the last scanned refund document id.
+  // Refund ids are order-derived (`refund_cancel_<orderId>`) and may exceed
+  // 128 chars even though they are one safe document segment; match the
+  // service's 512-char cursor contract without permitting path separators.
+  cursor: makeSingleSegmentDocIdSchema({ min: 1, max: 512 }).optional(),
   statuses: z
     .array(z.enum(["PENDING", "COMPLETED", "FAILED", "REJECTED", "WITHDRAWN"]))
     .max(6)
@@ -209,7 +232,7 @@ const optionalOutstandingState = z.number().int().nonnegative().optional();
  */
 export const markCounterReturnSchema = z
   .object({
-    refundId: nonEmptyString,
+    refundId: firestoreDocIdSchema,
     returnedPaise: z.number().int().positive(),
     /** HOW the money went back, at the customer's choice. Part of the replay identity. */
     method: z.enum(["upi", "cash"]),
@@ -243,14 +266,8 @@ export const markCounterReturnSchema = z
  */
 export const recordCashReturnSchema = z
   .object({
-    refundId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .regex(/^[A-Za-z0-9_-]+$/, "refundId may contain only letters, digits, hyphens and underscores")
-      .optional(),
-    orderId: z.string().trim().min(1).max(128),
+    refundId: firestoreDocIdSchema.optional(),
+    orderId: firestoreDocIdSchema,
     returnedPaise: z.number().int().positive(),
     /** Short bounded staff reason recorded on the refund row and audit metadata. */
     reason: z.string().trim().min(1).max(64),
@@ -274,13 +291,13 @@ export const recordCashReturnSchema = z
 // Loop 25/120: discrepancy resolution. Resolution label + optional note are
 // recorded server-side; unresolved rows are the ops review queue.
 export const resolveDiscrepancySchema = z.object({
-  discrepancyId: nonEmptyString,
+  discrepancyId: firestoreDocIdSchema,
   resolution: nonEmptyString,
   note: z.string().max(500).optional(),
 });
 
 export const pushOrderSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
 });
 
 /**
@@ -290,7 +307,7 @@ export const pushOrderSchema = z.object({
  * (it is not — allow exactly one deliberate push).
  */
 export const resolveKotAmbiguitySchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   resolution: z.enum(["printed", "retry"]),
   /**
    * OPTIONAL client decision token. The UI may generate one per staff decision
@@ -302,12 +319,12 @@ export const resolveKotAmbiguitySchema = z.object({
 });
 
 export const syncMenuSchema = z.object({
-  branchId: nonEmptyString,
+  branchId: firestoreDocIdSchema,
 });
 
 export const pushStockSchema = z.object({
-  branchId: nonEmptyString,
-  itemId: nonEmptyString,
+  branchId: firestoreDocIdSchema,
+  itemId: firestoreDocIdSchema,
   inStock: z.boolean(),
 });
 
@@ -321,12 +338,10 @@ export const pushStockSchema = z.object({
  * rendered verbatim to staff and would otherwise be an unbounded client string
  * in a document every device at the outlet reads.
  */
-const posSyncIdentifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-
 export const reportPosSyncDivergenceSchema = z.object({
-  branchId: posSyncIdentifier,
-  itemId: posSyncIdentifier,
-  productId: posSyncIdentifier.optional(),
+  branchId: firestoreDocIdSchema,
+  itemId: firestoreDocIdSchema,
+  productId: firestoreDocIdSchema.optional(),
   wantInStock: z.boolean(),
   lastError: z.string().max(300).optional(),
   // Epoch ms of the failed attempt. Present only for a FAILED RETRY: `attempts`
@@ -335,8 +350,8 @@ export const reportPosSyncDivergenceSchema = z.object({
 });
 
 export const resolvePosSyncDivergenceSchema = z.object({
-  branchId: posSyncIdentifier,
-  itemId: posSyncIdentifier,
+  branchId: firestoreDocIdSchema,
+  itemId: firestoreDocIdSchema,
   // CAS guards (#16, both optional/back-compatible): clear only the exact
   // divergence generation/want the caller resolved against.
   wantInStock: z.boolean().optional(),
@@ -348,16 +363,16 @@ export const resolvePosSyncDivergenceSchema = z.object({
 // rejects unknown ids with the valid catalog in the error message.
 export const petpoojaTestRunnerSchema = z.object({
   scenarioId: z.string().min(1),
-  branchId: z.string().optional(),
+  branchId: firestoreDocIdSchema.optional(),
 });
 
 export const porterBookSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
 });
 
 export const porterCancelSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
 });
 
@@ -388,7 +403,7 @@ export const dispatchQuoteSchema = z.object({
   dropLng: longitude,
   customerName: z.string().max(120).optional(),
   customerPhone: z.string().max(32).optional(),
-  orderId: z.string().max(64).optional(),
+  orderId: firestoreDocIdSchema.optional(),
 });
 
 // POST /checkout/fees (owner decision 2026-10-31, R5). DROP pin only: the
@@ -417,7 +432,7 @@ export const checkoutFeesSchema = z
   });
 
 export const dispatchBookSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
   // Staff-confirmed fare from the quote card. REQUIRED here so the HTTP
   // boundary can never book a fare nobody saw; the DR7 delta check compares it
@@ -428,7 +443,7 @@ export const dispatchBookSchema = z.object({
 });
 
 export const dispatchRebookSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
   quotedFare: z.number().finite().min(0).max(100000).optional(),
   confirmFare: z.boolean().optional(),
@@ -436,14 +451,14 @@ export const dispatchRebookSchema = z.object({
 });
 
 export const dispatchPorterManualSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   porterOrderId: z.string().min(1).max(64),
   trackingUrl: z.string().max(512).optional(),
   staffName: z.string().max(128).optional(),
 });
 
 export const dispatchCancelSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
 });
 
@@ -452,12 +467,14 @@ export const dispatchCancelSchema = z.object({
  * own dashboard (P1-D). The optional note is the staff member's reference.
  */
 export const dispatchCancelConfirmSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   staffName: z.string().max(128).optional(),
   note: z.string().max(300).optional(),
 });
 
-const deliveryOrderId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid order ID");
+// Delivery OTP endpoints deliberately reject padded ids (the original regex
+// had no trim); keep that exact boundary while sharing charset/reserved rules.
+const deliveryOrderId = makeFirestoreDocIdSchema({ trim: false });
 
 export const deliveryOtpSchema = z.object({ orderId: deliveryOrderId }).strict();
 
@@ -468,7 +485,7 @@ export const verifyDeliveryOtpSchema = z.object({
 });
 
 export const manualDispatchSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   riderName: z.string().min(1).max(120),
   riderPhone: z.string().min(1).max(32),
   staffName: z.string().max(128).optional(),
@@ -480,7 +497,7 @@ export const manualDispatchSchema = z.object({
 // deliberately no customerId/uid field to spoof.
 export const customerCancelSchema = z
   .object({
-    orderId: nonEmptyString,
+    orderId: firestoreDocIdSchema,
     /** Optional free-text reason recorded on the order's audit trail. */
     reason: z.string().trim().min(1).max(500).optional(),
   })
@@ -512,15 +529,7 @@ export const MAX_RATING_COMMENT_LENGTH = 1000;
 
 export const orderRatingSchema = z
   .object({
-    orderId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(MAX_ORDER_ID_LENGTH)
-      .regex(
-        ORDER_ID_PATTERN,
-        "orderId may contain only letters, digits, hyphens and underscores"
-      ),
+    orderId: firestoreDocIdSchema,
     stars: z.number().int().min(1).max(5),
     tags: z.array(orderRatingTagSchema).max(5).optional(),
     comment: z.string().trim().max(MAX_RATING_COMMENT_LENGTH).optional(),
@@ -528,7 +537,7 @@ export const orderRatingSchema = z
   .strict();
 
 export const orderBumpSchema = z.object({
-  orderId: nonEmptyString,
+  orderId: firestoreDocIdSchema,
   status: z.enum([
     "pending",
     "accepted",
@@ -560,7 +569,7 @@ export const orderBumpSchema = z.object({
 });
 
 export const adjustCoinsSchema = z.object({
-  customerId: nonEmptyString,
+  customerId: firestoreDocIdSchema,
   delta: z.number().int().min(-5000).max(5000).refine((n) => n !== 0, {
     message: "delta cannot be zero",
   }),
@@ -569,7 +578,7 @@ export const adjustCoinsSchema = z.object({
   // One of these is required by adjustCustomerCoins; the header is the
   // transport form, requestId the explicit body form.
   requestId: z.string().trim().min(1).max(128).optional(),
-  orderId: z.string().trim().min(1).max(128).optional(),
+  orderId: firestoreDocIdSchema.optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -634,11 +643,11 @@ const idempotencyKeySchema = z
   .optional();
 
 export const createTicketSchema = z.object({
-  customerId: z.string().min(1).max(128).optional(),
+  customerId: firestoreDocIdSchema.optional(),
   customerName: z.string().trim().min(1).max(120),
   customerPhone: z.string().trim().max(20).optional(),
-  orderId: z.string().min(1).max(128).optional(),
-  branchId: z.string().min(1).max(128),
+  orderId: firestoreDocIdSchema.optional(),
+  branchId: firestoreDocIdSchema,
   category: ticketCategorySchema,
   priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
   subject: z.string().trim().min(4).max(120),
@@ -649,8 +658,8 @@ export const createTicketSchema = z.object({
 });
 
 export const ticketMessageSchema = z.object({
-  ticketId: nonEmptyString,
-  senderId: z.string().min(1).max(128).optional(),
+  ticketId: makeSingleSegmentDocIdSchema({ trim: false }),
+  senderId: makeSingleSegmentDocIdSchema({ trim: false, max: 128 }).optional(),
   senderName: z.string().trim().min(1).max(120).optional(),
   text: z.string().trim().min(1).max(2000),
   // "internal" is a staff-only note: the NOTE TEXT is stored in
@@ -673,13 +682,13 @@ export const ticketMessageSchema = z.object({
 export const supportFeedbackSchema = z.object({
   rating: z.number().int().min(1).max(5),
   comment: z.string().trim().max(2000).optional(),
-  orderId: z.string().trim().min(1).max(128).optional(),
+  orderId: firestoreDocIdSchema.optional(),
   // Optional retry key: same key -> the SAME support_feedback document.
   idempotencyKey: idempotencyKeySchema,
 });
 
 export const resolveTicketSchema = z.object({
-  ticketId: nonEmptyString,
+  ticketId: makeSingleSegmentDocIdSchema({ trim: false }),
   resolvedBy: z.string().min(1).max(128).optional(),
   resolvedByName: z.string().trim().min(1).max(120).optional(),
   action: z.enum(["full_refund", "partial_refund", "discount_coupon", "loyalty_credit", "explanation"]),
@@ -689,7 +698,7 @@ export const resolveTicketSchema = z.object({
 });
 
 export const escalateTicketSchema = z.object({
-  ticketId: nonEmptyString,
+  ticketId: makeSingleSegmentDocIdSchema({ trim: false }),
   targetTier: z.enum(["brand_support", "developer_team"]),
   reason: z.string().trim().min(3).max(1000),
   escalatedBy: z.string().min(1).max(128).optional(),
@@ -697,7 +706,7 @@ export const escalateTicketSchema = z.object({
 });
 
 export const resolveNoteSchema = z.object({
-  ticketId: nonEmptyString,
+  ticketId: makeSingleSegmentDocIdSchema({ trim: false }),
   resolution: z.string().trim().min(1).max(2000),
 });
 
@@ -705,7 +714,7 @@ export const resolveNoteSchema = z.object({
 // unread inbox; explicit ids mark only those (capped at 200, service-side).
 export const markReadSchema = z
   .object({
-    notificationIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+    notificationIds: z.array(firestoreDocIdSchema).max(200).optional(),
   })
   .strict();
 
@@ -719,7 +728,15 @@ export const notificationInstallationIdSchema = z
   .string()
   .min(8, "installationId must be at least 8 characters")
   .max(128)
-  .regex(/^[A-Za-z0-9._:-]+$/, "installationId contains unsupported characters");
+  .regex(/^[A-Za-z0-9._:-]+$/, "installationId contains unsupported characters")
+  .refine(
+    (value) =>
+      value !== "." &&
+      value !== ".." &&
+      !value.includes("/") &&
+      !isReservedFirestoreDocId(value),
+    "installationId is not a valid document id"
+  );
 
 export const notificationPrefsSchema = z
   .object({
@@ -760,7 +777,7 @@ export const dispatchNotificationDataSchema = z
 export const dispatchNotificationSchema = z
   .object({
     topic: z.string().min(1).max(128).optional(),
-    token: z.string().min(1).max(256).optional(),
+    token: makeFirebaseTokenDocIdSchema({ min: 1, max: 500 }).optional(),
     title: z.string().min(1).max(120),
     body: z.string().min(1).max(500),
     data: dispatchNotificationDataSchema.optional(),
@@ -774,7 +791,7 @@ export const dispatchNotificationSchema = z
 // Notification token registration (uid is never accepted from the body).
 export const registerTokenSchema = z
   .object({
-    token: z.string().min(10).max(500),
+    token: makeFirebaseTokenDocIdSchema({ min: 10, max: 500 }),
     platform: z.enum(["ios", "android", "web"]).optional(),
     appVersion: z.string().max(64).optional(),
     installationId: notificationInstallationIdSchema.optional(),
@@ -784,23 +801,23 @@ export const registerTokenSchema = z
 // Token unregistration
 export const unregisterTokenSchema = z
   .object({
-    token: z.string().min(10).max(500),
+    token: makeFirebaseTokenDocIdSchema({ min: 10, max: 500 }),
   })
   .strict();
 
 // Topic subscription/unsubscription
 export const topicSubscriptionSchema = z
   .object({
-    token: z.string().min(10).max(500),
+    token: makeFirebaseTokenDocIdSchema({ min: 10, max: 500 }),
     topics: z.array(z.string().min(1).max(128)).min(1).max(50),
   })
   .strict();
 
 // Auth: set custom claims
 export const setClaimsSchema = z.object({
-  targetUid: z.string().min(1).max(128),
+  targetUid: firestoreDocIdSchema,
   role: z.enum(["brand_owner", "developer", "support", "regional_manager", "branch_owner", "branch_staff"]),
-  branchIds: z.array(z.string().min(1).max(128)).max(50).optional(),
+  branchIds: z.array(firestoreDocIdSchema).max(50).optional(),
   // SEC-03: without this the route's parsed body stripped cityIds and every
   // role edit silently wiped a regional manager's/support user's city grants.
   cityIds: z.array(z.string().min(1).max(128)).max(50).optional(),
@@ -808,14 +825,14 @@ export const setClaimsSchema = z.object({
 
 // Auth: assign/revoke role
 export const assignRoleSchema = z.object({
-  targetUid: z.string().min(1).max(128),
+  targetUid: firestoreDocIdSchema,
   role: z.enum(["support", "regional_manager", "branch_owner", "branch_staff"]),
-  branchIds: z.array(z.string().min(1).max(128)).max(50).optional(),
+  branchIds: z.array(firestoreDocIdSchema).max(50).optional(),
   cityIds: z.array(z.string().min(1).max(128)).max(50).optional(),
 });
 
 export const revokeRoleSchema = z.object({
-  targetUid: z.string().min(1).max(128),
+  targetUid: firestoreDocIdSchema,
 });
 
 // Auth: migrate guest. FIX2 (C1): this route schema previously kept only
@@ -831,7 +848,7 @@ export { MigrateGuestSchema as migrateGuestSchema } from "../modules/auth/guestM
 // Auth: verify bonus eligibility
 export const verifyBonusSchema = z.object({
   phone: z.string().min(6).max(20),
-  uid: z.string().min(1).max(128).optional(),
+  uid: firestoreDocIdSchema.optional(),
 });
 
 // Auth: delete account
@@ -844,7 +861,7 @@ export const deleteAccountSchema = z.object({
 // defended later; free-text reason is optional and capped.
 export const auditLegalHoldSchema = z
   .object({
-    auditLogId: nonEmptyString.max(200),
+    auditLogId: firestoreDocIdSchema,
     hold: z.boolean(),
     caseId: z.string().trim().min(3).max(120),
     reason: z.string().trim().max(500).optional(),
@@ -854,19 +871,19 @@ export const auditLegalHoldSchema = z
 // Franchise settlement (owner decision 2026-11-20). Months are `YYYY-MM`; the
 // service re-proves every key, so these schemas only reject shapeless bodies.
 export const settlementGenerateSchema = z.object({
-  branchId: nonEmptyString.max(128),
+  branchId: firestoreDocIdSchema,
   monthKey: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
 });
 
 export const settlementListSchema = z.object({
   monthKey: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
-  branchId: nonEmptyString.max(128).optional(),
+  branchId: firestoreDocIdSchema.optional(),
   allVersions: z.boolean().optional(),
 });
 
 export const settlementCsvSchema = z.object({
   monthKey: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
-  branchId: nonEmptyString.max(128).optional(),
+  branchId: firestoreDocIdSchema.optional(),
 });
 
 // "Mark as paid" records evidence only — it moves no money. The reference is
@@ -888,7 +905,7 @@ export const settlementCsvSchema = z.object({
 const settlementPaise = z.number().int().min(-100_000_000).max(100_000_000);
 
 export const settlementMarkPaidSchema = z.object({
-  statementId: nonEmptyString.max(200),
+  statementId: firestoreDocIdSchema,
   reference: nonEmptyString.max(120),
   paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   note: z.string().max(500).optional(),
@@ -896,7 +913,7 @@ export const settlementMarkPaidSchema = z.object({
 });
 
 export const settlementPayoutSchema = z.object({
-  statementId: nonEmptyString.max(200),
+  statementId: firestoreDocIdSchema,
 });
 
 // W34-R6-F3: brand-only release of a duplicate-payment-reference hold. The
@@ -904,7 +921,7 @@ export const settlementPayoutSchema = z.object({
 // transaction; this schema only rejects a shapeless body. `confirm` must be
 // literally true: a missing/false flag is a refusal, never an implicit yes.
 export const settlementResolveReferenceConflictSchema = z.object({
-  payoutId: nonEmptyString.max(200),
+  payoutId: firestoreDocIdSchema,
   reason: z.string().trim().min(3).max(500),
   confirm: z.literal(true),
 });
@@ -912,7 +929,7 @@ export const settlementResolveReferenceConflictSchema = z.object({
 // Franchise lead intake: customerId MUST equal the caller UID (rules bind it
 // too) — kills victim-id stamping at both layers (M14 follow-up).
 export const franchiseLeadSchema = z.object({
-  customerId: nonEmptyString,
+  customerId: firestoreDocIdSchema,
   name: z.string().trim().min(1).max(120),
   phone: z.string().trim().min(6).max(20),
   city: z.string().trim().min(1).max(120),
@@ -927,7 +944,7 @@ export const franchiseLeadSchema = z.object({
 // dumping ground in `stores/*`.
 export const storeOperatingStatusSchema = z
   .object({
-    branchId: z.string().trim().min(1).max(128),
+    branchId: firestoreDocIdSchema,
     status: z.enum(["open", "closed"]),
     reason: z.string().trim().min(1).max(500).optional(),
   })

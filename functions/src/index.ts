@@ -32,6 +32,7 @@ import {
 import { guardPetpoojaReplay } from "./core/petpoojaReplayGuard";
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
+import { isValidFirebaseTokenDocId, isValidFirestoreDocId } from "./core/docIds";
 import {
   GLOBAL_RATE_LIMIT_TX_MAX_ATTEMPTS,
   GLOBAL_RATE_LIMIT_WINDOW_MS,
@@ -232,6 +233,7 @@ import { dispatchFCM, dispatchFCMWithReport } from "./modules/notifications/fcm.
 import { sweepStaleAdmissionReceipts } from "./modules/notifications/triggers";
 import { unregisterDeviceToken } from "./modules/notifications/unregisterToken";
 import {
+  areHttpDispatchDataKeysAllowed,
   authorizeHttpTopicPublish,
   filterReleasableTopics,
   filterSubscribableTopics,
@@ -733,6 +735,65 @@ const couponAvailableLimiter = rateLimit({
   keyGenerator: (req: Request) => `coupons-available:${rateLimitClientKey(req)}`,
   validate: { forwardedHeader: false },
 });
+
+/**
+ * Route-specific budgets for privileged/expensive HTTP routes: 20 per 15 min
+ * per caller identity (`uid:<uid>` when authenticated, else rightmost-XFF IP),
+ * on top of the app-wide general budget. Each limiter has its own in-memory
+ * store AND includes the normalized path in the key, so routes never share a
+ * counter. Standard `RATE_LIMITED` 429 body, matching the quote/OTP lanes.
+ */
+function routeRateLimiter(
+  name: string,
+  message = "Too many requests for this action, please try again later"
+) {
+  return rateLimit({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    max: ROUTE_RATE_LIMIT_MAX,
+    message: { error: message, code: "RATE_LIMITED" },
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req: Request) =>
+      `${name}:${normalizedPath(req.path)}:${rateLimitClientKey(req)}`,
+    validate: { forwardedHeader: false },
+  });
+}
+
+const ticketMessageLimiter = routeRateLimiter("tickets-message");
+const notificationsDispatchLimiter = routeRateLimiter("notifications-dispatch");
+const notificationsBroadcastLimiter = routeRateLimiter("notifications-broadcast");
+const staffInviteLimiter = routeRateLimiter("staff-invite");
+const authAssignRoleLimiter = routeRateLimiter("auth-assign-role");
+const authSetClaimsLimiter = routeRateLimiter("auth-set-claims");
+const couponListLimiter = routeRateLimiter("coupons-list", "Too many coupon requests, please try again later");
+const couponUsageLimiter = routeRateLimiter("coupons-usage", "Too many coupon requests, please try again later");
+
+/**
+ * Typed service refusals keep their authored 4xx/503 status; anything else
+ * stays the route's fail-closed 500 (opaque via respondRouteError).
+ */
+function preserveTypedServiceStatus(err: unknown, fallback: number): number {
+  const raw = (err as { statusCode?: unknown } | null)?.statusCode;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (raw >= 400 && raw < 500) return raw;
+    if (raw === 503) return raw;
+  }
+  return fallback;
+}
+
+/**
+ * Typed 400 refusals from the device-token seams keep their machine code
+ * without echoing raw service text. Invalid identity is not a token-shape
+ * failure, so it gets its own generic wording.
+ */
+function tokenRouteValidationBody(err: any): { error: string; code?: string } {
+  const code = typeof err?.code === "string" && err.code ? err.code : undefined;
+  const invalidUid = code === "REGISTER_INVALID_UID" || code === "UNREGISTER_INVALID_UID";
+  return {
+    error: invalidUid ? "Invalid account identity" : "valid token is required",
+    ...(code ? { code } : {}),
+  };
+}
 
 /**
  * Global second gate for the strict lanes. Runs AFTER the in-memory limiter
@@ -1336,8 +1397,20 @@ app.get(
 // Staff management: owner / brand roles only. Branch staff cannot create or
 // disable a brand-wide promotion.
 const COUPON_ADMIN_ROLES = ["brand_owner", "developer", "regional_manager"] as const;
-app.get("/coupons/list", requireAuth, requireRole([...COUPON_ADMIN_ROLES]), handleListCoupons);
-app.get("/coupons/usage", requireAuth, requireRole([...COUPON_ADMIN_ROLES]), handleCouponUsage);
+app.get(
+  "/coupons/list",
+  requireAuth,
+  couponListLimiter,
+  requireRole([...COUPON_ADMIN_ROLES]),
+  handleListCoupons
+);
+app.get(
+  "/coupons/usage",
+  requireAuth,
+  couponUsageLimiter,
+  requireRole([...COUPON_ADMIN_ROLES]),
+  handleCouponUsage
+);
 app.post(
   "/coupons/create",
   requireAuth,
@@ -1624,6 +1697,7 @@ app.post(
 app.post(
   "/staff/invite",
   requireAuth,
+  staffInviteLimiter,
   requireRole(["brand_owner", "developer"]),
   validateBody(InviteStaffSchema),
   async (req: AuthenticatedRequest, res) => {
@@ -1631,14 +1705,12 @@ app.post(
       const result = await inviteStaffMember(req.body, req.user);
       res.status(200).json(result);
     } catch (err: any) {
-      const status =
-        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 409
-          ? err.statusCode
-          : 500;
+      const status = preserveTypedServiceStatus(err, 500);
       respondRouteError(res, err, status, {
         scope: "staff/invite",
         message: "Failed to invite staff member",
         code: "STAFF_INVITE_FAILED",
+        extra: { ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}) },
       });
     }
   }
@@ -1651,6 +1723,7 @@ app.post(
 app.post(
   "/notifications/broadcast",
   requireAuth,
+  notificationsBroadcastLimiter,
   requireRole(["brand_owner", "developer"]),
   validateBody(BroadcastSchema),
   async (req: AuthenticatedRequest, res) => {
@@ -3405,6 +3478,15 @@ app.post(
       // Admin app is initialised once in core/firebase.
       const { db } = await import("./core/firebase");
 
+      const requestedOrderIdRaw =
+        typeof req.body.orderId === "string" && req.body.orderId.trim()
+          ? req.body.orderId.trim()
+          : null;
+      if (requestedOrderIdRaw && !isValidFirestoreDocId(requestedOrderIdRaw)) {
+        res.status(400).json({ error: "Invalid orderId", code: "INVALID_ORDER_ID" });
+        return;
+      }
+
       // IDEMPOTENCY (retry safety). A feedback POST that COMMITTED but whose
       // response was lost used to look identical to one that never arrived, so
       // the customer's retry wrote a second row. With a client key the document
@@ -3423,10 +3505,7 @@ app.post(
         return;
       }
 
-      const requestedOrderId =
-        typeof req.body.orderId === "string" && req.body.orderId.trim()
-          ? req.body.orderId.trim()
-          : null;
+      const requestedOrderId = requestedOrderIdRaw;
 
       const id = idempotencyKey
         ? deriveIdempotentDocId("fb", customerId, idempotencyKey)
@@ -3502,7 +3581,12 @@ app.post(
   }
 );
 
-app.post("/tickets/message", requireAuthWithStaffRegistryScope, validateBody(ticketMessageSchema), async (req: AuthenticatedRequest, res) => {
+app.post(
+  "/tickets/message",
+  ticketMessageLimiter,
+  requireAuthWithStaffRegistryScope,
+  validateBody(ticketMessageSchema),
+  async (req: AuthenticatedRequest, res) => {
   try {
     // Role is derived from auth claims ONLY. The old req.body.senderRole
     // fallback let any authed caller post as any role to any ticket
@@ -3634,6 +3718,7 @@ app.post(
 app.post(
   "/notifications/dispatch",
   requireAuth,
+  notificationsDispatchLimiter,
   requireRole([
     "brand_owner",
     "developer",
@@ -3695,6 +3780,12 @@ app.post(
 
       // Token path (§3): resolve the ledger owner, then apply the role matrix.
       // Every denial is the same generic body — no existence oracle.
+      // Same HTTP data-key allowlist as the topic path: direct token sends must
+      // not smuggle click_action/URL/unknown payload keys to a device.
+      if (!areHttpDispatchDataKeysAllowed(data)) {
+        res.status(403).json({ error: "Forbidden" });
+        return;
+      }
       const target = await resolveDispatchTarget(token as string);
       const decision = authorizeDispatch({
         caller: {
@@ -3757,7 +3848,13 @@ app.post("/notifications/registerToken", requireAuth, validateBody(registerToken
       appVersion?: string;
       installationId?: string;
     };
-    if (!token || typeof token !== "string" || token.length < 10 || token.length > 500) {
+    if (
+      !token ||
+      typeof token !== "string" ||
+      token.length < 10 ||
+      token.length > 500 ||
+      !isValidFirebaseTokenDocId(token)
+    ) {
       res.status(400).json({ error: "valid token is required" });
       return;
     }
@@ -3782,6 +3879,11 @@ app.post("/notifications/registerToken", requireAuth, validateBody(registerToken
     const http = httpResponseFor(result);
     res.status(http.status).json(http.body);
   } catch (err: any) {
+    if (err?.statusCode === 400) {
+      console.error("[registerToken] invalid registration request:", err?.message || err);
+      res.status(400).json(tokenRouteValidationBody(err));
+      return;
+    }
     // Fixed body: transaction retry-exhaustion / infra text must not leak to
     // the client; the detail is logged instead.
     console.error("[registerToken] registration failed:", err?.message || err);
@@ -3795,15 +3897,26 @@ app.post("/notifications/registerToken", requireAuth, validateBody(registerToken
 app.post("/notifications/unregisterToken", requireAuth, validateBody(unregisterTokenSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { token } = req.body as { token?: string };
-    if (!token || typeof token !== "string" || token.length < 10 || token.length > 500) {
+    if (
+      !token ||
+      typeof token !== "string" ||
+      token.length < 10 ||
+      token.length > 500 ||
+      !isValidFirebaseTokenDocId(token)
+    ) {
       res.status(400).json({ error: "valid token is required" });
       return;
     }
     const result = await unregisterDeviceToken({ token, uid: req.user?.uid });
     res.status(200).json(result);
   } catch (err: any) {
-    // Fixed body: the transaction's own text (token ids, path, Firestore
-    // verdict) must not leak to the client; the detail is logged instead.
+    // Typed validation refusals are caller errors (400 with their code); every
+    // other failure stays the fixed opaque 500 body (transaction text/path/
+    // Firestore verdict must not leak; detail is logged by respondInternalError).
+    if (err?.statusCode === 400) {
+      res.status(400).json(tokenRouteValidationBody(err));
+      return;
+    }
     respondInternalError(res, err, {
       scope: "notifications/unregisterToken",
       message: "Failed to unregister token",
@@ -3897,6 +4010,10 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
       res.status(400).json({ error: "token and non-empty topics[] are required" });
       return;
     }
+    if (!isValidFirebaseTokenDocId(token)) {
+      res.status(400).json({ error: "valid token is required", code: "INVALID_TOKEN" });
+      return;
+    }
     // The registry gate above already replaced req.user's role/branchIds/
     // isBrandAdmin for staff, so this is a PURE shape normalization of the
     // post-gate caller — no second, claim-authoritative registry lookup here.
@@ -3945,6 +4062,10 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
       res.status(400).json({ error: "token and non-empty topics[] are required" });
       return;
     }
+    if (!isValidFirebaseTokenDocId(token)) {
+      res.status(400).json({ error: "valid token is required", code: "INVALID_TOKEN" });
+      return;
+    }
     // Same post-gate caller as subscribe: registry scope only, never the
     // stale token's branchIds.
     const caller = topicCallerFromClaims(req.user);
@@ -3983,6 +4104,7 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
 app.post(
   "/auth/setClaims",
   requireAuth,
+  authSetClaimsLimiter,
   requireRole(["brand_owner", "developer"]),
   validateBody(setClaimsSchema),
   async (req: AuthenticatedRequest, res) => {
@@ -3994,12 +4116,10 @@ app.post(
     } catch (err: any) {
       // A refused regional scope (branches named for cities with no branches)
       // or an unverifiable branch lookup is a service-authored status, not a
-      // crash: answer the caller's status and keep the literal message so the
-      // brand can fix the request. Everything untyped stays the 500 surface.
-      const status =
-        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
-          ? err.statusCode
-          : 500;
+      // crash: answer the caller's typed 4xx/503 and keep the literal message
+      // so the brand can fix/retry the request. Everything untyped stays the
+      // opaque 500 surface.
+      const status = preserveTypedServiceStatus(err, 500);
       respondRouteError(res, err, status, {
         scope: "auth/setClaims",
         message: "Failed to set custom claims",
@@ -4013,6 +4133,7 @@ app.post(
 app.post(
   "/auth/assignRole",
   requireAuth,
+  authAssignRoleLimiter,
   // SEC-08: defence in depth. The service still asserts the caller's role
   // (assertCallerCanAssignRole) — this layer means a refactor of that check
   // cannot turn the route into an open privilege-escalation endpoint.
@@ -4174,15 +4295,10 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       // Deliberate refusals (target mismatch, contradictory body phone,
-      // missing/invalid guest proof) are typed 4xx. Pass them through so the
-      // client can act (re-auth / pick the right account) instead of retrying
-      // a 500; anything else stays a fail-closed 500.
-      const typed =
-        typeof err?.statusCode === "number" &&
-        err.statusCode >= 400 &&
-        err.statusCode < 500
-          ? err.statusCode
-          : 500;
+      // missing/invalid guest proof) are typed 4xx/503. Pass them through so the
+      // client can act (re-auth / pick the right account / retry) instead of
+      // retrying a 500; anything else stays a fail-closed 500.
+      const typed = preserveTypedServiceStatus(err, 500);
       respondRouteError(res, err, typed, {
         scope: "auth/migrateGuest",
         message: "Failed to migrate guest session",

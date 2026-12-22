@@ -76,21 +76,29 @@ describe("partner hosting CSP is least privilege", () => {
     const csp = header(hosting, "**", "Content-Security-Policy");
     expect(csp, "partner CSP").toBeTruthy();
     // Web App Check (ReCaptchaV3Provider) cannot mint a token otherwise:
-    // api.js from www.google.com, subresources from www.gstatic.com.
-    expect(csp).toContain("script-src 'self' https://www.google.com https://www.gstatic.com;");
+    // api.js from www.google.com, subresources from www.gstatic.com, and
+    // reCAPTCHA may serve the challenge loader/frame from recaptcha.google.com.
+    expect(csp).toContain(
+      "script-src 'self' https://www.google.com https://recaptcha.google.com https://www.gstatic.com https://apis.google.com;",
+    );
     expect(csp).not.toMatch(/script-src[^;]*razorpay/);
     expect(csp).not.toMatch(/script-src[^;]*(unsafe-inline|unsafe-eval)/);
   });
 
-  it("allows no payment frame; connect is Firebase plus reCAPTCHA only", () => {
+  it("allows no payment frame; frames are Firebase auth + reCAPTCHA and connect is Firebase plus reCAPTCHA only", () => {
     const csp = header(hosting, "**", "Content-Security-Policy")!;
     expect(csp).not.toMatch(/frame-src[^;]*razorpay/);
     expect(csp).not.toMatch(/connect-src[^;]*razorpay/);
-    expect(csp).toContain("frame-src 'self' https://www.google.com;");
+    // Web getAuth() starts via the authDomain iframe; the partner meta CSP
+    // already sponsors it, so the hosting header must not intersect it away.
+    expect(csp).toContain(
+      "frame-src 'self' https://www.google.com https://recaptcha.google.com https://*.firebaseapp.com;",
+    );
     // The partner console talks to Firebase only, plus reCAPTCHA token calls.
     expect(csp).toContain("connect-src 'self' https://*.googleapis.com");
     expect(csp).toContain("https://www.google.com;");
-    expect(csp).not.toContain("apis.google.com");
+    // Firebase Auth's iframe loader uses apis.google.com (in BOTH header and
+    // partner index.html meta); payment scripts remain excluded.
   });
 
   it("does not grant geolocation the console never uses", () => {

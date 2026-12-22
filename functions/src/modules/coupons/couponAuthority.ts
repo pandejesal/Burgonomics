@@ -2,6 +2,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
+import { isValidFirestoreDocId, isValidSingleSegmentDocId } from "../../core/docIds";
 import { COUPON_RESERVATION_TTL_MS } from "../payments/lifetimes";
 
 /**
@@ -206,21 +207,31 @@ export function isCouponRefusal(err: any): boolean {
 
 /** The document id for a code. Codes are case-insensitive; storage is upper. */
 export function normalizeCouponCode(raw: unknown): string {
-  return String(raw ?? "")
+  const normalized = String(raw ?? "")
     .trim()
     .toUpperCase()
     .replace(/\s+/g, "")
     .slice(0, 64);
+  // A code is normalized (upper, whitespace removed, max 64) and used as a
+  // Firestore document id: reject path separators, dot segments, reserved
+  // `__.*__` and control characters, while keeping legacy ids with punctuation
+  // (e.g. dots/colons) addressable as one segment.
+  if (!normalized || !isValidSingleSegmentDocId(normalized)) return "";
+  return normalized;
 }
 
 /**
  * A per-customer limit needs a real identity. The payments lane labels an
  * unauthenticated payer "guest", which is a sentinel, not a person — treating it
  * as one would give every guest in the country a shared quota.
+ *
+ * Anything that is not a valid single-segment Firestore document id is treated
+ * the same as absent (`guest`) and never written into a doc path.
  */
 export function normalizeCouponCustomer(raw: unknown): string | null {
   const value = String(raw ?? "").trim();
   if (!value || value === "guest") return null;
+  if (!isValidFirestoreDocId(value)) return null;
   return value;
 }
 
@@ -540,12 +551,24 @@ function liveUsageExcludingOwn(
 }
 
 export function couponStatsRef(code: string): any {
-  return db.collection(COUPON_STATS).doc(normalizeCouponCode(code));
+  const normalized = normalizeCouponCode(code);
+  if (!normalized) {
+    throw couponError("COUPON_INVALID", couponMessage("COUPON_INVALID"), 400);
+  }
+  return db.collection(COUPON_STATS).doc(normalized);
 }
 
 export function couponUsageRef(code: string, customerId: string): any {
-  const safe = String(customerId).replace(/[^A-Za-z0-9_-]/g, "_");
-  return db.collection(COUPON_CUSTOMER_USAGE).doc(`${normalizeCouponCode(code)}__${safe}`);
+  const normalized = normalizeCouponCode(code);
+  if (!normalized) {
+    throw couponError("COUPON_INVALID", couponMessage("COUPON_INVALID"), 400);
+  }
+  const customer = String(customerId ?? "").trim();
+  if (!isValidFirestoreDocId(customer)) {
+    throw couponError("CUSTOMER_REQUIRED", "A valid customer is required.", 400);
+  }
+  const safe = customer.replace(/[^A-Za-z0-9_-]/g, "_");
+  return db.collection(COUPON_CUSTOMER_USAGE).doc(`${normalized}__${safe}`);
 }
 
 /**

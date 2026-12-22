@@ -22,10 +22,13 @@ import {
  *      the customer's other gates (`order.whatsappOptIn`, `device_prefs`) still
  *      decide. Treating absence as a refusal would silently stop every send
  *      for every legacy account.
- *   3. An UNREADABLE row does not block either (`unreadable`): a datastore blip
- *      must not become a broadcast outage. It is reported in the caller's
- *      counters so the difference between "no decision" and "could not read"
- *      stays visible — never used to claim a consent that was not read.
+ *   3. An UNREADABLE row is NOT permission: for PROMOTIONAL sends
+ *      (offers/announcements/marketing) an unreadable decision must fail
+ *      CLOSED (`blocksPromotionalSend`), because consent to market cannot be
+ *      invented from a failed read. Transactional purposes keep availability
+ *      behaviour (`blocksSend`): a datastore blip must not become an order-
+ *      update outage, and the unreadable decision is still reported in the
+ *      caller's counters so "no decision" and "could not read" stay visible.
  *   4. A row is only evidence when it names the SAME purpose and carries a
  *      boolean decision. A malformed / cross-purpose row is `absent` (never a
  *      forged `false` from another purpose's doc, and never a forged `true`).
@@ -119,9 +122,20 @@ export function decisionFromConsentDoc(
   return data.granted ? "granted" : "withdrawn";
 }
 
-/** True only for the one decision that must block a send. */
+/** True only for the one decision that must block a transactional send. */
 export function blocksSend(decision: ConsentDecision): boolean {
   return decision === "withdrawn";
+}
+
+/**
+ * Promotional sends (offers / announcements / marketing) fail CLOSED: an
+ * explicit withdrawal OR an unreadable consent row blocks the send. A failed
+ * read cannot prove consent, and marketing without provable consent must not
+ * proceed. Absent still means "no recorded decision" (order/profile gates and
+ * documented defaults still decide).
+ */
+export function blocksPromotionalSend(decision: ConsentDecision): boolean {
+  return blocksSend(decision) || decision === "unreadable";
 }
 
 /**

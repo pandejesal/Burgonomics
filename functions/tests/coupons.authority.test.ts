@@ -106,7 +106,10 @@ import {
 } from "../src/modules/coupons/couponAuthority";
 import {
   createCoupon,
+  createCouponSchema,
+  issueCouponSchema,
   setCouponActive,
+  setCouponActiveSchema,
   type CreateCouponInput,
 } from "../src/modules/coupons/couponService";
 import {
@@ -1045,6 +1048,26 @@ describe("coupon management — a regional account cannot mint or hijack a globa
       setCouponActive({ code: "GLOBAL50", active: false }, { uid: REGIONAL.uid })
     ).rejects.toMatchObject({ code: "COUPON_FORBIDDEN", statusCode: 403 });
     expect(store.get("coupons/GLOBAL50").active).toBe(true);
+  });
+
+  it("route schemas normalize spaced coupon codes and reject path-unsafe ones", () => {
+    const base = { discountType: "percent" as const, value: 10 };
+    const parsed = createCouponSchema.safeParse({ ...base, code: "save 10" });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.code).toBe("SAVE10");
+    // Legacy single-segment punctuation stays addressable; path traversal/reserved ids do not.
+    expect(createCouponSchema.safeParse({ ...base, code: "SAVE.10" }).success).toBe(true);
+    for (const bad of ["SAVE/10", "..", "__X__", ""]) {
+      expect(createCouponSchema.safeParse({ ...base, code: bad }).success, bad).toBe(false);
+    }
+    const active = setCouponActiveSchema.safeParse({ code: "save 10", active: false });
+    expect(active.success && active.data.code).toBe("SAVE10");
+    const issued = issueCouponSchema.safeParse({
+      ...base,
+      code: "save 10",
+      customerId: "cust_a",
+    });
+    expect(issued.success && issued.data.code).toBe("SAVE10");
   });
 
   it("keeps the existing value caps and date validation for every role", async () => {

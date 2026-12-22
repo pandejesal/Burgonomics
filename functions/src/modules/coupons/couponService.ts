@@ -2,6 +2,7 @@ import { z } from "zod";
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
+import { firestoreDocIdSchema, isValidFirestoreDocId, makeSingleSegmentDocIdSchema } from "../../core/docIds";
 import {
   COUPONS,
   COUPON_REDEMPTIONS,
@@ -168,8 +169,36 @@ function resolveBranchScope(
   return { branchScope: clamped, droppedBranches };
 }
 
+// Route/body schemas parse the SAME normalized code the service addresses:
+// legacy form input like `"save 10"` becomes `"SAVE10"` instead of being
+// rejected raw before normalization, while path-unsafe values still fail.
+const couponCodeSchema = z.preprocess(
+  (raw) => normalizeCouponCode(raw),
+  makeSingleSegmentDocIdSchema({ min: 2, max: 64 })
+);
+const couponBranchScopeSchema = z
+  .union([z.literal("all"), z.array(firestoreDocIdSchema).max(50)])
+  .optional();
+const MAX_COUPON_BRANCH_SCOPE = 50;
+
+function assertValidBranchScopeInput(requested: "all" | string[] | undefined): void {
+  if (requested === undefined || requested === "all") return;
+  if (!Array.isArray(requested) || requested.length > MAX_COUPON_BRANCH_SCOPE) {
+    throw serviceError(
+      "COUPON_INVALID",
+      `A coupon branch scope may name at most ${MAX_COUPON_BRANCH_SCOPE} branches.`,
+      400
+    );
+  }
+  for (const branchId of requested) {
+    if (typeof branchId !== "string" || !isValidFirestoreDocId(branchId.trim())) {
+      throw serviceError("COUPON_INVALID", "The coupon branch scope contains an invalid branch id.", 400);
+    }
+  }
+}
+
 export const createCouponSchema = z.object({
-  code: z.string().trim().min(2).max(64),
+  code: couponCodeSchema,
   title: z.string().trim().max(120).optional(),
   discountType: z.enum(["percent", "flat"]),
   value: z.number().positive().max(MAX_VALUE),
@@ -179,20 +208,20 @@ export const createCouponSchema = z.object({
   validToMs: z.number().int().nonnegative().nullable().optional(),
   perCustomerLimit: z.number().int().min(0).max(1000).nullable().optional(),
   totalCap: z.number().int().min(0).max(1000000).nullable().optional(),
-  branchScope: z.union([z.literal("all"), z.array(z.string().trim().min(1))]).optional(),
+  branchScope: couponBranchScopeSchema,
   active: z.boolean().optional(),
 });
 
 export type CreateCouponInput = z.infer<typeof createCouponSchema>;
 
 export const setCouponActiveSchema = z.object({
-  code: z.string().trim().min(2).max(64),
+  code: couponCodeSchema,
   active: z.boolean(),
 });
 
 export const issueCouponSchema = z.object({
-  code: z.string().trim().min(2).max(64),
-  customerId: z.string().trim().min(1).max(128),
+  code: couponCodeSchema,
+  customerId: firestoreDocIdSchema,
   title: z.string().trim().max(120).optional(),
   discountType: z.enum(["percent", "flat"]),
   value: z.number().positive().max(MAX_VALUE),
@@ -204,7 +233,7 @@ export const issueCouponSchema = z.object({
    * Scope for a code minted by this issue. Omitted means "all" for brand staff
    * only — a branch-scoped caller must name its own branches explicitly.
    */
-  branchScope: z.union([z.literal("all"), z.array(z.string().trim().min(1))]).optional(),
+  branchScope: couponBranchScopeSchema,
 });
 
 export interface CouponSummary extends Coupon {
@@ -251,6 +280,7 @@ export async function createCoupon(
 ): Promise<CouponSummary> {
   const code = normalizeCouponCode(input.code);
   if (!code) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
+  assertValidBranchScopeInput(input.branchScope);
   if (input.discountType === "percent" && input.value > 100) {
     throw serviceError("COUPON_INVALID", "A percentage coupon cannot exceed 100%.", 400);
   }
@@ -346,6 +376,7 @@ export async function setCouponActive(input: {
   active: boolean;
 }, actor: { uid: string; role?: string }): Promise<{ code: string; active: boolean }> {
   const code = normalizeCouponCode(input.code);
+  if (!code) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
   const existing = await readCoupon(code);
   if (!existing) throw serviceError("COUPON_NOT_FOUND", `Coupon ${code} was not found.`, 404);
   // Same clamp as create/issue: a regional account must not flip a coupon that
@@ -388,6 +419,10 @@ export async function issueCouponToCustomer(
   const customerId = String(input.customerId).trim();
   if (!code) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
   if (!customerId) throw serviceError("CUSTOMER_REQUIRED", "A customer is required.", 400);
+  if (!isValidFirestoreDocId(customerId)) {
+    throw serviceError("CUSTOMER_REQUIRED", "A valid customer is required.", 400);
+  }
+  assertValidBranchScopeInput(input.branchScope);
   if (input.discountType === "percent" && input.value > 100) {
     throw serviceError("COUPON_INVALID", "A percentage coupon cannot exceed 100%.", 400);
   }
@@ -718,7 +753,7 @@ export async function listCouponUsage(
   limit = 100
 ): Promise<{ code: string; committed: number; reserved: number; rows: CouponUsageRow[] }> {
   const normalized = normalizeCouponCode(code);
-  if (!normalized) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
+  if (!normalized) throw serviceError("COUPON_INVALID", "A valid coupon code is required.", 400);
   const scope = await loadActorScope(actor);
 
   if (!scope.isBrand) {

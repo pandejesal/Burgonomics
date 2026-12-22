@@ -5,6 +5,7 @@ import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { staffSuspensionSchema, type StaffSuspensionInput } from "./staffSuspension.schema";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
 import { validateAndNormalizeRole } from "./claimsManager";
+import { authoritativeBranchScope } from "../notifications/topics";
 import {
   emptyChannelCleanup,
   releaseStaffNotificationChannels,
@@ -241,7 +242,9 @@ export async function setStaffActive(
     const scopeSource = targetAdmin ?? target;
     const previousScope: StaffScopeSnapshot = {
       role: registryRole || targetRole || undefined,
-      branchIds: scopeList(scopeSource?.branchIds),
+      // Same strict priority as the middleware: legacy singular fields are a
+      // fallback only when `branchIds` is absent; never union stale shapes.
+      branchIds: authoritativeBranchScope(scopeSource),
       cityIds: scopeList(scopeSource?.cityIds),
       isBrandAdmin:
         scopeSource?.isBrandAdmin === true ||

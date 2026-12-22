@@ -540,10 +540,13 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   const patch: Record<string, any> = {};
 
   if (names && attributable) {
-    // Leaf-path write, not the whole map: a snapshot copy would clobber a
-    // concurrent rename of another participant landed after the scan read.
+    // Nested-map merge, NOT a dotted key: `set(..., {merge:true})` treats a
+    // `"participantNames.<uid>"` key as a literal field name rather than a
+    // nested field path, leaving `participantNames[uid]` with the old name.
+    // Under merge, a nested map replaces only this participant's entry and
+    // preserves every other participant's name (no whole-map snapshot clobber).
     next.participantNames = { ...names, [uid]: ANONYMISED_NAME };
-    patch[`participantNames.${uid}`] = ANONYMISED_NAME;
+    patch.participantNames = { [uid]: ANONYMISED_NAME };
   }
   if (typeof chat.title === "string" && attributable) {
     // Only exact ` & `-delimited segments: unanchored replace would mangle
@@ -595,7 +598,17 @@ function chatThreadCarriesOwnedPii(
   previousName: string
 ): boolean {
   const names = isPlainObject(chat.participantNames) ? chat.participantNames : null;
-  if (names && typeof names[uid] === "string" && names[uid] !== ANONYMISED_NAME) return true;
+  // Any surviving non-placeholder entry is still owned PII (including a
+  // malformed non-string value): the marker is only stamped once the uid's
+  // entry is actually the anonymised placeholder.
+  if (
+    names &&
+    names[uid] != null &&
+    names[uid] !== "" &&
+    names[uid] !== ANONYMISED_NAME
+  ) {
+    return true;
+  }
   if (!previousName || previousName === ANONYMISED_NAME) return false;
   if (typeof chat.title === "string") {
     const pattern = new RegExp(`\\b${escapeRegExp(previousName)}\\b`);

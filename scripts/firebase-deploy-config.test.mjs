@@ -428,8 +428,8 @@ test("customer index.html connect-src origins are a subset of the hosting CSP", 
  * header edit (or a meta origin added without the header) turns `npm test` red.
  */
 const PARTNER_RECAPTCHA_META_ORIGINS = Object.freeze({
-  "script-src": ["https://www.google.com", "https://www.gstatic.com"],
-  "frame-src": ["https://www.google.com"],
+  "script-src": ["https://www.google.com", "https://www.gstatic.com", "https://recaptcha.google.com"],
+  "frame-src": ["https://www.google.com", "https://recaptcha.google.com"],
   "connect-src": ["https://www.google.com", "https://*.gstatic.com"],
 });
 
@@ -451,9 +451,15 @@ function partnerRecaptchaHeaderProblems(headerCsp, metaCsp) {
   const problems = [];
   for (const [directive, origins] of Object.entries(PARTNER_RECAPTCHA_META_ORIGINS)) {
     const metaSources = cspDirective(metaCsp, directive);
+    const headerSources = cspDirective(headerCsp, directive);
     for (const origin of origins) {
       if (!metaSources.includes(origin)) {
         problems.push(`partner meta ${directive} no longer sponsors ${origin}; update this guard deliberately`);
+      }
+      if (!headerSources.includes(origin)) {
+        problems.push(
+          `root partner hosting ${directive} lacks ${origin}; the deployed policy is the header/meta intersection`,
+        );
       }
     }
   }
@@ -498,7 +504,13 @@ test("the root partner hosting CSP allows every reCAPTCHA origin the partner met
  */
 const PARTNER_HOSTING_CSP = Object.freeze({
   "default-src": ["'self'"],
-  "script-src": ["'self'", "https://www.google.com", "https://www.gstatic.com"],
+  "script-src": [
+    "'self'",
+    "https://www.google.com",
+    "https://recaptcha.google.com",
+    "https://www.gstatic.com",
+    "https://apis.google.com",
+  ],
   "style-src": ["'self'", "'unsafe-inline'"],
   "img-src": ["'self'", "data:", "https:"],
   "font-src": ["'self'", "data:"],
@@ -511,7 +523,12 @@ const PARTNER_HOSTING_CSP = Object.freeze({
     "https://*.cloudfunctions.net",
     "https://www.google.com",
   ],
-  "frame-src": ["'self'", "https://www.google.com"],
+  "frame-src": [
+    "'self'",
+    "https://www.google.com",
+    "https://recaptcha.google.com",
+    "https://*.firebaseapp.com",
+  ],
   "frame-ancestors": ["'self'"],
   "object-src": ["'none'"],
   "base-uri": ["'self'"],

@@ -367,6 +367,15 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     expect(harness.writes.filter((entry) => entry.path === `admin_stores/${STORE}`)).toHaveLength(1);
   });
 
+  it("trims a direct padded storeId for reads, mirrored writes and the result", async () => {
+    const result = await resolveStoreWrite(`  ${STORE}  `, publicEdit(), OWNER);
+    expect(result.storeId).toBe(STORE);
+    expect(
+      harness.writes.filter((entry) => entry.path === `admin_stores/${STORE}`)
+    ).toHaveLength(1);
+    expect(harness.writes.some((entry) => entry.path.includes(" "))).toBe(false);
+  });
+
   it("handles a missing store document without writing", async () => {
     delete harness.savedDocs[`admin_stores/${STORE}`];
 

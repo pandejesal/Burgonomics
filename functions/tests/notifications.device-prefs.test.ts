@@ -206,6 +206,52 @@ describe("canonical read at send time", () => {
     expect(result.legacyUnresolved).toBe(1);
   });
 
+  it("fails CLOSED for promotional offers/announcements when the prefs read failed (H9)", async () => {
+    const original = h.db.collection;
+    (h.db as any).collection = () => {
+      throw new Error("prefs read unavailable");
+    };
+    const snapshot = await loadCanonicalPrefs("unit_user");
+    (h.db as any).collection = original;
+    expect(snapshot.readFailed).toBe(true);
+
+    for (const purpose of ["offers", "announcements"] as const) {
+      const result = filterTokensByPrefs(
+        purpose,
+        [
+          { token: "tok_1", installationId: "install_a" },
+          { token: "tok_legacy", installationId: undefined },
+        ],
+        snapshot
+      );
+      expect(result.eligible).toEqual([]);
+      expect(result.suppressed).toEqual(["tok_1", "tok_legacy"]);
+      expect(result.suppressedAll).toBe(true);
+      expect(result.readFailed).toBe(true);
+      expect(result.blockedReason).toBe("prefs_unreadable");
+    }
+  });
+
+  it("records failed preference keys when loadPrefsForDevices cannot read a batch (H9)", async () => {
+    const originalGetAll = h.db.getAll;
+    (h.db as any).getAll = async () => {
+      throw new Error("batch prefs unavailable");
+    };
+    try {
+      const { failedKeys, byKey } = await loadPrefsForDevices([
+        { uid: "unit_user", installationId: "install_a" },
+        { uid: "unit_user", installationId: "install_b" },
+      ]);
+      expect(byKey.size).toBe(0);
+      expect([...failedKeys].sort()).toEqual([
+        "unit_user/install_a",
+        "unit_user/install_b",
+      ]);
+    } finally {
+      (h.db as any).getAll = originalGetAll;
+    }
+  });
+
   it("loadPrefsForDevices dedupes repeated devices before getAll (one read per unique doc)", async () => {
     h.prefDocs.set("unit_user/install_a", { notificationPrefs: { offers: false } });
     h.prefDocs.set("unit_user/install_b", { notificationPrefs: { announcements: true } });

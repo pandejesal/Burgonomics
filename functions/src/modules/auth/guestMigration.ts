@@ -108,7 +108,12 @@ export function verifyGuestOwnershipProof(
  */
 export function assertUnguessableSessionId(guestSessionId: string): void {
   if (!/^[A-Za-z0-9_-]{12,128}$/.test(guestSessionId)) {
-    throw new Error("Migration refused: guest session id is not a valid unguessable token.");
+    const e = new Error(
+      "Migration refused: guest session id is not a valid unguessable token."
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_INVALID_SESSION_ID";
+    e.statusCode = 400;
+    throw e;
   }
 }
 
@@ -278,7 +283,12 @@ export async function migrateGuestAccount(
     throw e;
   }
   if (callerUid && callerUid !== permanentUid) {
-    throw new Error("Migration refused: target account does not match the authenticated caller.");
+    const e = new Error(
+      "Migration refused: target account does not match the authenticated caller."
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_TARGET_MISMATCH";
+    e.statusCode = 403;
+    throw e;
   }
 
   // H1 FAIL-CLOSED (orchestrator decision 2026-10-20T03:00Z): a guest-session
@@ -351,7 +361,12 @@ export async function migrateGuestAccount(
   const verifiedPhone = normalizePhoneIN(caller?.phone_number);
   const claimedPhone = normalizePhoneIN(phone);
   if (claimedPhone && verifiedPhone && claimedPhone !== verifiedPhone) {
-    throw new Error("Migration refused: phone does not match the OTP-verified number.");
+    const e = new Error(
+      "Migration refused: phone does not match the OTP-verified number."
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_PHONE_MISMATCH";
+    e.statusCode = 400;
+    throw e;
   }
 
   let migratedOrdersCount = 0;

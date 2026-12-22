@@ -3,9 +3,10 @@ import { z } from "zod";
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
+import { firestoreDocIdSchema, isValidFirestoreDocId } from "../../core/docIds";
 
 export const AdjustCustomerCoinsSchema = z.object({
-  customerId: z.string().min(1, "customerId is required"),
+  customerId: firestoreDocIdSchema,
   delta: z
     .number()
     .int()
@@ -21,7 +22,7 @@ export const AdjustCustomerCoinsSchema = z.object({
    * read from `orders/{orderId}` inside the transaction — never from the
    * customer-writable `favoriteBranchId`.
    */
-  orderId: z.string().trim().min(1).max(128).optional(),
+  orderId: firestoreDocIdSchema.optional(),
 });
 
 export type AdjustCustomerCoinsInput = z.infer<typeof AdjustCustomerCoinsSchema>;
@@ -132,7 +133,18 @@ export async function adjustCustomerCoins(
   caller: StaffCaller | undefined,
   idempotencyKey?: string | null
 ): Promise<{ success: boolean; customerId: string; applied: number; balanceAfter: number }> {
-  const input = AdjustCustomerCoinsSchema.parse(rawInput);
+  const parsed = AdjustCustomerCoinsSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw coinAdjustmentError(
+      400,
+      "COINS_INVALID_INPUT",
+      parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid coin adjustment request."
+    );
+  }
+  const input = parsed.data;
+  if (!isValidFirestoreDocId(input.customerId)) {
+    throw coinAdjustmentError(400, "COINS_INVALID_INPUT", "customerId must be a valid document id.");
+  }
   if (!caller) {
     throw new Error("Unauthorized: staff authentication required");
   }
@@ -643,6 +655,13 @@ export async function creditTicketLoyaltyCoins(input: {
     throw Object.assign(
       new Error("Cannot credit loyalty: ticket has no customer profile (guest ticket)."),
       { statusCode: 400, code: "TICKET_LOYALTY_NO_CUSTOMER" }
+    );
+  }
+  if (!isValidFirestoreDocId(input.customerId) || !isValidFirestoreDocId(input.ticketId)) {
+    throw coinAdjustmentError(
+      400,
+      "COINS_INVALID_INPUT",
+      "customerId and ticketId must be valid Firestore document ids."
     );
   }
   const customerRef = db.collection("customers").doc(input.customerId);

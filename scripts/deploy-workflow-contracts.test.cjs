@@ -33,6 +33,7 @@ const stripComments = (text) =>
     .join("\n");
 
 const CODE = {
+  androidRelease: stripComments(readWorkflow("android-release-aab.yml")),
   deployHosting: stripComments(readWorkflow("deploy-hosting.yml")),
   deployProduction: stripComments(readWorkflow("deploy-production.yml")),
   deployStaging: stripComments(readWorkflow("deploy-staging.yml")),
@@ -361,6 +362,86 @@ test("the firestore-only deploy path never needs a Razorpay key", () => {
  */
 const RULES_SCOPE_ONLY =
   /inputs\.deploy_scope\s*!=\s*'functions'\s*&&\s*inputs\.deploy_scope\s*!=\s*'both'/;
+
+test("manual deploy lanes prove storage.rules in the emulator for storage/both scopes", () => {
+  for (const [name, text] of DEPLOY_LANES) {
+    assert.deepEqual(storageEmulatorGateProblems(name, text), [], storageEmulatorGateProblems(name, text).join("\n"));
+  }
+});
+
+test("REGRESSION: a manual storage deploy without the storage emulator gate is rejected", () => {
+  const stale = [
+    "  test:",
+    "    steps:",
+    "      - name: Checkout",
+    "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+    "      - name: Targeted env + workflow contract tests",
+    "        run: npx vitest run",
+    "  deploy-production:",
+    "    needs: test",
+  ].join("\n");
+  const problems = storageEmulatorGateProblems("fixture.yml", stale);
+  assert.ok(problems.some((p) => /Set up JDK 21/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /Storage rules suite/.test(p)), problems.join("\n"));
+});
+
+function storageEmulatorGateProblems(name, text) {
+  const problems = [];
+  let jobStart = text.indexOf("\n  test:\n");
+  if (jobStart >= 0) jobStart += 1;
+  else if (text.startsWith("  test:\n")) jobStart = 0;
+  const jobEnd = text.indexOf("\n  deploy-", jobStart);
+  if (jobStart < 0 || jobEnd < 0) return [`${name}: credential-free test job not found`];
+  const testJob = text.slice(jobStart, jobEnd);
+  const scopeCondition =
+    /if:\s*\$\{\{\s*inputs\.deploy_scope == 'storage' \|\| inputs\.deploy_scope == 'both'\s*\}\}/;
+  const jdk = stepNamed(testJob, "Set up JDK 21 (storage rules emulator)");
+  const cli = stepNamed(testJob, "Install Firebase CLI (storage rules emulator, pinned)");
+  const suite = stepNamed(testJob, "Storage rules suite (emulator)");
+  if (!jdk) problems.push(`${name}: missing Set up JDK 21 (storage rules emulator) step`);
+  else {
+    if (!/uses:\s*actions\/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4/.test(jdk)) {
+      problems.push(`${name}: JDK step must pin actions/setup-java to the reviewed v4 SHA`);
+    }
+    if (!/distribution:\s*temurin/.test(jdk) || !/java-version:\s*"21"/.test(jdk)) {
+      problems.push(`${name}: JDK step must select Temurin 21`);
+    }
+    if (!scopeCondition.test(jdk)) problems.push(`${name}: JDK step must run only for storage/both scopes`);
+  }
+  if (!cli) problems.push(`${name}: missing pinned Firebase CLI step for the storage emulator`);
+  else {
+    if (!/run:\s*npm install --global firebase-tools@15\.34\.2 --ignore-scripts/.test(cli)) {
+      problems.push(`${name}: CLI step must install pinned firebase-tools with --ignore-scripts`);
+    }
+    if (!scopeCondition.test(cli)) problems.push(`${name}: CLI step must run only for storage/both scopes`);
+  }
+  if (!suite) problems.push(`${name}: missing Storage rules suite (emulator) step`);
+  else {
+    if (!/run:\s*npm run test:storage-rules/.test(suite)) {
+      problems.push(`${name}: suite step must run npm run test:storage-rules`);
+    }
+    if (!/working-directory:\s*functions/.test(suite)) {
+      problems.push(`${name}: suite step must run from functions/`);
+    }
+    if (!scopeCondition.test(suite)) problems.push(`${name}: suite step must run only for storage/both scopes`);
+    if (/continue-on-error\s*:\s*true/.test(suite)) {
+      problems.push(`${name}: storage rules emulator proof cannot be continue-on-error`);
+    }
+    const deps = stepNamed(testJob, "Install functions dependencies");
+    if (!deps) problems.push(`${name}: missing Install functions dependencies step before storage suite`);
+    else {
+      const depsAt = testJob.indexOf(deps);
+      const jdkAt = jdk ? testJob.indexOf(jdk) : -1;
+      const cliAt = cli ? testJob.indexOf(cli) : -1;
+      const suiteAt = testJob.indexOf(suite);
+      if (!(depsAt < suiteAt)) problems.push(`${name}: functions deps must install before the storage suite`);
+      if (!(jdkAt >= 0 && jdkAt < suiteAt)) problems.push(`${name}: JDK 21 setup must precede the storage suite`);
+      if (!(cliAt >= 0 && cliAt < suiteAt)) problems.push(`${name}: CLI install must precede the storage suite`);
+    }
+  }
+  if (!/needs:\s*test/.test(text)) problems.push(`${name}: deploy job must need the test job`);
+  return problems;
+}
 
 test("functions dependency installs never run lifecycle scripts", () => {
   for (const [name, text] of [
@@ -1191,4 +1272,258 @@ test("hosting deploy decodes the service account only inside the deploy step", (
   assert.ok(deploy, "hosting deploy step missing");
   assert.match(deploy, /GOOGLE_APPLICATION_CREDENTIALS="\$sa_path" firebase deploy --config firebase\.json --project burgonomics-prod --only hosting/);
   assert.match(deploy, /trap 'rm -f "\$sa_path"' EXIT/);
+});
+
+// --- serialising release/deploy lanes, lifecycle scripts, default-branch gates
+
+function concurrencyQueueProblems(name, text) {
+  const block = /^concurrency:\n((?: {2}.*\n)+)/m.exec(text)?.[1] ?? "";
+  if (!block) return [`${name}: concurrency block missing`];
+  const problems = [];
+  if (!/^ {2}queue:\s*max\s*$/m.test(block)) {
+    problems.push(`${name}: concurrency.queue: max missing (queued runs could be dropped/cancelled)`);
+  }
+  if (!/^ {2}cancel-in-progress:\s*false\s*$/m.test(block)) {
+    problems.push(`${name}: concurrency.cancel-in-progress must stay false`);
+  }
+  return problems;
+}
+
+test("root release/deploy lanes serialise with concurrency.queue: max and never cancel in progress", () => {
+  for (const name of [
+    "android-release-aab.yml",
+    "deploy-production.yml",
+    "deploy-staging.yml",
+    "deploy-hosting.yml",
+  ]) {
+    const problems = concurrencyQueueProblems(name, stripComments(readWorkflow(name)));
+    assert.deepEqual(problems, [], problems.join("\n"));
+  }
+});
+
+test("REGRESSION: a concurrency block missing queue: max or with cancel-in-progress: true is rejected", () => {
+  const missingQueue = [
+    "concurrency:",
+    "  group: deploy-production",
+    "  cancel-in-progress: false",
+  ].join("\n");
+  const problems = concurrencyQueueProblems("fixture.yml", missingQueue);
+  assert.ok(problems.some((p) => /queue: max/.test(p)), problems.join("\n"));
+
+  const cancels = [
+    "concurrency:",
+    "  group: deploy-production",
+    "  cancel-in-progress: true",
+    "  queue: max",
+  ].join("\n");
+  assert.ok(
+    concurrencyQueueProblems("fixture.yml", cancels).some((p) => /cancel-in-progress/.test(p)),
+  );
+});
+
+function globalFirebaseInstallProblems(name, text) {
+  const problems = [];
+  text.split("\n").forEach((line, index) => {
+    if (/^\s*#/.test(line)) return;
+    if (!/\bnpm\s+(?:install|i)\b[^\n]*\s(?:--global|-g)(?=\s|$)/.test(line)) return;
+    if (!/--ignore-scripts\b/.test(line)) {
+      problems.push(
+        `${name}:${index + 1} global firebase-tools install still executes lifecycle scripts: ${line.trim()}`,
+      );
+    }
+  });
+  return problems;
+}
+
+test("every global firebase-tools CLI install disables lifecycle scripts", () => {
+  const workflows = fs.readdirSync(WORKFLOW_DIR).filter((name) => name.endsWith(".yml"));
+  const problems = workflows.flatMap((name) =>
+    globalFirebaseInstallProblems(name, stripComments(readWorkflow(name))),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  let installs = 0;
+  for (const name of workflows) {
+    for (const line of stripComments(readWorkflow(name)).split("\n")) {
+      if (/\bnpm\s+(?:install|i)\b[^\n]*\s(?:--global|-g)(?=\s|$)/.test(line)) installs += 1;
+    }
+  }
+  assert.ok(installs >= 5, `expected the global CLI installs across root lanes, found ${installs}`);
+});
+
+test("REGRESSION: a global install without --ignore-scripts is rejected", () => {
+  assert.equal(
+    globalFirebaseInstallProblems(
+      "fixture.yml",
+      "        run: npm install --global firebase-tools@15.34.2",
+    ).length,
+    1,
+  );
+  assert.deepEqual(
+    globalFirebaseInstallProblems(
+      "fixture.yml",
+      "        run: npm install --global firebase-tools@15.34.2 --ignore-scripts",
+    ),
+    [],
+  );
+  // The ephemeral-prefix install carries --ignore-scripts on its command line.
+  assert.deepEqual(
+    globalFirebaseInstallProblems(
+      "fixture.yml",
+      "          npm install --prefix \"$RUNNER_TEMP/ci-tool\" --ignore-scripts \\",
+    ),
+    [],
+  );
+});
+
+const SECRET_BEARING_JOBS = [
+  ["android-release-aab.yml", "build-signed-aab"],
+  ["deploy-production.yml", "deploy-production"],
+  ["deploy-staging.yml", "deploy-staging"],
+  ["deploy-hosting.yml", "deploy-hosting"],
+];
+
+function workflowJobs(text) {
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  const jobs = new Map();
+  if (start === -1) return jobs;
+  let name = null;
+  let body = [];
+  const flush = () => {
+    if (name) jobs.set(name, body.join("\n"));
+  };
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    const header = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (header) {
+      flush();
+      name = header[1];
+      body = [line];
+      continue;
+    }
+    if (/^\S/.test(line) && line.trim() !== "") {
+      flush();
+      name = null;
+      body = [];
+      continue;
+    }
+    if (name) body.push(line);
+  }
+  flush();
+  return jobs;
+}
+
+function defaultBranchGateProblems(name, jobText) {
+  const problems = [];
+  const jobIf =
+    /^ {4}if:\s*(?:\$\{\{\s*)?github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)(?:\s*\}\})?\s*$/m;
+  if (!jobIf.test(jobText)) {
+    problems.push(`${name}: secret-bearing job lacks the default-branch job-level if`);
+  }
+  const steps = stepBlocks(jobText);
+  if (steps.length === 0) {
+    problems.push(`${name}: no steps found`);
+    return problems;
+  }
+  const preflightPattern = /- name: Require exact default-branch ref \(pre-checkout preflight\)/;
+  if (!preflightPattern.test(steps[0])) {
+    problems.push(`${name}: the first step must be the exact default-branch preflight (before checkout)`);
+  }
+  const preflightIndex = steps.findIndex((block) => preflightPattern.test(block));
+  const checkoutIndex = steps.findIndex((block) => /uses:\s*actions\/checkout@/.test(block));
+  if (preflightIndex === -1) problems.push(`${name}: preflight step missing`);
+  if (checkoutIndex === -1) problems.push(`${name}: checkout step missing`);
+  if (preflightIndex !== -1 && checkoutIndex !== -1 && preflightIndex >= checkoutIndex) {
+    problems.push(`${name}: preflight must run before checkout`);
+  }
+  if (preflightIndex !== -1) {
+    const block = steps[preflightIndex];
+    if (/uses:\s*actions\/checkout@/.test(block)) {
+      problems.push(`${name}: preflight must not check out the repository`);
+    }
+    if (!/ACTUAL_REF:\s*\$\{\{\s*github\.ref\s*\}\}/.test(block)) {
+      problems.push(`${name}: preflight must read github.ref through ACTUAL_REF`);
+    }
+    if (!/EXPECTED_REF:\s*\$\{\{\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)\s*\}\}/.test(block)) {
+      problems.push(`${name}: preflight must derive the exact default branch through EXPECTED_REF`);
+    }
+    if (!/"\$\{ACTUAL_REF\}" != "\$\{EXPECTED_REF\}"/.test(block)) {
+      problems.push(`${name}: preflight must fail closed on any non-exact ref`);
+    }
+    if (!/\bexit 1\b/.test(block)) problems.push(`${name}: preflight must exit 1 on refusal`);
+  }
+  return problems;
+}
+
+test("secret-bearing release/deploy jobs require the exact default branch before checkout", () => {
+  for (const [workflow, job] of SECRET_BEARING_JOBS) {
+    const jobs = workflowJobs(stripComments(readWorkflow(workflow)));
+    const jobText = jobs.get(job);
+    assert.ok(jobText, `${workflow}: job ${job} missing`);
+    const problems = defaultBranchGateProblems(`${workflow}:${job}`, jobText);
+    assert.deepEqual(problems, [], problems.join("\n"));
+  }
+});
+
+test("REGRESSION: a secret-bearing job without the job-if or pre-checkout preflight is rejected", () => {
+  const stale = [
+    "  deploy-production:",
+    "    needs: test",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - name: Checkout",
+    "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+  ].join("\n");
+  const problems = defaultBranchGateProblems("fixture.yml:deploy-production", stale);
+  assert.ok(problems.some((p) => /default-branch job-level if/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /first step must be/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /preflight step missing/.test(p)), problems.join("\n"));
+
+  const loosePreflight = [
+    "  deploy-production:",
+    "    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+    "    steps:",
+    "      - name: Require exact default-branch ref (pre-checkout preflight)",
+    "        env:",
+    "          ACTUAL_REF: ${{ github.ref }}",
+    "          EXPECTED_REF: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}",
+    "        run: |",
+    '          case "$ACTUAL_REF" in refs/heads/*) echo ok ;; *) exit 1 ;; esac',
+    "      - name: Checkout",
+    "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+  ].join("\n");
+  const loose = defaultBranchGateProblems("fixture.yml:deploy-production", loosePreflight);
+  assert.ok(loose.some((p) => /fail closed on any non-exact ref/.test(p)), loose.join("\n"));
+});
+
+test("customer harness gate executes base-commit validator/copier scripts, never PR-head copies", () => {
+  const code = CODE.harnessGate;
+  assert.match(code, /fetch-depth:\s*0/, "checkout must fetch base history for git show");
+  assert.match(code, /PR_BASE_SHA:\s*\$\{\{\s*github\.event\.pull_request\.base\.sha\s*\}\}/);
+  assert.match(
+    code,
+    /git diff --name-only "\$PR_BASE_SHA" HEAD -- \.github\/workflows\/scripts/,
+    "PR changes to the self-certifying gate scripts must be rejected",
+  );
+  assert.match(
+    code,
+    /git show "\$PR_BASE_SHA:\.github\/workflows\/scripts\/validate-customer-harness-pin\.mjs"/,
+  );
+  assert.match(
+    code,
+    /git show "\$PR_BASE_SHA:\.github\/workflows\/scripts\/root-rule-parity\.mjs"/,
+  );
+  assert.match(
+    code,
+    /VALIDATOR_SCRIPT:\s*\$\{\{\s*steps\.gate-scripts\.outputs\.validator\s*\}\}/,
+  );
+  assert.match(code, /PARITY_SCRIPT:\s*\$\{\{\s*steps\.gate-scripts\.outputs\.parity\s*\}\}/);
+  assert.match(code, /node "\$VALIDATOR_SCRIPT"/);
+  assert.match(code, /node "\$PARITY_SCRIPT"/);
+  assert.doesNotMatch(
+    code,
+    /node \.github\/workflows\/scripts\/(?:validate-customer-harness-pin|root-rule-parity)\.mjs/,
+    "no gate step may execute a PR-head gate script",
+  );
 });
