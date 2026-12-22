@@ -46,6 +46,8 @@ const h = vi.hoisted(() => {
     platform?: string;
     appVersion?: string | null;
     updatedAt?: unknown;
+    role?: string;
+    isStaff?: boolean;
   };
   type UserDoc = { fcmTokens: string[]; updatedAt?: unknown };
 
@@ -636,6 +638,38 @@ describe("registerDeviceToken ownership seam", () => {
         registerDeviceToken({ token: TOKEN, uid: OWNER, installationId: "" })
       ).rejects.toThrow(/installationId/i);
       expect(h.store.tokens.has(TOKEN)).toBe(false);
+    });
+  });
+
+  describe("staff audience metadata (broadcast split)", () => {
+    it("stamps role + isStaff so a broadcast can split staff from customers", async () => {
+      await registerDeviceToken({ token: TOKEN, uid: OWNER, role: "branch_staff" });
+      expect(h.store.tokens.get(TOKEN)).toMatchObject({
+        role: "branch_staff",
+        isStaff: true,
+      });
+    });
+
+    it("records a customer token as non-staff", async () => {
+      await registerDeviceToken({ token: TOKEN, uid: OWNER, role: "customer" });
+      expect(h.store.tokens.get(TOKEN)).toMatchObject({
+        role: "customer",
+        isStaff: false,
+      });
+    });
+
+    it("a refresh without a role never rewrites the stored role", async () => {
+      h.store.tokens.set(TOKEN, {
+        token: TOKEN,
+        userId: OWNER,
+        role: "branch_staff",
+        isStaff: true,
+      });
+      await registerDeviceToken({ token: TOKEN, uid: OWNER, platform: "android" });
+      expect(h.store.tokens.get(TOKEN)).toMatchObject({
+        role: "branch_staff",
+        isStaff: true,
+      });
     });
   });
 });
