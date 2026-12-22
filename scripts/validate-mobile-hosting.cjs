@@ -407,6 +407,23 @@ function checkAasa(report, target, publishDir, iosIdentity, allowUnresolvedTeamI
   });
   const malformed = parsed.filter((entry) => !entry.wellFormed);
   const unknown = parsed.filter((entry) => entry.wellFormed && !knownBundleIds.has(entry.bundleId));
+  // Optional owner-supplied pin: when APPLE_TEAM_ID is present, at least one
+  // resolved AASA app id must name that exact team (never a stale/rotated value).
+  const expectedTeam = String(process.env.APPLE_TEAM_ID || "").trim();
+  if (/^[A-Za-z0-9]{10}$/.test(expectedTeam)) {
+    const teams = parsed
+      .filter((entry) => entry.wellFormed && entry.id.split(".")[0] !== TEAMID_PLACEHOLDER)
+      .map((entry) => entry.id.split(".")[0]);
+    if (teams.length > 0 && !teams.includes(expectedTeam)) {
+      report.fail(
+        target,
+        "aasa-teamid-pin",
+        `AASA team id(s) ${teams.join(", ")} do not match the configured APPLE_TEAM_ID ${expectedTeam} - universal links would be authorized for the wrong signing team`,
+      );
+    } else if (teams.length > 0) {
+      report.pass(target, "aasa-teamid-pin", `AASA team id matches APPLE_TEAM_ID ${expectedTeam}`);
+    }
+  }
   const siblings = parsed.filter(
     (entry) => entry.wellFormed && !bundleIds.includes(entry.bundleId),
   );

@@ -286,6 +286,8 @@ jobs:
       # TEAMID-placeholder AASA, bundle/package mismatch, or missing JSON
       # content-type rules. No --allow-unresolved-teamid in production.
       - name: Validate mobile hosting (AASA + assetlinks, fail closed)
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: node scripts/validate-mobile-hosting.cjs
 
       # Decode the production deploy credential ONLY here, after all app-repo
