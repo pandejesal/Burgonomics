@@ -1014,7 +1014,17 @@ function buildTicketMessageWrite(params: {
       const aboveBranch = (ticketTierRank(assignedTier) ?? 0) > 0;
       payload.status = aboveBranch ? "escalated" : "open";
     } else {
-      payload.status = params.senderRole === "customer" ? "open" : "in_progress";
+      const assignedTier =
+        params.liveTicket.assignedTo?.tier ?? params.liveTicket.escalationTier;
+      const aboveBranch = (ticketTierRank(assignedTier) ?? 0) > 0;
+      // A reply must never demote an escalated ticket to open/in_progress
+      // while its assigned tier stays high (no transition produces that
+      // combination, and the partner contract treats `escalated` as live).
+      payload.status = aboveBranch
+        ? "escalated"
+        : params.senderRole === "customer"
+          ? "open"
+          : "in_progress";
     }
     payload.lastActivityAt = FieldValue.serverTimestamp();
   }

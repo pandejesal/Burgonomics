@@ -462,6 +462,17 @@ test("hosting deploy lane sets TEAM_ID and validates before deploying (no unreso
   const workflowPath = path.join(REPO_ROOT_FALLBACK(), ".github", "workflows", "deploy-hosting.yml");
   const yml = fs.readFileSync(workflowPath, "utf8");
   assert.ok(yml.includes("TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}"), "hosting lane must set TEAM_ID from APPLE_TEAM_ID");
+  for (const step of ["Build customer publish dir", "Build partner publish dir"]) {
+    const at = yml.indexOf(step);
+    assert.ok(at !== -1, `${step} step missing`);
+    const start = yml.lastIndexOf("- name:", at);
+    const next = yml.indexOf("- name:", at);
+    const block = yml.slice(start, next === -1 ? yml.length : next);
+    assert.ok(
+      block.includes("TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}"),
+      `${step} must receive APPLE_TEAM_ID so its AASA is generated from the real team`,
+    );
+  }
   const validateAt = yml.indexOf("node scripts/validate-mobile-hosting.cjs");
   const deployAt = yml.indexOf("firebase deploy --config firebase.json --project burgonomics-prod --only hosting");
   assert.ok(validateAt !== -1 && deployAt !== -1 && validateAt < deployAt, "validator must gate the hosting deploy");

@@ -97,10 +97,20 @@ test("root AAB lane bumps version deterministically and fails on duplicates befo
 test("root AAB lane passes RELEASE_CERT_SHA256 to Gradle and verifies before upload", () => {
   const yml = read(".github/workflows/android-release-aab.yml");
   const gradleAt = yml.indexOf("./gradlew bundleRelease");
+  const gradleStepStart = yml.lastIndexOf("- name:", gradleAt);
+  const gradleStepEnd = yml.indexOf("- name:", gradleAt);
+  const gradleStep = yml.slice(gradleStepStart, gradleStepEnd === -1 ? undefined : gradleStepEnd);
   const certAt = yml.indexOf("RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}");
+  const certInGradle = gradleStep.indexOf(
+    "RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}",
+  );
   const verifyAt = yml.indexOf("bash scripts/verify-release-cert.sh");
   const uploadAt = yml.indexOf("actions/upload-artifact@");
-  assert.ok(certAt !== -1 && gradleAt !== -1 && certAt < gradleAt + 2000, "cert pin must reach the Gradle step env");
+  assert.ok(certAt !== -1 && gradleStepStart !== -1, "cert pin missing");
+  assert.ok(
+    certInGradle !== -1,
+    "cert pin must reach the Gradle step env, not only an earlier App Links step",
+  );
   assert.ok(verifyAt !== -1 && verifyAt < uploadAt, "cert verification must precede upload");
   assert.ok(yml.includes("chmod +x gradlew"), "gradlew chmod missing");
   assert.ok(yml.includes("timeout-minutes: 60"), "bounded 60m job timeout missing");
@@ -275,10 +285,15 @@ test("root AAB lane validates the dispatch ref and records build provenance", ()
   const checkoutAt = yml.indexOf("Checkout app sources");
   assert.ok(validateAt !== -1, "ref validation step missing");
   assert.ok(validateAt < checkoutAt, "ref validation must precede the app checkout");
-  const validateBlock = yml.slice(validateAt, validateAt + 700);
+  const validateBlock = yml.slice(validateAt, validateAt + 1200);
   assert.match(validateBlock, /is empty/, "an empty ref must fail with a named error");
   assert.match(validateBlock, /unsupported characters/, "an unsafe ref must fail with a named error");
   assert.ok(validateBlock.includes("[!A-Za-z0-9._/-]"), "ref characters must be allow-listed");
+  assert.match(
+    validateBlock,
+    /signed AAB builds may only use main/,
+    "a signed build must be restricted to the app default branch (main)",
+  );
 
   const summaryAt = yml.indexOf("GITHUB_STEP_SUMMARY");
   assert.ok(summaryAt !== -1, "job summary missing");

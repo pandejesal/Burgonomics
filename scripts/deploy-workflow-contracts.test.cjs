@@ -1381,6 +1381,7 @@ const SECRET_BEARING_JOBS = [
   ["deploy-production.yml", "deploy-production"],
   ["deploy-staging.yml", "deploy-staging"],
   ["deploy-hosting.yml", "deploy-hosting"],
+  ["functions-ci.yml", "firestore-rules-drift"],
 ];
 
 function workflowJobs(text) {
@@ -1417,7 +1418,7 @@ function workflowJobs(text) {
 function defaultBranchGateProblems(name, jobText) {
   const problems = [];
   const jobIf =
-    /^ {4}if:\s*(?:\$\{\{\s*)?github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)(?:\s*\}\})?\s*$/m;
+    /^ {4}if:\s*(?:\$\{\{\s*)?(?:[^\n]*? )?github\.ref\s*==\s*format\('refs\/heads\/\{0\}',\s*github\.event\.repository\.default_branch\)(?:\s*\}\})?\s*$/m;
   if (!jobIf.test(jobText)) {
     problems.push(`${name}: secret-bearing job lacks the default-branch job-level if`);
   }

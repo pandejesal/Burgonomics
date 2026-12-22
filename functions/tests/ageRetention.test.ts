@@ -250,7 +250,7 @@ function seed() {
 }
 
 describe("anonymiseAgedRecordsWorker", () => {
-  it("anonymises tickets >3y and orders >8y, skips marked/fresh, records ops counts", async () => {
+  it("anonymises tickets >3y and orders >8y, including marked rows that still carry PII, and leaves fresh rows", async () => {
     const fake = createFakeFirestore(seed());
     const summary = await anonymiseAgedRecordsWorker({
       db: fake.db,
@@ -259,8 +259,10 @@ describe("anonymiseAgedRecordsWorker", () => {
     });
 
     expect(summary.failed).toBe(0);
-    expect(summary.anonymised).toBe(2);
-    expect(summary.skipped).toBe(2); // one already-marked per collection
+    // two old rows + two marked rows that an older build marked without
+    // actually scrubbing the residual name.
+    expect(summary.anonymised).toBe(4);
+    expect(summary.skipped).toBe(0);
     expect(summary.opsRecorded).toBe(true);
 
     const ticket = fake.store.get("support_tickets/old_ticket");
@@ -285,8 +287,11 @@ describe("anonymiseAgedRecordsWorker", () => {
     expect(fake.store.get("support_tickets/fresh_ticket").customerName).toBe("Fresh Person");
     expect(fake.store.get("support_tickets/fresh_ticket").piiAnonymisedAt).toBeUndefined();
     expect(fake.store.get("orders/mid_order").customerName).toBe("Mid Person");
-    expect(fake.store.get("support_tickets/marked_ticket").customerName).toBe("Ada Lovelace");
-    expect(fake.store.get("orders/marked_order").customerName).toBe("Ada Lovelace");
+    // Marked rows were repaired because they still carried a real name.
+    expect(fake.store.get("support_tickets/marked_ticket").customerName).toBe(
+      ANONYMISED_NAME,
+    );
+    expect(fake.store.get("orders/marked_order").customerName).toBeUndefined();
 
     // Nothing was deleted.
     expect(fake.store.has("support_tickets/old_ticket")).toBe(true);
@@ -300,9 +305,9 @@ describe("anonymiseAgedRecordsWorker", () => {
 
     // Counts recorded in the ops doc.
     const ops = fake.store.get(`${AGE_RETENTION_OPS_COLLECTION}/${summary.runId}`);
-    expect(ops).toMatchObject({ anonymised: 2, skipped: 2, failed: 0 });
-    expect(ops.collections.support_tickets).toMatchObject({ years: 3, anonymised: 1, skipped: 1 });
-    expect(ops.collections.orders).toMatchObject({ years: 8, anonymised: 1, skipped: 1 });
+    expect(ops).toMatchObject({ anonymised: 4, skipped: 0, failed: 0 });
+    expect(ops.collections.support_tickets).toMatchObject({ years: 3, anonymised: 2, skipped: 0 });
+    expect(ops.collections.orders).toMatchObject({ years: 8, anonymised: 2, skipped: 0 });
   });
 
   it("is idempotent: a second run anonymises nothing", async () => {

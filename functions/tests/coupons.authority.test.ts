@@ -101,6 +101,7 @@ import {
   evaluateCoupon,
   isCouponRefusal,
   normalizeCoupon,
+  normalizeCouponCode,
   quoteCoupon,
   type Coupon,
 } from "../src/modules/coupons/couponAuthority";
@@ -531,7 +532,7 @@ describe("quoteCoupon — the customer app's only preview", () => {
   });
 });
 
-describe("isCouponRefusal — a refusal is never reported as an outage", () => {
+describe("isCouponRefusal - a refusal is never reported as an outage", () => {
   // Review finding 2 (offers-coupons-20261120): `createPaymentOrder` guarded
   // refusals with `err.code.startsWith("COUPON_")`, so `MIN_ORDER_NOT_MET` fell
   // through and the customer was told "payment service is temporarily
@@ -588,8 +589,18 @@ describe("isCouponRefusal — a refusal is never reported as an outage", () => {
   });
 });
 
+describe("coupon code normalization rejects over-length codes instead of truncating", () => {
+  it("returns empty for a 65+ character code and keeps the 64-char boundary", () => {
+    const base = "S".repeat(64);
+    expect(normalizeCouponCode(base)).toBe(base);
+    expect(normalizeCouponCode(`${base}X`)).toBe("");
+    expect(normalizeCouponCode(` ${base.toLowerCase()} `)).toBe(base);
+    expect(normalizeCouponCode(`${"A".repeat(63)}/B`)).toBe("");
+  });
+});
+
 // ---------------------------------------------------------------------------
-// SEC (2026-12-02) — coupon WRITES are clamped to the caller's branches
+// SEC (2026-12-02) - coupon WRITES are clamped to the caller's branches
 // ---------------------------------------------------------------------------
 /**
  * `createCoupon` accepted an `actor` and never read its role or branch scope.

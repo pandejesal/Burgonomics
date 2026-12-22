@@ -2049,12 +2049,23 @@ app.post("/petpooja/webhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (re
       detail: err?.message,
     });
     if (retryable) {
-      // #18: transient lookup/park failure — 503 releases the replay-guard
+      // #18: transient lookup/park failure - 503 releases the replay-guard
       // claim (>=500 settlement) and the vendor redelivers. Never a 200.
       respondRouteError(res, err, 503, {
         scope: "petpooja/webhook",
-        message: "Petpooja webhook temporarily unavailable — retry",
+        message: "Petpooja webhook temporarily unavailable - retry",
         code: err.code || "PETPOOJA_WEBHOOK_RETRYABLE",
+      });
+      return;
+    }
+    const typedStatus = Number(err?.statusCode);
+    if (Number.isInteger(typedStatus) && typedStatus >= 400 && typedStatus < 500) {
+      // A permanently malformed/unclassifiable callback: answer a 4xx so the
+      // vendor stops retrying a body that can never be applied.
+      respondRouteError(res, err, typedStatus, {
+        scope: "petpooja/webhook",
+        message: "Petpooja webhook payload was not understood",
+        code: err.code || "PETPOOJA_WEBHOOK_BAD_REQUEST",
       });
       return;
     }

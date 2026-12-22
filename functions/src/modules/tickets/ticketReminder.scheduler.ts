@@ -833,17 +833,34 @@ export async function checkTicketInactivityReminders(): Promise<{
   // These tickets may be resolved/closed or at the final tier, so they cannot
   // rely on the open-ticket scan above; their own marker query finds them.
   const queryPendingNoticeDocs = async (field: string): Promise<any[]> => {
-    try {
+    const read = async (ordered: boolean): Promise<any[]> => {
       let query: any = db.collection("support_tickets").where(field, "==", true);
+      // Newest first: a permanently unresolved (unknown/pending ledger) row
+      // must not sit at the head of an unordered query forever and starve
+      // every newer notice.
+      if (ordered && typeof query?.orderBy === "function") {
+        query = query.orderBy("updatedAt", "desc");
+      }
       if (typeof query?.limit === "function") query = query.limit(MAX_CANDIDATES);
       const snap = await query.get();
       return Array.isArray(snap?.docs) ? snap.docs : [];
+    };
+    try {
+      return await read(true);
     } catch (err: any) {
       logger.warn(
-        `[Ticket Escalator] pending-notice query (${field}) failed:`,
+        `[Ticket Escalator] ordered pending-notice query (${field}) failed:`,
         err?.message || err
       );
-      return [];
+      try {
+        return await read(false);
+      } catch (err2: any) {
+        logger.warn(
+          `[Ticket Escalator] pending-notice query (${field}) failed:`,
+          err2?.message || err2
+        );
+        return [];
+      }
     }
   };
 

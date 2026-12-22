@@ -47,12 +47,12 @@ on:
         required: true
         type: string
       customer_ref:
-        description: "Customer app (pandejesal/Burgonomics-App) branch/tag to build"
+        description: "Customer app branch to build (must be main - the only production source)"
         required: false
         type: string
         default: main
       partner_ref:
-        description: "Partner app (pandejesal/Burgonomics-Partner) branch/tag to build"
+        description: "Partner app branch to build (must be main - the only production source)"
         required: false
         type: string
         default: main
@@ -173,6 +173,13 @@ jobs:
             case "$ref" in
               *[!A-Za-z0-9._/-]*) echo "::error::${name} '$ref' has unsupported characters"; exit 1 ;;
             esac
+            # Production hosting may only ship the app repositories' only
+            # long-lived branch; an arbitrary branch build must not go live
+            # or see the production mobile env secrets.
+            if [ "$ref" != "main" ]; then
+              echo "::error::${name} '$ref' refused - production hosting builds may only use main"
+              exit 1
+            fi
           done
 
       - name: Checkout customer app sources

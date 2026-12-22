@@ -41,10 +41,14 @@ export interface StaffChannelCleanupResult {
   tokenRemovalFailures: number;
   /** Failure codes/counts only - never a token or uid. */
   errors: string[];
+  /** `true` when the bounded scan could not reach every token. */
+  scanTruncated?: boolean;
 }
 
 /** Bounded like the chat cleanup: a pathological fan-out must not hang a suspension. */
 const MAX_TOKENS_PER_CLEANUP = 100;
+/** Total tokens one cleanup may page through; beyond this it reports truncation. */
+const MAX_TOTAL_TOKENS_PER_CLEANUP = 1000;
 
 export function emptyChannelCleanup(
   status: StaffChannelCleanupResult["status"]
@@ -104,23 +108,17 @@ export async function releaseStaffNotificationChannels(params: {
       result.status = "skipped";
       return result;
     }
-    let query: any = collection.where("userId", "==", uid);
-    if (typeof query?.limit === "function") query = query.limit(MAX_TOKENS_PER_CLEANUP);
-    const snap = await query.get();
-    const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-    result.matchedTokens = docs.length;
-
     const unsubscribe =
       typeof (messaging as any)?.unsubscribeFromTopic === "function"
         ? (messaging as any).unsubscribeFromTopic.bind(messaging)
         : null;
 
-    for (const doc of docs) {
+    const processDoc = async (doc: any): Promise<void> => {
       const token =
         typeof doc?.id === "string" && doc.id
           ? doc.id
           : String((typeof doc?.data === "function" ? doc.data() : doc?.data)?.token ?? "");
-      if (!token) continue;
+      if (!token) return;
       result.attemptedTokens += 1;
 
       // The device_tokens row is the ONLY handle a retry has to reach this
@@ -169,6 +167,41 @@ export async function releaseStaffNotificationChannels(params: {
           result.errors.push(`token_removal_failed:${errorCode(err)}`);
         }
       }
+    };
+
+    // Page the token ledger. The historical single `.limit(100)` read silently
+    // left every older device subscribed (a demoted operator keeps receiving
+    // KOT/escalation pushes) while reporting `succeeded`. Stop loudly if a
+    // shim cannot advance the cursor or the safety bound is reached.
+    let cursorSnap: any = null;
+    let scanned = 0;
+    while (scanned < MAX_TOTAL_TOKENS_PER_CLEANUP) {
+      let query: any = collection.where("userId", "==", uid);
+      if (cursorSnap) {
+        if (typeof query?.startAfter !== "function") {
+          result.scanTruncated = true;
+          break;
+        }
+        query = query.startAfter(cursorSnap);
+      }
+      if (typeof query?.limit === "function") {
+        query = query.limit(MAX_TOKENS_PER_CLEANUP);
+      }
+      const snap = await query.get();
+      const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+      result.matchedTokens += docs.length;
+      for (const doc of docs) await processDoc(doc);
+      scanned += docs.length;
+      if (docs.length < MAX_TOKENS_PER_CLEANUP) break;
+      if (typeof query?.startAfter !== "function") {
+        result.scanTruncated = true;
+        break;
+      }
+      cursorSnap = docs[docs.length - 1];
+      if (scanned >= MAX_TOTAL_TOKENS_PER_CLEANUP) {
+        result.scanTruncated = true;
+        break;
+      }
     }
   } catch (err) {
     result.status = "failed";
@@ -176,9 +209,14 @@ export async function releaseStaffNotificationChannels(params: {
     return result;
   }
 
-  if (result.topicUnsubscribeFailures > 0 || result.tokenRemovalFailures > 0) {
+  if (
+    result.topicUnsubscribeFailures > 0 ||
+    result.tokenRemovalFailures > 0 ||
+    result.scanTruncated
+  ) {
     result.status = "failed";
   }
+  if (result.scanTruncated) result.errors.push("token_scan_truncated");
   // De-duplicate identical failure codes so a full outage is one line.
   result.errors = [...new Set(result.errors)];
   return result;

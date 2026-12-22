@@ -306,8 +306,8 @@ describe("KOT queue durability — push claim failure and durable queue", () => 
     await expect(queueOrderForPetpoojaRetry("ord_legacy_capture")).resolves.toBe(true);
     expect(savedDocs["orders/ord_legacy_capture"]).toMatchObject(QUEUED);
 
-    // Caller-present (manual staff) queueing is strict: the same legacy
-    // capture shape does NOT queue for a manual caller without the marker.
+    // Caller-present (manual staff) queueing now uses the same server-owned
+    // legacy-capture proof, so the retry surface can repair a paid ticket.
     seedPushableOrder("ord_legacy_manual", {
       paymentChannel: undefined,
       paymentMethod: "online",
@@ -316,8 +316,8 @@ describe("KOT queue durability — push claim failure and durable queue", () => 
       status: status("CONFIRMED"),
     });
     const staff = { uid: "staff_q", role: "branch_staff", branchIds: ["branch_a"] } as any;
-    await expect(queueOrderForPetpoojaRetry("ord_legacy_manual", staff)).resolves.toBe(false);
-    expect(savedDocs["orders/ord_legacy_manual"].petpoojaStatus).toBeUndefined();
+    await expect(queueOrderForPetpoojaRetry("ord_legacy_manual", staff)).resolves.toBe(true);
+    expect(savedDocs["orders/ord_legacy_manual"]).toMatchObject(QUEUED);
   });
 
   it("a failed push-claim transaction throws the typed retryable error and leaves the order queued", async () => {

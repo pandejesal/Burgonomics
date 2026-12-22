@@ -234,10 +234,26 @@ jobs:
     # their own mirror against this repository's main on every push, so drift is
     # still enforced promptly; this job is the backstop for weeks with no app
     # releases.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Scheduled/manual ONLY, and only from the exact default branch: this job
+    # runs `scripts/firestore-rules-drift.mjs` (workflow source of the
+    # triggering ref) with RULES_SYNC_TOKEN in its env. A dispatch from a
+    # feature branch must not be able to exfiltrate that PAT.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require exact default-branch ref (pre-checkout preflight)
+        env:
+          ACTUAL_REF: ${{ github.ref }}
+          EXPECTED_REF: ${{ format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED_REF:-}" ] || [ -z "${ACTUAL_REF:-}" ] || [ "${ACTUAL_REF}" != "${EXPECTED_REF}" ]; then
+            echo "::error::rules-drift must run from the exact default branch (${EXPECTED_REF:-<unknown>}), got '${ACTUAL_REF:-}' - refusing to expose the PAT"
+            exit 1
+          fi
+          echo "default-branch preflight OK: $ACTUAL_REF"
+
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

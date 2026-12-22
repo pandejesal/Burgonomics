@@ -551,15 +551,40 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   if (typeof chat.title === "string" && attributable) {
     // Only exact ` & `-delimited segments: unanchored replace would mangle
     // another participant whose name merely contains `previous` ("Ada"/"Adam").
-    let rewritten = chat.title
-      .split(" & ")
-      .map((segment) => (segment === previous ? ANONYMISED_NAME : segment))
-      .join(" & ");
+    const segments = chat.title.split(" & ");
+    const matchingIndexes = segments
+      .map((segment, index) => (segment === previous ? index : -1))
+      .filter((index) => index >= 0);
+    let rewritten = chat.title;
+    if (matchingIndexes.length === 1) {
+      rewritten = segments
+        .map((segment) => (segment === previous ? ANONYMISED_NAME : segment))
+        .join(" & ");
+    } else if (matchingIndexes.length > 1) {
+      // Two participants share a display name. participantIds order mirrors
+      // the title's "A & B" order, so rewrite only the deleted user's slot;
+      // without that mapping, leaving the title untouched is safer than
+      // mislabelling a surviving participant.
+      const ids = Array.isArray(chat.participantIds)
+        ? chat.participantIds.filter((id: unknown) => typeof id === "string")
+        : [];
+      const deletedSlot = ids.indexOf(uid);
+      if (deletedSlot >= 0 && segments[deletedSlot] === previous) {
+        const copy = [...segments];
+        copy[deletedSlot] = ANONYMISED_NAME;
+        rewritten = copy.join(" & ");
+      }
+    }
     if (rewritten === chat.title) {
       // Whole-word occurrences the ` & ` rule cannot reach ("Chat with Ada").
       // Word boundaries keep "Adam" intact when the deleted user was "Ada".
       const pattern = new RegExp(`\\b${escapeRegExp(previous)}\\b`, "g");
-      rewritten = chat.title.replace(pattern, ANONYMISED_NAME);
+      const occurrences = chat.title.match(pattern)?.length ?? 0;
+      // A single whole-word hit is attributable; multiple hits with no DM
+      // slot mapping are ambiguous and must not rewrite a survivor's name.
+      if (occurrences === 1) {
+        rewritten = chat.title.replace(pattern, ANONYMISED_NAME);
+      }
     }
     if (rewritten !== chat.title) {
       next.title = rewritten;

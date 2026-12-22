@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import { captureErrorSnapshot } from "../../core/errors";
+import { captureErrorSnapshot, serviceError } from "../../core/errors";
 import { config, assertLivePetpoojaContext } from "../../config/env";
 import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
 import { FieldValue } from "firebase-admin/firestore";
@@ -3696,8 +3696,13 @@ export async function handlePetpoojaWebhookDetailed(
   }
 
   if (!orderId && !posOrderId) {
-    throw new Error(
+    // A permanently unclassifiable payload must be a 4xx, never an endless
+    // 500/retry storm: the vendor would keep redelivering a body nothing can
+    // ever apply (and may disable the callback URL entirely).
+    throw serviceError(
+      "PETPOOJA_CALLBACK_PAYLOAD_INVALID",
       "Missing order_id / orderID in Petpooja status webhook payload",
+      400,
     );
   }
 

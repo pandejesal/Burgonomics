@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `526730c` (historical folder label `2026-12-17`) — **provenance caveat (2026-12-22): partner HEAD has since advanced through `633e292` to `fdb7e30`, so this artifact predates the rules/test hardening and must be rebuilt from current HEAD before it is treated as the production upload candidate**; checklist last reviewed 2026-12-22
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `526730c` (historical folder label `2026-12-17`) — **provenance caveat (2026-12-22): partner HEAD has since advanced through `633e292` to `d0fee74`, so this artifact predates the rules/test hardening and must be rebuilt from current HEAD before it is treated as the production upload candidate**; checklist last reviewed 2026-12-22
 
 ---
 
@@ -140,7 +140,7 @@ All required **binaries** are organized (the
 current signed partner build is a locally signed production build from partner
 HEAD `526730c` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); **provenance caveat
-(2026-12-22): partner HEAD is now `fdb7e30`, so rebuild the signed partner AAB
+(2026-12-22): partner HEAD is now `d0fee74`, so rebuild the signed partner AAB
 from current HEAD before treating this folder as the final production upload
 candidate**; the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
@@ -184,7 +184,7 @@ client-handover/
 > upload that artifact. Partner's `code3` artifact (locally built from
 > HEAD `526730c`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
 > historical; not a CI lane version bump) is a production build but its source
-> `526730c` predates current partner HEAD `fdb7e30` — rebuild the signed partner
+> `526730c` predates current partner HEAD `d0fee74` — rebuild the signed partner
 > AAB from current HEAD before treating it as the final upload candidate; it
 > supersedes the 2026-12-16 `code2` build.
 
@@ -200,13 +200,14 @@ Register these URLs in your third-party developer consoles to receive live updat
 | **Petpooja POS** | Stock / 86-ing webhook | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook` | Out-of-Stock (86ing) updates |
 | **Petpooja POS** | Menu Sync Endpoint | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/menu-sync` | Menu catalog updates |
 | **Razorpay** | Webhook URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook` | `payment.captured`, `payment.failed`, `refund.processed`, `transfer.processed` |
-| **Borzo Logistics** | Webhook Callback URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo` | Delivery updates — **contract-gated**: do not register until the Borzo contract is confirmed |
+| **Borzo Logistics** | Webhook Callback URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo` | Delivery updates — cabinet registration and callback token completed 2026-12-21; route activation still waits for the full rollout (`PETPOOJA_ONLY=true`) |
 | **Shadowfax** | Webhook Callback URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax` | Rider telemetry — **contract-gated**: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first |
 
 > **Deployment state (2026-12-18):** only the **Petpooja-only `api`** is deployed on
-> `burgonomics-prod`, so only the three Petpooja rows can be registered now.
-> Register the Razorpay, Borzo and Shadowfax webhooks after the full API rollout,
-> and only once their contracts are confirmed (see the contract-gated notes above).
+> `burgonomics-prod`, so only the three Petpooja rows can be activated now. The
+> Borzo cabinet callback/token registration is already complete (2026-12-21);
+> its route activation, plus the Razorpay/Borzo/Shadowfax registrations, is
+> gated after the full API rollout and contract confirmation (see the notes above).
 
 > These are the canonical Cloud Functions URLs for the live project
 > `burgonomics-prod` (region `asia-south1`). The real `run.app` / Cloud Run host
@@ -291,7 +292,7 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **Phone Screenshots**: `[NEEDS: authenticated re-capture of the current build (owner/test credentials)]` The existing local PNGs under `client-handover/screens/02-partner-app-new/` are unverified 2026-09 captures (several are identical login screens) and must NOT be uploaded. Re-capture after sign-in, then pick verified screens.
 4. Under **Releases**:
    - Upload `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-     (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`) **only after rebuilding it from current partner HEAD `fdb7e30`** — the 2026-12-20 artifact was built from older source `526730c` and is not the current production upload candidate without that rebuild.
+     (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`) **only after rebuilding it from current partner HEAD `d0fee74`** — the 2026-12-20 artifact was built from older source `526730c` and is not the current production upload candidate without that rebuild.
      The older `2026-12-16/...-code2.aab` is superseded - do not upload it.
    - Review and rollout.
 

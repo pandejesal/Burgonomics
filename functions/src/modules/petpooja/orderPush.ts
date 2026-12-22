@@ -1234,6 +1234,19 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
   return lines;
 }
 
+/**
+ * Legacy capture-era proof for an online order that predates the
+ * `paymentChannel: "razorpay"` marker. `hasCapturedPayment` reads only
+ * server-owned capture evidence, and the walk-in/cash streams are excluded so
+ * a counter tender can never be relabelled ONLINE.
+ */
+function isLegacyCapturedOnlineOrder(order: any): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (order.customerId === "cust_walkin") return false;
+  if (hasServerPaymentChannel(order) || hasServerCashChannel(order)) return false;
+  return hasCapturedPayment(order);
+}
+
 /** One fail-closed interpretation shared by pricing, fee binding and the wire. */
 function resolveKotType(order: any): { orderType: "delivery" | "takeaway" | "dinein"; paymentType: "COD" | "CARD" | "ONLINE" } {
   const raw = String(order?.fulfillmentType || order?.orderType || order?.fulfillment || "").trim().toLowerCase().replace(/[ -]/g, "_");
@@ -1254,7 +1267,10 @@ function resolveKotType(order: any): { orderType: "delivery" | "takeaway" | "din
         : "";
   const paidWalkIn = order?.customerId === "cust_walkin" &&
     walkInActor !== "" && order?.paymentStatus === "completed";
-  const paymentType = order?.paymentChannel === "razorpay" ? "ONLINE" : tender === "cod" || tender === "cash" ? "COD" : paidWalkIn && ["card", "upi", "razorpay"].includes(tender) ? "CARD" : null;
+  // A pre-marker capture has no paymentChannel, so without this arm a paid
+  // legacy order can be queued but can never build a KOT.
+  const legacyCapturedOnline = isLegacyCapturedOnlineOrder(order);
+  const paymentType = order?.paymentChannel === "razorpay" ? "ONLINE" : tender === "cod" || tender === "cash" ? "COD" : paidWalkIn && ["card", "upi", "razorpay"].includes(tender) ? "CARD" : legacyCapturedOnline ? "ONLINE" : null;
   const gaps: PetpoojaStructuralGap[] = [];
   if (!orderType) gaps.push({ field: "Order.details.order_type", reason: `unknown fulfillment type ${raw || "(missing)"}` });
   if (!paymentType) gaps.push({ field: "Order.details.payment_type", reason: `unverified payment type ${tender || "(missing)"}` });
@@ -2381,6 +2397,9 @@ export function isKitchenAdmittedForManualKotPush(order: any): boolean {
   if (hasServerPaymentChannel(order)) return true;
   const code = statusCodeOf(order);
   const accepted = code !== "" && code !== "PLACED" && code !== "PENDING";
+  // Pre-marker capture-era online orders are queue-admitted; the manual retry
+  // surface must be able to repair them too (same server-owned capture proof).
+  if (accepted && isLegacyCapturedOnlineOrder(order)) return true;
   if (!requiresServerCaptureForKitchen(order)) {
     if (hasServerCashChannel(order)) return true;
     return (

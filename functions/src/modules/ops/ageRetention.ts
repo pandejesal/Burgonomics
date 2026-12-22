@@ -230,10 +230,6 @@ export function yearsAgoCutoff(nowMs: number, years: number): Date {
   return cutoff;
 }
 
-function isAlreadyMarked(data: Record<string, unknown> | undefined): boolean {
-  return !!data && data.piiAnonymisedAt != null;
-}
-
 /**
  * Reads the persisted last-document-id for a collection. Only a non-empty
  * string is usable; anything else means "start from the beginning", which can
@@ -424,13 +420,10 @@ export async function anonymiseAgedRecordsWorker(
               spec.collection === "support_tickets" && Array.isArray(data.attachments)
                 ? data.attachments
                 : [];
-            // Already marked rows are settled EXCEPT a ticket that still
-            // carries attachment references: an earlier version stamped the
-            // marker while leaving the photos behind, so that one is repaired.
-            if (isAlreadyMarked(data) && attachments.length === 0) {
-              result.skipped += 1;
-              continue;
-            }
+            // Already-marked rows are re-examined on purpose: patch builders
+            // repair data an older build marked but did not fully scrub, and
+            // they return {} when there is nothing left to change. Skipping
+            // them left that residual PII forever.
             const patch = spec.buildPatch(data, uid);
             if (!patch || Object.keys(patch).length === 0) {
               result.skipped += 1;

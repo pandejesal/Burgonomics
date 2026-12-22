@@ -205,13 +205,19 @@ export function isCouponRefusal(err: any): boolean {
   return COUPON_REFUSAL_CODES.has(err.code);
 }
 
+/** A coupon code is normalized to at most this many characters. */
+const MAX_COUPON_CODE_LENGTH = 64;
+
 /** The document id for a code. Codes are case-insensitive; storage is upper. */
 export function normalizeCouponCode(raw: unknown): string {
   const normalized = String(raw ?? "")
     .trim()
     .toUpperCase()
-    .replace(/\s+/g, "")
-    .slice(0, 64);
+    .replace(/\s+/g, "");
+  // Reject over-length codes instead of truncating them: truncation can
+  // silently alias two different requested codes (and turn an invalid
+  // document id into a valid, unintended one).
+  if (normalized.length > MAX_COUPON_CODE_LENGTH) return "";
   // A code is normalized (upper, whitespace removed, max 64) and used as a
   // Firestore document id: reject path separators, dot segments, reserved
   // `__.*__` and control characters, while keeping legacy ids with punctuation

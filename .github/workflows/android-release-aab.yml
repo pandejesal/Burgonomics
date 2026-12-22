@@ -48,7 +48,7 @@ on:
           - customer
           - partner
       ref:
-        description: "App-repo branch/tag to build"
+        description: "App-repo branch to build (must be main - the only signed source)"
         required: false
         type: string
         default: main
@@ -171,6 +171,13 @@ jobs:
           case "$APP_REF" in
             *[!A-Za-z0-9._/-]*) echo "::error::ref '$APP_REF' has unsupported characters"; exit 1 ;;
           esac
+          # A signed release must come from the app repositories' only long-
+          # lived branch. A feature branch could execute its own Gradle code
+          # while the production keystore is decoded.
+          if [ "$APP_REF" != "main" ]; then
+            echo "::error::ref '$APP_REF' refused - signed AAB builds may only use main"
+            exit 1
+          fi
 
       - name: Checkout app sources (${{ inputs.ref }})
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

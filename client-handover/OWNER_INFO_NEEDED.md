@@ -111,8 +111,9 @@ HL Road (Navrangpura): ___ | other live outlets: ___
   (`asia-south1`) only. Confirm the printed policy matches the owner's decision.
   `src/features/legal/content/legalContent.ts`
   Confirmed: ___
-- [ ] **B5. About → restaurant wording** — `PANCHTATVA FOODS (trading as
-  Burgonomics) / FSSAI-licensed & regularly audited kitchens`. Confirm.
+- [ ] **B5. About → restaurant wording** - `PANCHTATVA FOODS (trading as
+  Burgonomics)` followed by `Vegetarian kitchens`. Confirm the shipped wording
+  (no FSSAI/audit claim is made on that page).
   `src/routes/about.tsx`
   Confirmed: ___
 
@@ -127,7 +128,8 @@ HL Road (Navrangpura): ___ | other live outlets: ___
 
 - [ ] **D1. Our story** (two paragraphs, about page) `src/routes/about.tsx`
   Approved / edits: ___
-- [ ] **D2. "100% Pure Veg" promise** + zero-cross-contamination claim
+- [ ] **D2. "100% Pure Veg" promise** (the app deliberately makes no
+  zero-cross-contamination claim; adding one would need new copy and evidence)
   `src/core/constants/app.ts`, `src/features/legal/content/legalContent.ts`
   Approved / edits: ___
 - [ ] **D3. Home trust guarantees** ("Mascot Approved" etc.)

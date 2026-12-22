@@ -191,7 +191,7 @@ Follow this strict sequential order. Do not skip steps.
 - **Android Debug Bridge (ADB)**: Version 37.0.0 installed at `%LOCALAPPDATA%/Android/Sdk/platform-tools/adb.exe`, but no physical device is currently attached/authorized.
 - **Porter Retirement**: Porter is completely retired. `config.porter.enabled` in `functions/src/config/env.ts` defaults to `false`. It requires exact string `"true"` to enable full dispatch. There is no history-only mode; direct quotes/bookings return `409 PORTER_RETIRED`.
 - **Dispatch Topology**: Active 3PL providers are Borzo and Shadowfax, plus restaurant-selected in-house delivery via `POST /orders/manualDispatch` (`dispatchType: "manual_branch_terminal"`, `deliveryStatus: "dispatched"`).
-- **In-House Delivery vs Takeaway**: Restaurant-selected in-house delivery is handled by restaurant staff riders; it is NEVER customer pickup / takeaway. The Partner UI in-house control is gated by `VITE_INHOUSE_RIDERS_ENABLED` (default false); `burgonomics-partner/src/pages/DeliveryQueuePage.tsx:155` reads `appConfig.featureFlags.inHouseRidersEnabled`, parsed in `burgonomics-partner/src/core/config/env.ts:125`. Until enabled by configuration, `POST /orders/manualDispatch` is the only path.
+- **In-House Delivery vs Takeaway**: Restaurant-selected in-house delivery is handled by restaurant staff riders; it is NEVER customer pickup / takeaway. The Partner UI in-house control is gated by `VITE_INHOUSE_RIDERS_ENABLED` (default false); `burgonomics-partner/src/pages/DeliveryQueuePage.tsx:158` reads `appConfig.featureFlags.inHouseRidersEnabled`, parsed in `burgonomics-partner/src/core/config/env.ts:126`. Until enabled by configuration, `POST /orders/manualDispatch` is the only path.
 
 ---
 
@@ -217,8 +217,9 @@ Commands must be executed from clean working trees or isolated worktrees.
 
 ### Current HEAD state (2026-12-22)
 
-- Current reviewed code HEADs: root code `1a5795f` (includes rules/tooling/functions sixth-wave fixes; canonical + both app mirrors rules byte-identical SHA-256 `974D197B…`; this docs snapshot is committed immediately afterward on root `main`), customer `1f9c405c`, partner `fdb7e30`. This supersedes earlier 2026-12-22 snapshots (root `18f8461` / `b2480b86`, customer `21643186`, partner `633e292`).
-- Root `npm test`: 655 guard tests pass locally (2026-12-22; `shared` 34/34). Root guard suites + Functions CI + Web E2E were green at `b2480b86`; root `1a5795f` Root guards + Functions CI (including emulator jobs) are green; customer CI + iOS Build green at `1f9c405c`; partner CI green at `75b45acd`, and at `fdb7e30` rules mirror parity, web build/typecheck/lint/unit suite, Android debug and secret scan are green (iOS simulator runner still queued). Earlier green: Root guards + Functions CI at `63f0c4f`, customer CI + iOS at `39bda33f`, partner web/rules/Android at `df17d31`.
+- Current reviewed code HEADs: root code `ff7a34d0` (includes seventh-wave workflow/CSP/tooling/functions hardening; canonical + both app mirrors rules byte-identical SHA-256 `974D197B…`; this docs snapshot is committed immediately afterward on root `main`), customer `899cf422`, partner `d0fee74`. This supersedes earlier 2026-12-22 snapshots (root `1a5795f` / `b2480b86`, customer `1f9c405c`, partner `fdb7e30`).
+- Root `npm test`: 667 guard tests pass locally (2026-12-22; `shared` 34/34). Root guard suites + Functions CI + Web E2E were green through sixth wave (`3f6a2f9`); Functions full suite at `ff7a34d0`: 6821 passed / 9 skipped (594 files; build exit 0). Customer affected suites at `899cf422`: 57 tests pass, tsc 0, lint 0 errors; partner affected suites at `d0fee74`: 90 tests + 33 script guards pass, typecheck 0, lint 0 errors, staging build/budget pass, and partner CI is green at `d0fee745`. Customer CI/iOS and root CI runs for the current HEADs are recorded after completion in the launch ledger; no production deploy was made.
+- **Seventh wave highlights:** staff-only release/deploy workflows now prove `storage.rules` in the emulator for storage scopes, enforce default-branch and `--ignore-scripts`, validate real JKS `FEEDFEED` magic, extract harness gate scripts from the base commit, and align partner hosting CSP with Firebase Auth/reCAPTCHA (`*.firebaseapp.com`, `recaptcha.google.com`, `apis.google.com`). Functions add shared single-segment doc-id validation (ticket punctuation preserved, 512-char refund cursor, 500-char token/cursor caps, normalized coupon codes, store public-doc bounds, non-trim delivery OTP), typed route errors/limiters, strict-priority branch scope, ticket message clock-skew guard, inbox tri-state leases, delivery-mirror dedupe, chat nested anonymisation, promo consent fail-closed, age-retention evidence delete-before-commit, failed-only notice retry and tier-aware manual escalation alert retry. Customer fixes guest table/instruction handoff, cart sanitizer legacy shapes, and same-uid re-login PaymentRepository fencing via `currentIdentityEpoch()`. Partner fails closed on construction-time storage quota, clears memory fallback via the reset registry, merges concurrent outbox enqueues, and reports honest KDS acknowledged-retirement persistence failures. Low residuals: customer `.example` runtime fallbacks fail closed in production (staging warns) and the redacted browser-error beacon to `/api/error-report` has no deployed route.
 - Partner CI and the Secret history scan succeeded on `7466ff7`; partner CI succeeded on `1d3bdae`; customer CI succeeded on `b2345ac8` (historical).
 - The commit-pinned counts below are historical gate evidence: re-run the commands at the current HEAD instead of treating them as today's totals.
 
@@ -251,7 +252,7 @@ npm run test:budget:mobile
 - Focused suites:
   - Payments truth: `npx vitest run tests/server-payment-truth-guards.test.ts tests/paid-order-finalization.test.ts tests/payment-response-wire.test.ts tests/order-service-auth-isolation.test.ts` (focused payment-truth set; the lane 08 full gate at `98c8dc4` was 93 files / 695 tests).
   - Address truth: `npx vitest run tests/address-persistence-failures.test.ts src/routes/profile.addresses.test.tsx` (56 focused passed).
-  - Menu & touch a11y: `npx vitest run src/features/menu/components/MenuProductCard.test.tsx src/features/menu/components/CategoryNavRail.test.tsx src/features/menu/components/QuantityStepper.test.tsx src/features/favorites/components/FavoriteHeart.test.tsx src/features/menu/utils/categorySwipe.test.ts tests/search-state-races.test.ts` (12 files, 89 passed; red: 5 files / 21 failed).
+  - Menu & touch a11y: `npx vitest run src/features/menu/components/MenuProductCard.test.tsx src/features/menu/components/CategoryNavRail.test.tsx src/features/menu/components/QuantityStepper.test.tsx src/features/favorites/components/FavoriteHeart.test.tsx src/features/menu/utils/categorySwipe.test.ts tests/search-state-races.test.ts` (6 files; a subset of the lane-03 focused run recorded at line 77).
 
 ### Partner App (`burgonomics-partner/`)
 
@@ -263,7 +264,7 @@ with `&&` — and stop on the first non-zero exit:
 # Native/release guards (workflow validators, AASA, native config, dependency, rules mirror)
 node --test "scripts/*.test.cjs" "scripts/*.test.mjs" "tests/rules-mirror.workflow.test.mjs"
 # Python archive/privacy guards (use `python` on Windows when `python3` is not on PATH)
-python3 -m unittest discover -s scripts -p "test_*.py"
+python -m unittest discover -s scripts -p "test_*.py"
 # Staging compile check (CI web job) + boot-weight guard over the dist/ it wrote
 npm run build -- --mode staging
 npm run check:budget
