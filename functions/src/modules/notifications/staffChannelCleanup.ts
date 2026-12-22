@@ -120,6 +120,21 @@ export async function releaseStaffNotificationChannels(params: {
           : String((typeof doc?.data === "function" ? doc.data() : doc?.data)?.token ?? "");
       if (!token) return;
       result.attemptedTokens += 1;
+      // Server-tracked topic membership is the authoritative superset: a
+      // brand/support token may have subscribed to an arbitrary branch topic
+      // that the previous-scope diff cannot enumerate. Release both.
+      const trackedRaw = (typeof doc?.data === "function" ? doc.data() : doc?.data)?.topics;
+      const trackedTopics = Array.isArray(trackedRaw)
+        ? trackedRaw.filter(
+            (topic): topic is string =>
+              typeof topic === "string" &&
+              /^(branch_[A-Za-z0-9_-]+_(orders|tickets)|regional_managers|superadmins|tickets_escalated)$/.test(topic),
+          )
+        : [];
+      const topicsToRelease = [...new Set([...releaseTopics, ...trackedTopics])];
+      for (const topic of topicsToRelease) {
+        if (!result.releasedTopics.includes(topic)) result.releasedTopics.push(topic);
+      }
 
       // The device_tokens row is the ONLY handle a retry has to reach this
       // token's residual FCM topic subscriptions (FCM has no reverse lookup).
@@ -128,7 +143,7 @@ export async function releaseStaffNotificationChannels(params: {
       // clean. Only unregister once EVERY stale topic was released.
       let allTopicsReleased = true;
       if (unsubscribe) {
-        for (const topic of releaseTopics) {
+        for (const topic of topicsToRelease) {
           try {
             const topicResult: any = await unsubscribe(token, topic);
             // FCM's unsubscribe resolves a response object on partial/failed
@@ -154,13 +169,13 @@ export async function releaseStaffNotificationChannels(params: {
         }
       } else {
         allTopicsReleased = false;
-        result.topicUnsubscribeFailures += releaseTopics.length;
+        result.topicUnsubscribeFailures += topicsToRelease.length;
         result.errors.push("topic_unsubscribe_failed:unavailable");
       }
 
       if (allTopicsReleased) {
         try {
-          await unregisterDeviceToken({ token, uid });
+          await unregisterDeviceToken({ token, uid, releaseTopics: false });
           result.removedTokens += 1;
         } catch (err) {
           result.tokenRemovalFailures += 1;

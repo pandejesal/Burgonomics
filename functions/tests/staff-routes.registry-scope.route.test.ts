@@ -49,6 +49,11 @@ const h = vi.hoisted(() => {
       if (value && typeof value === "object" && "__arrayUnion" in (value as any)) {
         const item = (value as any).__arrayUnion;
         next[key] = [...(Array.isArray(next[key]) ? next[key] : []), item];
+      } else if (value && typeof value === "object" && "__arrayRemove" in (value as any)) {
+        const drop = (value as any).__arrayRemove;
+        next[key] = (Array.isArray(next[key]) ? next[key] : []).filter(
+          (entry: unknown) => entry !== drop,
+        );
       } else if (value === "MOCK_DELETE") {
         delete next[key];
       } else {
@@ -146,6 +151,7 @@ vi.mock("firebase-admin", () => {
     serverTimestamp: () => "MOCK_SERVER_TIMESTAMP",
     increment: (n: number) => ({ __increment: n }),
     arrayUnion: (item: unknown) => ({ __arrayUnion: item }),
+    arrayRemove: (item: unknown) => ({ __arrayRemove: item }),
     delete: () => "MOCK_DELETE",
   };
   const firestoreFn: any = vi.fn(() => h.db);

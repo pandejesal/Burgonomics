@@ -9,6 +9,8 @@ import {
   type AnonymisationIdentifiers,
 } from "./accountAnonymisation";
 import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
+import { releaseStaffNotificationChannels } from "../notifications/staffChannelCleanup";
+import { authoritativeBranchScope } from "../notifications/topics";
 
 const GUEST_CART_ID_PREFIXES = ["anon_", "guest_"] as const;
 const GUEST_CART_BATCH_LIMIT = 500;
@@ -153,6 +155,32 @@ async function purgeSubcollections(parentRef: any, label: string): Promise<boole
   return ok;
 }
 
+/**
+ * Previous staff fan-out scope for a deleted account. FCM subscriptions live
+ * on the device token, not on the Firestore row, so deleting the account must
+ * unsubscribe the topics its old role could have held. Read the authority
+ * before the cleanup batch removes admins/{uid} / resets users/{uid}.
+ */
+async function previousDeletedStaffScope(uid: string) {
+  try {
+    const [adminSnap, userSnap] = await Promise.all([
+      db.collection("admins").doc(uid).get(),
+      db.collection("users").doc(uid).get(),
+    ]);
+    const data = adminSnap.exists ? adminSnap.data() || {} : userSnap.exists ? userSnap.data() || {} : {};
+    const role = typeof data.role === "string" ? data.role : undefined;
+    if (!role || role === "customer") return null;
+    const branchIds = authoritativeBranchScope(data);
+    return {
+      role,
+      branchIds,
+      isBrandAdmin: data.isBrandAdmin === true || role === "brand_owner" || role === "developer",
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Removes the device-token identity docs bound to a deleted account. */
 async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
   try {
@@ -232,6 +260,7 @@ export async function onUserDeletedCleanup(
     : true;
   let ok = true;
   if (!persisted) ok = false;
+  const previousStaffScope = await previousDeletedStaffScope(uid);
 
   // Belt-and-braces: deletion destroys Auth tokens, but revoke anyway in
   // case this ever runs pre-deletion.
@@ -299,8 +328,28 @@ export async function onUserDeletedCleanup(
     console.warn(`[Auth Cleanup] Error cleaning up deleted user ${uid}:`, (err as any)?.message || err);
   }
 
-  // 4. Device tokens: stop push delivery to the deleted account.
-  if (!(await deleteDeviceTokensForUser(uid))) ok = false;
+  // 4. Device tokens: unsubscribe the old staff fan-out topics FIRST (FCM
+  // subscriptions live on the token, not the Firestore row), then remove the
+  // token identity rows. If an unsubscribe fails, keep the rows so a retry has
+  // the only handle that can reach those subscriptions.
+  let unsubscribeFailed = false;
+  if (previousStaffScope) {
+    try {
+      const release = await releaseStaffNotificationChannels({
+        uid,
+        previous: previousStaffScope,
+        next: null,
+      });
+      if (release.status === "failed") {
+        unsubscribeFailed = true;
+        ok = false;
+      }
+    } catch {
+      unsubscribeFailed = true;
+      ok = false;
+    }
+  }
+  if (!unsubscribeFailed && !(await deleteDeviceTokensForUser(uid))) ok = false;
 
   // 5. Customer profile + its PII (addresses live in subcollections too).
   try {

@@ -88,6 +88,8 @@ export async function registerDeviceToken(params: {
    * copied to any other token, and never used to infer prefs here.
    */
   installationId?: string | null;
+  /** Registry/claims role at registration time; used for broadcast audience split. */
+  role?: string | null;
 }): Promise<DeviceTokenRegisterResult> {
   const { token, platform, appVersion } = params;
   const uid = params.uid;
@@ -127,6 +129,11 @@ export async function registerDeviceToken(params: {
       appVersion: appVersion ?? null,
       updatedAt: FieldValue.serverTimestamp(),
     };
+    const role = typeof params.role === "string" && params.role.trim() ? params.role.trim() : "";
+    if (role) {
+      doc.role = role;
+      doc.isStaff = role !== "customer";
+    }
     // Only stamp when the client actually supplied it. A re-register without
     // installationId never clears a previously stamped value (merge:true) and
     // no mass backfill is performed for legacy docs.

@@ -3886,7 +3886,14 @@ app.post("/notifications/registerToken", requireAuth, validateBody(registerToken
     // foreign/ownerless binding refuses race-safe, and the exact wire
     // contract (200 {success}, generic 409) is pinned by httpResponseFor's
     // unit tests.
-    const result = await registerDeviceToken({ token, uid, platform, appVersion, installationId });
+    const result = await registerDeviceToken({
+      token,
+      uid,
+      platform,
+      appVersion,
+      installationId,
+      role: typeof (req.user as any)?.role === "string" ? (req.user as any).role : null,
+    });
     const http = httpResponseFor(result);
     res.status(http.status).json(http.body);
   } catch (err: any) {
@@ -4053,6 +4060,24 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
       clean.map((topic) => messaging.subscribeToTopic(token, topic))
     );
     const failures = results.filter((r) => r.failureCount > 0).length;
+    const subscribed = clean.filter((_, index) => !results[index]?.failureCount);
+    if (subscribed.length > 0) {
+      // Track the credential's topic membership server-side: FCM exposes no
+      // reverse lookup, so an account deletion/demotion can release only what
+      // it can enumerate. A missing write is non-fatal (the push still works),
+      // so this can never turn a successful subscribe into a 500.
+      try {
+        await db.collection("device_tokens").doc(token).set(
+          {
+            topics: FieldValue.arrayUnion(...subscribed),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      } catch {
+        /* best effort: the subscription itself already landed */
+      }
+    }
     res.status(200).json({ success: failures === 0, subscribed: clean, failures });
   } catch (err: any) {
     respondInternalError(res, err, {
@@ -4102,6 +4127,23 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
       clean.map((topic) => messaging.unsubscribeFromTopic(token, topic))
     );
     const failures = results.filter((r) => r.failureCount > 0).length;
+    const unsubscribed = clean.filter((_, index) => !results[index]?.failureCount);
+    if (unsubscribed.length > 0) {
+      // Prune the ledger too. Non-fatal: a surviving entry only widens a later
+      // cleanup's release set (a superset is safe), while a 500 here would
+      // report a successful unsubscribe as failed.
+      try {
+        await db.collection("device_tokens").doc(token).set(
+          {
+            topics: FieldValue.arrayRemove(...unsubscribed),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      } catch {
+        /* best effort */
+      }
+    }
     res.status(200).json({ success: failures === 0, unsubscribed: clean, failures });
   } catch (err: any) {
     respondInternalError(res, err, {

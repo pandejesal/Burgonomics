@@ -1,5 +1,5 @@
 import { FieldValue } from "firebase-admin/firestore";
-import { db } from "../../core/firebase";
+import { db, messaging } from "../../core/firebase";
 import { isValidFirebaseTokenDocId, isValidFirestoreDocId } from "../../core/docIds";
 
 /**
@@ -68,10 +68,32 @@ import { isValidFirebaseTokenDocId, isValidFirestoreDocId } from "../../core/doc
  */
 const HOLDERS_PAGE_LIMIT = 20;
 
+/**
+ * Topics this server publishes to. A device's ledger row records the set it
+ * subscribed to (`/notifications/subscribe`), because FCM has no reverse
+ * lookup: without that record a logout can only guess. Anything outside this
+ * vocabulary is ignored (never forwarded to the FCM API).
+ */
+const TRACKED_TOPIC_RE =
+  /^(branch_[A-Za-z0-9_-]+_(orders|tickets)|regional_managers|superadmins|tickets_escalated)$/;
+
+function trackedTopicsOf(data: Record<string, unknown> | undefined): string[] {
+  const raw = data?.topics;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (topic): topic is string => typeof topic === "string" && TRACKED_TOPIC_RE.test(topic),
+  );
+}
 
 export async function unregisterDeviceToken(params: {
   token: string;
   uid?: string;
+  /**
+   * Release the FCM topics recorded on this token's ledger row before the row
+   * is destroyed (default true). Callers that already unsubscribed the same
+   * set (staffChannelCleanup) pass false so the FCM API sees each topic once.
+   */
+  releaseTopics?: boolean;
 }): Promise<{ success: boolean; removedFromUsers: number }> {
   const { token, uid } = params;
   if (!isValidFirebaseTokenDocId(token)) {
@@ -88,6 +110,25 @@ export async function unregisterDeviceToken(params: {
   }
 
   const tokenRef = db.collection("device_tokens").doc(token);
+
+  /**
+   * Topic membership recorded on the row being detached. FCM keeps
+   * subscriptions on the token itself, so deleting the ledger row without
+   * unsubscribing leaves a logged-out (or since-reassigned) phone receiving
+   * that branch's KOT/ticket fan-out with no server-side handle left to
+   * release it. Captured inside the gate transaction, under proven ownership.
+   */
+  let detachedTopics: string[] = [];
+  const releaseDetachedTopics = async (): Promise<void> => {
+    if (params.releaseTopics === false || detachedTopics.length === 0) return;
+    const fcm: any = messaging as any;
+    if (typeof fcm?.unsubscribeFromTopic !== "function") return;
+    // Best effort: logout must never fail because a transport call did. A
+    // survivor still re-subscribes on the next app launch under its own owner.
+    await Promise.allSettled(
+      detachedTopics.map((topic) => fcm.unsubscribeFromTopic(token, topic)),
+    );
+  };
 
   // Atomic ownership gate: compare stored owner != uid BEFORE the delete,
   // inside the same transaction that performs the delete. A token doc being
@@ -111,6 +152,7 @@ export async function unregisterDeviceToken(params: {
         const listed =
           Array.isArray(callerData.fcmTokens) && callerData.fcmTokens.includes(token);
         if (listed) {
+          detachedTopics = trackedTopicsOf(snap.data() ?? {});
           tx.delete(tokenRef);
           return "ownerless_remediated" as const;
         }
@@ -119,6 +161,7 @@ export async function unregisterDeviceToken(params: {
       return "ownerless" as const;
     }
     if (!uid || owner !== uid) return "foreign" as const;
+    detachedTopics = trackedTopicsOf(snap.data() ?? {});
     tx.delete(tokenRef);
     return "deleted" as const;
   });
@@ -184,12 +227,14 @@ export async function unregisterDeviceToken(params: {
   };
 
   if (gate === "deleted") {
+    await releaseDetachedTopics();
     return { success: true, removedFromUsers: await scrubHolders() };
   }
   if (gate === "ownerless_remediated") {
     // The exact token was detached for a caller proven by its fan-out
     // history; keep the constant non-owner response (no oracle) but still
     // clean every holder list so the token is truly free to re-register.
+    await releaseDetachedTopics();
     await scrubHolders();
     return { success: true, removedFromUsers: 0 };
   }
