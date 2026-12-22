@@ -281,6 +281,17 @@ export async function queueCounterReturnCorrectionInTx(tx: FirebaseFirestore.Tra
 }
 
 /**
+ * A delivered-COD cash hand-back reduces the same receipt fields read by
+ * settlementMath, so a closed month needs the same regeneration. Call only on
+ * the forward path inside the return transaction (replays write nothing).
+ */
+export async function queueCodCashReturnCorrectionInTx(tx: FirebaseFirestore.Transaction, orderId: string,
+  order: FirebaseFirestore.DocumentData, refundId: string) {
+  if (!refundId) return;
+  await queueMonthCorrectionInTx(tx, orderId, order.branchId, order.settlementEffectiveAtMs, "refund");
+}
+
+/**
  * Requires the order lock. The statement itself is the durable publication receipt.
  *
  * `caller` is the human who asked for this regeneration (the retry route, which

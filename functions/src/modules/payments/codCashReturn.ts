@@ -5,6 +5,7 @@ import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware
 import { writeAuditLog } from "../audit/auditLog";
 import { refundedPaiseOf } from "../orders/cancelRefundObligation";
 import { resolveCashAmount } from "../settlements/cashEvidence";
+import { queueCodCashReturnCorrectionInTx } from "./settlementCaptureRecovery";
 
 /**
  * Delivered-COD cash hand-back: the branch physically returned collected cash
@@ -524,6 +525,11 @@ export async function recordCodCashReturn(
       },
       { merge: true }
     );
+
+    // A closed settlement month that already pays/charges commission must
+    // regenerate from the reduced receipt; otherwise the branch keeps paying
+    // commission on cash it already handed back.
+    await queueCodCashReturnCorrectionInTx(tx, orderId, order, refundId);
 
     return {
       result: {

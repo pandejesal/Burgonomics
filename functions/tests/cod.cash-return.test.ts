@@ -17,6 +17,7 @@ import { resolve } from "node:path";
 const h = vi.hoisted(() => {
   const orders = new Map<string, any>();
   const refunds = new Map<string, any>();
+  const settlements = new Map<string, any>();
   const audits: any[] = [];
 
   const isDelete = (v: any) =>
@@ -35,12 +36,12 @@ const h = vi.hoisted(() => {
 
   const tx = {
     async get(ref: any) {
-      const store = ref.kind === "orders" ? orders : refunds;
+      const store = ref.kind === "orders" ? orders : ref.kind === "refunds" ? refunds : settlements;
       const value = store.get(ref.id);
       return { exists: value !== undefined, data: () => value };
     },
     set(ref: any, data: any, opts?: any) {
-      const store = ref.kind === "orders" ? orders : refunds;
+      const store = ref.kind === "orders" ? orders : ref.kind === "refunds" ? refunds : settlements;
       store.set(ref.id, apply(store.get(ref.id) || {}, data, opts?.merge === true));
     },
   };
@@ -61,7 +62,7 @@ const h = vi.hoisted(() => {
     collection,
     runTransaction: async (fn: any) => fn(tx),
   };
-  return { orders, refunds, audits, db };
+  return { orders, refunds, settlements, audits, db };
 });
 
 vi.mock("../src/core/firebase", () => ({ db: h.db, auth: {}, messaging: {} }));
@@ -133,6 +134,7 @@ function statementOf(summary: ReturnType<typeof summarizeSettlementOrders>) {
 beforeEach(() => {
   h.orders.clear();
   h.refunds.clear();
+  h.settlements.clear();
   h.audits.length = 0;
 });
 
@@ -189,6 +191,10 @@ describe("recordCodCashReturn — service contract", () => {
       refundedTotalPaise: 5_000,
       refundLedger: { [expectedId]: 5_000 },
     });
+    // A closed settlement month must regenerate from the reduced receipt.
+    const marker = h.settlements.get("b1_2026-11");
+    expect(marker?.pending && Object.keys(marker.pending)).toHaveLength(1);
+    expect([...h.settlements.keys()].some((key) => key.startsWith("refund-"))).toBe(true);
     expect(h.audits).toHaveLength(1);
     expect(h.audits[0]).toMatchObject({
       action: "cod_cash_return_completed",
