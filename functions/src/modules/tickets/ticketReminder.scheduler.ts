@@ -578,6 +578,34 @@ export async function checkTicketInactivityReminders(): Promise<{
     cursorDoc = lastDoc;
   }
 
+  // Stuck pending markers on very old tickets can still fill the oldest-first
+  // window. Always sample the newest tickets too, so a long-lived marker can
+  // never starve a newly opened/escalated ticket from the same run.
+  try {
+    let recentQuery: any = db
+      .collection("support_tickets")
+      .where("status", "in", ["open", "escalated", "in_progress"])
+      .orderBy("createdAt", "desc")
+      .limit(20);
+    const recent = await recentQuery.get();
+    for (const doc of recent?.docs ?? []) {
+      if (seenDocIds.has(doc.id)) continue;
+      seenDocIds.add(doc.id);
+      if (
+        currentTier(doc.data()) === FINAL_TIER &&
+        !pendingEscalationAlert(doc.data()) &&
+        !pendingCustomerReplyAlert(doc.data())
+      ) {
+        continue;
+      }
+      candidateDocs.push(doc);
+    }
+  } catch (err: any) {
+    logger.warn(
+      `[Ticket Escalator] newest-ticket sweep failed: ${err?.message || err}`
+    );
+  }
+
   const now = Date.now();
   let remindedCount = 0;
   const escalationEvents: Array<{ doc: any; targetTier: TicketEscalationTier }> = [];
@@ -869,6 +897,24 @@ export async function checkTicketInactivityReminders(): Promise<{
     const data = typeof doc?.data === "function" ? doc.data() || {} : {};
     const eventId = pendingCustomerEscalationNotice(data);
     if (!eventId) continue;
+    // The notice is current only while the ticket is still escalated. A reopen
+    // or resolution after a failed send must not deliver a stale "escalated"
+    // page; clear the marker instead.
+    const status = String(
+      data.status && typeof data.status === "object" ? data.status.code : data.status ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    if (status !== "escalated") {
+      try {
+        await clearPendingCustomerEscalationNotice(doc.ref, eventId);
+      } catch (err: any) {
+        logger.warn(
+          `[Ticket Escalator] Failed to clear stale escalation notice for ${doc.id}: ${err?.message || err}`
+        );
+      }
+      continue;
+    }
     customerEscalationNoticeRefs.push({
       ref: doc.ref,
       jobIndex: alertJobs.length,
@@ -892,6 +938,21 @@ export async function checkTicketInactivityReminders(): Promise<{
     const data = typeof doc?.data === "function" ? doc.data() || {} : {};
     const marker = pendingResolutionNotice(data);
     if (!marker) continue;
+    const status = String(
+      data.status && typeof data.status === "object" ? data.status.code : data.status ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    if (status !== "resolved" && status !== "closed") {
+      try {
+        await clearPendingResolutionNotice(doc.ref, marker.eventId);
+      } catch (err: any) {
+        logger.warn(
+          `[Ticket Escalator] Failed to clear stale resolution notice for ${doc.id}: ${err?.message || err}`
+        );
+      }
+      continue;
+    }
     resolutionNoticeRefs.push({
       ref: doc.ref,
       jobIndex: alertJobs.length,
