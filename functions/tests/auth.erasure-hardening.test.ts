@@ -474,6 +474,75 @@ describe("incomplete erasure reconciliation sweep", () => {
     expect(row.evidenceReArmedAt).toBeTruthy();
     warn.mockRestore();
   });
+
+  it("completes a swept row whose ledger records an authoritatively checked-empty identity", async () => {
+    store.set(`users/${UID}`, {
+      name: "Ada Lovelace",
+      fullName: "Ada Lovelace",
+      email: "unverified@example.com",
+      addresses: [{ line1: "1 Secret Street" }],
+      fcmTokens: ["tok_1"],
+      role: "customer",
+    });
+    store.set(`${ANONYMISATION_LEDGER}/${UID}`, {
+      uid: UID,
+      complete: false,
+      completedAt: null,
+      lastRunAt: 100,
+      identityChecked: true,
+      failed: 0,
+      remaining: 0,
+    });
+
+    const stats = await resweepIncompleteErasuresWorker({ now: () => control.nowMs });
+    expect(stats).toMatchObject({ scanned: 1, completed: 1, retried: 0 });
+
+    const user = store.get(`users/${UID}`);
+    expect(user.isDeleted).toBe(true);
+    expect(user.name).toBe("Deleted User");
+    expect(user.email).toBeUndefined();
+    expect(user.fullName).toBeUndefined();
+    expect(user.addresses).toEqual([]);
+    expect(user.fcmTokens).toBeUndefined();
+
+    const row = ledger(UID);
+    expect(row.complete).toBe(true);
+    expect(row.identityChecked).toBeUndefined();
+  });
+
+  it("fails closed on a sweep when identity copies are genuinely unavailable", async () => {
+    store.set(`users/${UID}`, {
+      name: "Ada Lovelace",
+      email: "ada@example.com",
+      phone: "+919800000001",
+      role: "customer",
+    });
+    store.set(`${ANONYMISATION_LEDGER}/${UID}`, {
+      uid: UID,
+      complete: false,
+      completedAt: null,
+      lastRunAt: 100,
+      failed: 0,
+      remaining: 0,
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const stats = await resweepIncompleteErasuresWorker({ now: () => control.nowMs });
+    expect(stats.completed).toBe(0);
+    expect(stats.retried).toBe(1);
+
+    // The one copy that could still locate phone/email-only rows is retained.
+    const user = store.get(`users/${UID}`);
+    expect(user.email).toBe("ada@example.com");
+    expect(user.phone).toBe("+919800000001");
+    expect(user.isDeleted).toBeUndefined();
+    const row = ledger(UID);
+    expect(row.complete).toBe(false);
+    expect(row.resweepAttempts).toBe(1);
+    expect(row.incompleteScopes).toContain("coin_transactions");
+    expect(row.incompleteScopes).toContain("admin_audit_logs");
+    warn.mockRestore();
+  });
 });
 
 describe("email-only account erasure", () => {

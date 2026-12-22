@@ -5028,6 +5028,12 @@ export const onAuthUserDeletedCleanup = functionsV1
     // client-writable users/{uid} profile. A phone number on an Auth record is
     // phone-auth verified; an email is only trusted when Auth marked it
     // verified (an unverified signup email is attacker-chosen too).
+    //
+    // Passing the object (even with both fields null) is the authoritative
+    // "Auth identity was checked" signal `onUserDeletedCleanup` requires:
+    // deleting an account with only an unverified email and no phone must
+    // still sanitise users/{uid} instead of deferring forever as if the
+    // identity read had failed.
     const ok = await onUserDeletedCleanup(deletedUser.uid, {
       email: deletedUser.emailVerified === true ? deletedUser.email ?? null : null,
       phone: deletedUser.phoneNumber ?? null,

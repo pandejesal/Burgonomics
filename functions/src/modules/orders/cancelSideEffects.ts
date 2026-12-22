@@ -1,6 +1,7 @@
 import { captureErrorSnapshot } from "../../core/errors";
 import { db } from "../../core/firebase";
 import { releaseBoundDeliveryQuote } from "../payments/deliveryQuotes";
+import { pendingCancelBlocking } from "../dispatch/dispatch.cancelPending";
 // NOTE: no static import of couponAuthority — a top-level import would load
 // (and could fault) that module before any try/catch here runs, defeating the
 // dynamic-import fault isolation in step 4 below. It is imported lazily there.
@@ -273,6 +274,17 @@ export async function applyCancelSideEffects(input: {
     // Only a LIVE binding is worth a remote cancel; a delivered booking is a
     // real fulfilment and must never be cancelled from a late order flip.
     const liveBooking = provider && providerOrderId && live.deliveryStatus !== "delivered";
+    // A parked ambiguous create (needs_reconciliation / pending correlation) or
+    // an unconfirmed provider cancel can leave NO bound provider id while a
+    // remote rider is still live. Reporting that as `no_live_booking` was a
+    // silent lie — escalate it for manual provider verification instead.
+    const reconciliationPending =
+      live.dispatchStatus === "needs_reconciliation" ||
+      live.porterDispatchStatus === "needs_reconciliation" ||
+      (live.dispatchPendingCorrelation !== null &&
+        live.dispatchPendingCorrelation !== undefined) ||
+      !!pendingCancelBlocking(live) ||
+      (live.dispatchCancelPending !== null && live.dispatchCancelPending !== undefined);
     if (input.skipCourier === true) {
       result.providerCancelSkipped = "already_attempted";
       result.courierCleanup = "attempted";
@@ -291,6 +303,28 @@ export async function applyCancelSideEffects(input: {
         attempt?.state === "pending" || attempt?.state === "dead_lettered"
           ? "failed"
           : "attempted";
+    } else if (reconciliationPending) {
+      result.providerCancelSkipped = "reconciliation_required";
+      result.courierCleanup = "failed";
+      const providerHint =
+        (typeof live.dispatchProvider === "string" && live.dispatchProvider) ||
+        (typeof live.dispatchPendingCorrelation?.provider === "string" &&
+          live.dispatchPendingCorrelation.provider) ||
+        null;
+      const alertKey = orderId.replace(/[^A-Za-z0-9_-]/g, "_");
+      await captureErrorSnapshot(
+        {
+          source: "dispatch",
+          severity: "high",
+          message: `Order ${orderId} was cancelled while a ${providerHint || "courier"} booking is awaiting reconciliation (no provider order id bound) — verify and cancel the rider with the provider manually.`,
+          orderId,
+          context: {
+            reason: "cancel_reconciliation_required",
+            provider: providerHint,
+          },
+        },
+        { snapshotId: `err_dispatch_cancel_reconcile_${alertKey}` }
+      ).catch(() => undefined);
     } else {
       result.providerCancelSkipped = "no_live_booking";
     }

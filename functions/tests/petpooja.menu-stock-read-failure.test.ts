@@ -280,4 +280,61 @@ describe("Push Menu stock read failure (F4)", () => {
       availabilityWarning: null,
     });
   });
+
+  it("unsupported variation-scoped add-on writes fail-closed inStock:false even when the pre-run read failed on a keep flag", async () => {
+    seedProduct(ITEM_A, { inStock: true, isAvailable: true, available: true });
+    seedProduct(ITEM_B, { inStock: true, isAvailable: true, available: true });
+    state.failStockRead = true;
+    const body = pushWith({ [ITEM_A]: "2", [ITEM_B]: "2" });
+    const item = body.items.find((i: any) => String(i.itemid) === ITEM_A);
+    item.itemallowvariation = "1";
+    // Active variations disagree on their add-on contract → scoped add-on
+    // contract is unsupported (fail-closed), but the variations themselves are
+    // usable so this is NOT `customizationCensus.forceItemUnsellable`.
+    item.variation = [
+      {
+        id: "var_1",
+        variationid: "14178",
+        name: "Full",
+        groupname: "Customisation",
+        price: "199.00",
+        active: "1",
+        addon: [
+          {
+            addon_group_id: "17259",
+            addon_item_selection_min: "1",
+            addon_item_selection_max: "1",
+          },
+        ],
+      },
+      {
+        id: "var_2",
+        variationid: "14179",
+        name: "Half",
+        groupname: "Customisation",
+        price: "149.00",
+        active: "1",
+        addon: [],
+      },
+    ];
+
+    await syncPetpoojaMenu(BRANCH, undefined, body);
+
+    // The read failed, so ITEM_B (keep) stays unverified; ITEM_A's fail-closed
+    // contract verdict must still be written instead of being dropped and
+    // leaving the existing doc orderable.
+    expect(product(ITEM_A)).toMatchObject({
+      inStock: false,
+      isAvailable: false,
+      available: false,
+    });
+    expect(product(ITEM_A).customizations).toBeUndefined();
+    expect(latestSyncLog()).toMatchObject({
+      existingStockReadFailed: true,
+      itemsWithUnsupportedVariationScopedAddons: 1,
+      stockStateUnverifiedCount: 1,
+      catalogueReady: false,
+      availabilityWarning: "STOCK_STATE_UNVERIFIED",
+    });
+  });
 });

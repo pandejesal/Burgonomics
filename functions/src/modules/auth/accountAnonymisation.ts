@@ -124,6 +124,14 @@ export interface AnonymisationOptions {
   maxPages?: number;
   identifiers?: AnonymisationIdentifiers;
   /**
+   * True only when the caller authoritatively inspected the Auth identity and
+   * established that it has no usable (verified email / OTP phone) copy. This
+   * is distinct from an unavailable/empty identifier set, which fails closed:
+   * with `identityChecked` the identifier-only sweeps are proven empty instead
+   * of permanently incomplete.
+   */
+  identityChecked?: boolean;
+  /**
    * Set only by the delete trigger when a PRIOR run already completed and the
    * profile is sanitised — there are no identifiers left to re-capture.
    */
@@ -777,6 +785,11 @@ export interface DeletedAccountContext {
   isDeleted: boolean;
   /** That earlier run proved full coverage; a re-run has nothing new to find. */
   previouslyComplete: boolean;
+  /**
+   * The ledger records that Auth identity was authoritatively inspected and
+   * had no usable email/phone (distinct from "identity unavailable").
+   */
+  identityChecked: boolean;
 }
 
 function hasIdentifier(value: AnonymisationIdentifiers): boolean {
@@ -861,6 +874,7 @@ export async function readDeletedAccountContext(
     ledgerIdentifiers: {},
     isDeleted: false,
     previouslyComplete: false,
+    identityChecked: false,
   };
   if (!uid) return result;
 
@@ -882,6 +896,7 @@ export async function readDeletedAccountContext(
     const data = typeof ledger?.data === "function" ? ledger.data() : null;
     result.previouslyComplete = data?.complete === true;
     result.ledgerIdentifiers = readIdentity(data?.identifiers);
+    result.identityChecked = data?.identityChecked === true;
   } catch (err: any) {
     console.warn(`[AccountDeletion] could not read erasure ledger for ${uid}:`, err?.message || err);
   }
@@ -900,9 +915,12 @@ export async function readDeletedAccountContext(
  */
 export async function persistErasureIdentifiers(
   uid: string,
-  identifiers: AnonymisationIdentifiers
+  identifiers: AnonymisationIdentifiers,
+  options: { identityChecked?: boolean } = {}
 ): Promise<boolean> {
-  if (!uid || !hasIdentifier(identifiers)) return true;
+  const hasCopies = hasIdentifier(identifiers);
+  const identityChecked = options.identityChecked === true;
+  if (!uid || (!hasCopies && !identityChecked)) return true;
   const ref = db.collection(ANONYMISATION_LEDGER).doc(uid);
   let capturedAt: any = FieldValue.serverTimestamp();
   let alreadyComplete = false;
@@ -920,7 +938,11 @@ export async function persistErasureIdentifiers(
     // them would resurrect the identity after completion.
     try {
       await ref.set(
-        { identifiers: FieldValue.delete(), identifiersCapturedAt: FieldValue.delete() },
+        {
+          identifiers: FieldValue.delete(),
+          identifiersCapturedAt: FieldValue.delete(),
+          identityChecked: FieldValue.delete(),
+        },
         { merge: true }
       );
     } catch (err: any) {
@@ -932,11 +954,18 @@ export async function persistErasureIdentifiers(
     await ref.set(
       {
         uid,
-        identifiers: {
-          email: identifiers.email ?? null,
-          phone: identifiers.phone ?? null,
-        },
-        identifiersCapturedAt: capturedAt,
+        ...(hasCopies
+          ? {
+              identifiers: {
+                email: identifiers.email ?? null,
+                phone: identifiers.phone ?? null,
+              },
+              identifiersCapturedAt: capturedAt,
+            }
+          : {}),
+        // Persist the "checked and genuinely empty" fact before the profile is
+        // sanitised, so a retry/sweep can distinguish it from unavailable data.
+        ...(identityChecked ? { identityChecked: true } : {}),
         // The row must stay discoverable by the reconciliation sweep even if
         // this process dies before the anonymisation writes its own ledger
         // fields - otherwise the captured identity would never be swept.
@@ -1088,6 +1117,7 @@ export async function anonymiseDeletedUserPii(
   // callers cannot silently skip the phone/email-only sweeps.
   const resumeCompletedErasure = options.resumeCompletedErasure === true;
   const identifiersProvided = options.identifiers !== undefined || !resumeCompletedErasure;
+  const identityChecked = options.identityChecked === true;
   const identifiers = options.identifiers ?? {};
   const seen = new Set<string>();
   const pageBudgets = new Map<ErasureScope, PageBudget>();
@@ -1349,11 +1379,13 @@ export async function anonymiseDeletedUserPii(
   const knownEmail = typeof identity.email === "string" ? identity.email : "";
   // A CAPTURED identifier proves the identity read succeeded; a missing one
   // then means the account genuinely never had it (an email-only customer has
-  // no phone, so no phone-keyed welcome-bonus row can exist for them). Only an
-  // EMPTY identity set is unknown rather than absent, and that still fails
-  // closed. Treating "no phone" as a permanent gap made `complete` unreachable
-  // for every email-only account and kept its ledger identifiers forever.
-  const identityCaptured = !!(knownPhone || knownEmail);
+  // no phone, so no phone-keyed welcome-bonus row can exist for them). The
+  // same is true when the Auth identity was authoritatively checked and found
+  // empty (`identityChecked`). Only an UNKNOWN identity (neither identifiers
+  // nor a checked marker) still fails closed. Treating "no phone" as a
+  // permanent gap made `complete` unreachable for every email-only account
+  // and kept its ledger identifiers forever.
+  const identityCaptured = !!(knownPhone || knownEmail) || identityChecked;
   if (identifiersProvided && !knownPhone && !identityCaptured && !resumeCompletedErasure) {
     // A phone-only legacy row (welcome bonus) cannot be found without the
     // phone. Report the gap instead of certifying a partial erasure.
@@ -1449,6 +1481,7 @@ export async function anonymiseAndAuditDeletedUser(
             ? {
                 identifiers: FieldValue.delete(),
                 identifiersCapturedAt: FieldValue.delete(),
+                identityChecked: FieldValue.delete(),
               }
             : {}),
           ...counts,

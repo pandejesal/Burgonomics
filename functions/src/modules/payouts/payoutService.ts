@@ -205,6 +205,36 @@ export interface ManualRecoveryMarker {
   foreignClaimedMonthKey?: string;
   foreignClaimedStatementId?: string;
   foreignClaimedPaidAtMs?: number | null;
+  /**
+   * Snapshot of the recovery marker this duplicate-reference hold superseded
+   * (e.g. a `negative_outstanding` debt hold), so resolving the duplicate
+   * conflict restores the prior recovery obligation instead of erasing it.
+   */
+  previousMarker?: Partial<ManualRecoveryMarker> & Record<string, unknown>;
+}
+
+/** The gateway amount is usable only when it is an actual finite paise number. */
+function finiteGatewayAmountPaise(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+/**
+ * Captures the marker being superseded by a duplicate-reference hold. A
+ * pre-existing duplicate marker carries its own prior snapshot forward.
+ */
+function previousRecoveryMarkerSnapshot(
+  prior: Partial<ManualRecoveryMarker> | null | undefined
+): Partial<ManualRecoveryMarker> | undefined {
+  if (!prior || typeof prior !== "object" || Array.isArray(prior)) return undefined;
+  const source = prior as Partial<ManualRecoveryMarker>;
+  if (source.reason === "duplicate_payment_reference") {
+    const inherited = (source as any).previousMarker;
+    return inherited && typeof inherited === "object" && !Array.isArray(inherited)
+      ? inherited
+      : undefined;
+  }
+  if (!source.reason) return undefined;
+  return { ...source };
 }
 
 type ReferenceConflictForeignFields = Pick<
@@ -252,6 +282,7 @@ function buildDuplicateReferenceMarker(params: {
     (prior.reason && prior.reason !== "duplicate_payment_reference"
       ? String(prior.reason)
       : undefined);
+  const previousMarker = previousRecoveryMarkerSnapshot(prior as Partial<ManualRecoveryMarker>);
   return {
     ...prior,
     statementId: existing.statementId,
@@ -269,6 +300,7 @@ function buildDuplicateReferenceMarker(params: {
     referenceKey: referenceConflict.referenceKey,
     reference: referenceConflict.reference,
     ...(previousReason ? { previousReason } : {}),
+    ...(previousMarker ? { previousMarker } : {}),
     ...referenceConflictForeignFields(referenceConflict),
     note,
   };
@@ -1158,16 +1190,18 @@ export async function initiateSettlementPayout(
   // Gateway answered 2xx with an id — but the returned entity must agree with
   // the amount this record locked. The webhook and the probe both park a
   // divergence; the synchronous response path used to book whatever the
-  // provider echoed. Never settle a mismatched amount.
-  if (
-    typeof (gwPayout as any)?.amount === "number" &&
-    (gwPayout as any).amount !== claimedRecord.amountPaise
-  ) {
+  // provider echoed. Never settle an unverifiable or mismatched amount.
+  const gatewayAmountPaise = finiteGatewayAmountPaise((gwPayout as any)?.amount);
+  if (gatewayAmountPaise === null || gatewayAmountPaise !== claimedRecord.amountPaise) {
     const mismatchReason =
-      `gateway amount mismatch: expected ${claimedRecord.amountPaise}, got ${(gwPayout as any).amount}`.slice(
-        0,
-        400
-      );
+      gatewayAmountPaise === null
+        ? `gateway amount missing/non-numeric: expected ${claimedRecord.amountPaise}, got ${String(
+            (gwPayout as any)?.amount
+          )}`.slice(0, 400)
+        : `gateway amount mismatch: expected ${claimedRecord.amountPaise}, got ${gatewayAmountPaise}`.slice(
+            0,
+            400
+          );
     await markPayoutUncertain({
       payoutRecordId: claimedRecord.id,
       reason: mismatchReason,
@@ -1189,7 +1223,7 @@ export async function initiateSettlementPayout(
     });
     throw new PayoutError(
       "PAYOUT_AMOUNT_MISMATCH",
-      "RazorpayX returned a different payout amount — reconciliation required before retrying",
+      "RazorpayX returned a different or unverifiable payout amount — reconciliation required before retrying",
       503,
       { payoutId: claimedRecord.id, reason: "amount_mismatch" }
     );
@@ -2376,6 +2410,9 @@ export async function reversePayoutRecord(params: {
           (prior.reason && prior.reason !== "duplicate_payment_reference"
             ? String(prior.reason)
             : undefined);
+        const previousMarker = previousRecoveryMarkerSnapshot(
+          prior as Partial<ManualRecoveryMarker>
+        );
         const foreignNote = hasForeignClaim(existingConflict)
           ? ` The same reference is also claimed by ${existingConflict?.foreignClaimedBranchId} / ${existingConflict?.foreignClaimedMonthKey} (statement ${existingConflict?.foreignClaimedStatementId || "unknown"}).`
           : "";
@@ -2396,6 +2433,7 @@ export async function reversePayoutRecord(params: {
           referenceKey,
           reference: referenceDisplay,
           ...(previousReason ? { previousReason } : {}),
+          ...(previousMarker ? { previousMarker } : {}),
           ...foreignFields,
           note: `RazorpayX payout ${existing.id} was reversed after a duplicate-reference settle; no ledger credit was applied or reversed, and statement balances are unchanged. Manual recovery hold remains for bank reference ${referenceDisplay}${
             claimedBranchId === existing.branchId && claimedMonthKey === existing.monthKey
@@ -2637,13 +2675,17 @@ export async function parkPayoutAmountMismatch(params: {
   eventId: string | null;
   payoutRecord: Pick<PayoutRecord, "id" | "branchId" | "amountPaise">;
   razorpayPayoutId: string;
-  gatewayAmountPaise: number;
+  gatewayAmountPaise: number | null;
 }): Promise<void> {
   const { firestore, parkDocId, context, eventId, payoutRecord } = params;
+  const gatewayLabel =
+    params.gatewayAmountPaise === null
+      ? "missing/non-numeric"
+      : `${params.gatewayAmountPaise}pa`;
   await captureErrorSnapshot({
     source: "payments",
     severity: "high",
-    message: `RazorpayX ${context} amount mismatch for ${payoutRecord.id}: gateway=${params.gatewayAmountPaise}pa vs record=${payoutRecord.amountPaise}pa — parked`,
+    message: `RazorpayX ${context} amount mismatch for ${payoutRecord.id}: gateway=${gatewayLabel} vs record=${payoutRecord.amountPaise}pa — parked`,
     branchId: payoutRecord.branchId,
   }).catch(() => undefined);
   await firestore.collection("unmatched_payments").doc(parkDocId).set(
@@ -2892,9 +2934,11 @@ export async function probeSettlementPayout(params: {
     };
   }
 
-  // Same fail-closed amount check as the webhook: a diverged gateway amount
-  // must never be booked under the record's amount.
-  if (typeof entity.amount === "number" && entity.amount !== record.amountPaise) {
+  // Same fail-closed amount check as the webhook: a diverged OR unverifiable
+  // (missing/non-numeric) gateway amount must never be booked under the
+  // record's amount.
+  const gatewayAmountPaise = finiteGatewayAmountPaise((entity as any)?.amount);
+  if (gatewayAmountPaise === null || gatewayAmountPaise !== record.amountPaise) {
     const parkDocId = `ump_payout_mismatch_${crypto
       .createHash("sha256")
       .update(`${record.id}:${entity.id}`)
@@ -2907,7 +2951,7 @@ export async function probeSettlementPayout(params: {
       eventId: null,
       payoutRecord: record,
       razorpayPayoutId: entity.id,
-      gatewayAmountPaise: entity.amount,
+      gatewayAmountPaise,
     });
     await payoutRef.set(
       {
@@ -3075,16 +3119,27 @@ export async function releaseStaleSettlementPayoutClaim(
     refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} is ${failed.status}; refusing to release`);
   }
 
-  // Clear this claim's stale marker (if the probe parked one) now it is released.
+  // Clear this claim's stale marker (if the probe parked one) now it is
+  // released. Compare-and-clear INSIDE a transaction: a non-atomic read+delete
+  // could erase a newer marker merged concurrently (e.g. another stale claim
+  // or a duplicate-reference hold that superseded this one).
   const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(`${record.branchId}_${record.monthKey}`);
-  const ledgerSnap = await ledgerRef.get();
-  const marker = ledgerSnap?.exists ? (ledgerSnap.data() as any)?.manualRecoveryRequired : null;
-  if (marker && typeof marker === "object" && marker.reason === "stale_payout_claim" && marker.payoutId === record.id) {
-    await ledgerRef.set(
-      { manualRecoveryRequired: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() },
-      { merge: true }
-    );
-  }
+  await (firestore as any).runTransaction(async (tx: any) => {
+    const ledgerSnap = await tx.get(ledgerRef);
+    const marker = ledgerSnap?.exists ? (ledgerSnap.data() as any)?.manualRecoveryRequired : null;
+    if (
+      marker &&
+      typeof marker === "object" &&
+      marker.reason === "stale_payout_claim" &&
+      marker.payoutId === record.id
+    ) {
+      tx.set(
+        ledgerRef,
+        { manualRecoveryRequired: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+    }
+  });
 
   await writePayoutAudit(firestore, input.caller, "payout_stale_claim_released", record.id, {
     branchId: record.branchId,

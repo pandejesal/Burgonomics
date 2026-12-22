@@ -512,6 +512,33 @@ export function liveUsage(counter: UsageCounter, nowMs: number): number {
   return counter.committed + live;
 }
 
+/** True while this redemption's own live reservation is counted in `counter`. */
+function ownReservationLive(
+  counter: UsageCounter,
+  redemptionId: string,
+  nowMs: number
+): boolean {
+  const own = counter.reservations[redemptionId];
+  return !!own && own.expiresAtMs > nowMs;
+}
+
+/**
+ * Committed + live-reserved usage WITHOUT this redemption's own still-live
+ * reservation. A commit/commitNow retry compares the coupon rules against the
+ * usage OTHER checkouts hold, not against the slot it is about to convert from
+ * reserved to committed (which would self-refuse at an exact cap).
+ */
+function liveUsageExcludingOwn(
+  counter: UsageCounter,
+  redemptionId: string,
+  nowMs: number
+): number {
+  return Math.max(
+    0,
+    liveUsage(counter, nowMs) - (ownReservationLive(counter, redemptionId, nowMs) ? 1 : 0)
+  );
+}
+
 export function couponStatsRef(code: string): any {
   return db.collection(COUPON_STATS).doc(normalizeCouponCode(code));
 }
@@ -869,6 +896,50 @@ export async function reserveCouponInTx(
     // placed cash order's coupon uncounted and its obligation pending forever.
     if (params.commitNow === true && existing.status === "reserved") {
       const rid = couponRedemptionId(orderId);
+      // Re-run the fresh eligibility/cap rules at commit time, counting live
+      // usage EXCLUDING this reservation's own entry (the same rule
+      // commitCouponRedemption enforces on a late capture). A retired coupon,
+      // lowered totalCap or lowered perCustomerLimit must not be bypassed by a
+      // commitNow retry.
+      const evaluation = evaluateCoupon(coupon, {
+        foodSubtotal: params.foodSubtotal,
+        branchId: params.branchId ?? existing.branchId,
+        customerId,
+        nowMs,
+        totalUsed: liveUsageExcludingOwn(stats, rid, nowMs),
+        customerUsed: liveUsageExcludingOwn(usage, rid, nowMs),
+      });
+      if (!evaluation.eligible) {
+        if (evaluation.reason === "COUPON_EXHAUSTED" && coupon) {
+          flagCommitConflict(tx, "commit_exceeds_total_cap", existing, {
+            totalCap: coupon.totalCap,
+            committed: stats.committed,
+            liveUsage: liveUsage(stats, nowMs),
+            late: false,
+          });
+          return existing;
+        }
+        if (evaluation.reason === "COUPON_PER_CUSTOMER_LIMIT" && coupon) {
+          flagCommitConflict(tx, "commit_exceeds_customer_limit", existing, {
+            perCustomerLimit: coupon.perCustomerLimit,
+            customerCommitted: usage.committed,
+            customerLiveUsage: liveUsage(usage, nowMs),
+            late: false,
+          });
+          return existing;
+        }
+        throw couponError(evaluation.reason, evaluation.message, 400);
+      }
+      if (
+        Math.round(evaluation.discount * 100) !==
+        Math.round(Number(params.expectedDiscount) * 100)
+      ) {
+        throw couponError(
+          "COUPON_PRICE_CHANGED",
+          "This coupon's value changed — please review the new total and try again.",
+          409
+        );
+      }
       const committed: CouponReservation = {
         ...existing,
         status: "committed",
@@ -1201,12 +1272,8 @@ export async function commitCouponRedemption(
     // `committed + 1` alone let a LATE commit (whose released slot is no longer
     // in the map) land next to another live reservation and push `committed`
     // past `totalCap` / `perCustomerLimit`.
-    const ownLive = (counter: UsageCounter): boolean => {
-      const own = counter.reservations[id];
-      return !!own && own.expiresAtMs > nowMs;
-    };
     const liveExcludingOwn = (counter: UsageCounter): number =>
-      Math.max(0, liveUsage(counter, nowMs) - (ownLive(counter) ? 1 : 0));
+      liveUsageExcludingOwn(counter, id, nowMs);
 
     if (coupon && coupon.totalCap !== null && liveExcludingOwn(stats) + 1 > coupon.totalCap) {
       flagCommitConflict(tx, "commit_exceeds_total_cap", redemption, {

@@ -304,10 +304,20 @@ function porterOwnsBooking(order: any, callbackBookingIdRaw: unknown): boolean {
 }
 
 function porterCustomerCancelled(order: any): boolean {
+  const statusRaw = order?.status;
+  const statusCode =
+    typeof statusRaw === "string"
+      ? statusRaw.trim().toUpperCase()
+      : typeof statusRaw?.code === "string"
+        ? statusRaw.code.trim().toUpperCase()
+        : "";
+  const kind =
+    typeof statusRaw?.kind === "string" ? statusRaw.kind.trim().toLowerCase() : "";
   return (
     order?.customerCancelled === true ||
-    order?.status?.code === "CANCELLED" ||
-    order?.status?.kind === "cancelled"
+    statusCode === "CANCELLED" ||
+    statusCode === "CANCELED" ||
+    kind === "cancelled"
   );
 }
 
@@ -476,12 +486,30 @@ function unresolvedProviderOrderIds(order: any): string[] {
  * Canonical terminal proof: deliveryStatus delivered/cancelled OR the
  * canonical status object marked terminal/completed. The deliveryStatus
  * sidecar can still read "confirmed"/"ready" after a finished order, so every
- * claim path must consult the canonical object too.
+ * claim path must consult the canonical object too. Parses canonical object,
+ * code-only object, and legacy bare-string status shapes consistently with
+ * dispatch.router.terminalDeliveryStatus.
  */
 function porterTerminalStatus(order: any): string | null {
+  const statusRaw = order?.status;
+  const statusCode =
+    typeof statusRaw === "string"
+      ? statusRaw.trim().toUpperCase()
+      : typeof statusRaw?.code === "string"
+        ? statusRaw.code.trim().toUpperCase()
+        : "";
+  const kind =
+    typeof statusRaw?.kind === "string" ? statusRaw.kind.trim().toLowerCase() : "";
+  // Cancelled first, so a cancelled code defeats any delivered/completed leg.
+  if (statusCode === "CANCELLED" || statusCode === "CANCELED" || kind === "cancelled") {
+    return "cancelled";
+  }
   const ds = order?.deliveryStatus;
   if (ds === "delivered" || ds === "cancelled") return ds;
-  if (order?.status?.terminal === true || order?.status?.kind === "completed") {
+  if (statusRaw?.terminal === true || kind === "completed" || kind === "failed") {
+    return "completed";
+  }
+  if (["DELIVERED", "COMPLETED", "PICKED_UP", "REFUNDED", "FAILED"].includes(statusCode)) {
     return "completed";
   }
   return null;
@@ -1393,8 +1421,11 @@ export async function handlePorterWebhook(
   };
 
   // Freshness: a stale timestamped retry must not rewind newer state.
+  // DELIVERED is forward-only: a late completion must still close the order
+  // and settle COD; the terminal/cancelled guard below still refuses it on a
+  // cancelled/wind-down order.
   const eventTs = porterEventTimestampMs(payload);
-  if (eventTs !== null) {
+  if (eventTs !== null && event !== "DELIVERED") {
     const skew = Date.now() - eventTs;
     if (skew > PORTER_WEBHOOK_FRESHNESS_MS || skew < -PORTER_WEBHOOK_FUTURE_SKEW_MS) {
       console.warn(`[Porter Webhook] Stale event ${rawEvent} parked (skew ${Math.round(skew / 1000)}s)`);
@@ -1698,20 +1729,26 @@ export async function handlePorterWebhook(
     // customer-contained booking is not a live dispatch: a late
     // STARTED_DELIVERY/DRIVER_ALLOCATED must not resurrect it as in_transit.
     // A fresh book rewrites these fields, so only a NEW booking can accept
-    // transitions again. DELIVERED stays exempt: a genuine late completion
-    // wins over a cancel.
+    // transitions again. DELIVERED is forward-only only when the order is NOT
+    // cancelled/wound down: it may self-confirm an already-delivered order,
+    // but a late DELIVERED must never overwrite a cancelled/customer-cancelled
+    // order or settle COD on it.
     const terminalStatuses = new Set(["delivered", "cancelled"]);
     const windDownStatuses = new Set(["rider_cancelled", "needs_review"]);
-    const customerCancelled =
-      currentOrder.customerCancelled === true ||
-      currentOrder.status?.code === "CANCELLED" ||
-      currentOrder.status?.kind === "cancelled";
+    const customerCancelled = porterCustomerCancelled(currentOrder);
+    const cancelledOrWindDown =
+      customerCancelled ||
+      currentDeliveryStatus === "cancelled" ||
+      windDownStatuses.has(currentDeliveryStatus);
     const cancelEvent = event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND";
-    if (
-      event !== "DELIVERED" &&
-      (terminalStatuses.has(currentDeliveryStatus) ||
-        windDownStatuses.has(currentDeliveryStatus) ||
-        (customerCancelled && !cancelEvent))
+    if (event === "DELIVERED") {
+      if (cancelledOrWindDown) {
+        return { kind: "terminal" as const, currentDeliveryStatus, customerCancelled };
+      }
+    } else if (
+      terminalStatuses.has(currentDeliveryStatus) ||
+      windDownStatuses.has(currentDeliveryStatus) ||
+      (customerCancelled && !cancelEvent)
     ) {
       return { kind: "terminal" as const, currentDeliveryStatus, customerCancelled };
     }
@@ -1720,7 +1757,9 @@ export async function handlePorterWebhook(
     // retry whose event time is not NEWER than the last applied event must
     // not rewind a newer state. Porter events without a timestamp keep
     // arrival-order behaviour. `eventTs` was computed by the gate above.
-    if (eventTs !== null) {
+    // DELIVERED is exempt (forward-only completion); the terminal/cancelled
+    // guard above still blocks it on a cancelled/wind-down order.
+    if (eventTs !== null && event !== "DELIVERED") {
       const storedTs = Number(currentOrder.lastProviderEventAtMs);
       // Equal timestamps are legitimate (providers stamp whole seconds);
       // exact redeliveries are deduped by event id/body hash, and

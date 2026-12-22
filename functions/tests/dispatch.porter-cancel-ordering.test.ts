@@ -128,6 +128,98 @@ describe("Porter cancel ordering and cause classification", () => {
     expect(h.savedDocs["orders/ord_terminal_cancel"].riderName).toBeUndefined();
   });
 
+  it("DELIVERED cannot overwrite a cancelled order or settle COD cash", async () => {
+    seed("ord_cancel_delivered", {
+      deliveryStatus: "cancelled",
+      paymentChannel: "cash",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      settlementEffectiveAtMs: Date.now() - 86_400_000,
+    });
+
+    await webhook("ord_cancel_delivered", "DELIVERED");
+
+    const doc = h.savedDocs["orders/ord_cancel_delivered"];
+    expect(doc.deliveryStatus).toBe("cancelled");
+    expect(doc.status?.code).not.toBe("DELIVERED");
+    expect(doc.deliveredAt).toBeUndefined();
+    expect(doc.cashCollectedPaise).toBeUndefined();
+    expect(doc.paymentStatus).toBe("pending");
+    expect(doc.porterWebhookEvent).toBeUndefined();
+  });
+
+  it("DELIVERED is refused on customer-cancelled, cancelled-code, cancelled-string and wind-down orders", async () => {
+    const cases: Array<[string, Record<string, any>, string]> = [
+      ["customer_flag", { customerCancelled: true }, "dispatched"],
+      ["code_cancelled", { status: { code: "CANCELLED" } }, "dispatched"],
+      ["legacy_string_cancelled", { status: "cancelled" }, "dispatched"],
+      ["kind_cancelled", { status: { kind: "cancelled" } }, "dispatched"],
+      ["rider_cancelled", { deliveryStatus: "rider_cancelled" }, "rider_cancelled"],
+      ["needs_review", { deliveryStatus: "needs_review" }, "needs_review"],
+    ];
+    for (const [suffix, extra, expectedStatus] of cases) {
+      const id = `ord_cancel_delivered_${suffix}`;
+      seed(id, {
+        deliveryStatus: "dispatched",
+        paymentChannel: "cash",
+        paymentStatus: "pending",
+        payment: { method: "cod", status: "pending" },
+        cashDuePaise: 10900,
+        settlementEffectiveAtMs: Date.now() - 86_400_000,
+        ...extra,
+      });
+      // Alignment: explicit deliveryStatus override in `extra`.
+      if (extra.deliveryStatus) h.savedDocs[`orders/${id}`].deliveryStatus = extra.deliveryStatus;
+
+      await webhook(id, "DELIVERED");
+
+      const doc = h.savedDocs[`orders/${id}`];
+      expect(doc.deliveryStatus).toBe(expectedStatus);
+      expect(doc.status?.code).not.toBe("DELIVERED");
+      expect(doc.deliveredAt).toBeUndefined();
+      expect(doc.cashCollectedPaise).toBeUndefined();
+      expect(doc.paymentStatus).toBe("pending");
+      expect(doc.porterWebhookEvent).toBeUndefined();
+    }
+  });
+
+  it("an older DELIVERED still closes a non-cancelled order and settles COD even after a newer event", async () => {
+    seed("ord_late_delivered", {
+      deliveryStatus: "in_transit",
+      lastProviderEventAtMs: Date.now(),
+      paymentChannel: "cash",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      settlementEffectiveAtMs: Date.now() - 86_400_000,
+    });
+    // Older than both the stored provider clock and the 15-minute freshness gate.
+    await webhook("ord_late_delivered", "DELIVERED", { timestamp: Date.now() - 20 * 60 * 1000 });
+
+    const doc = h.savedDocs["orders/ord_late_delivered"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    expect(doc.cashCollectedPaise).toBe(10900);
+    expect(doc.paymentStatus).toBe("paid");
+    const parked = Object.keys(h.savedDocs).filter((k) => k.startsWith("unmatched_porter_events/"));
+    expect(parked).toHaveLength(0);
+  });
+
+  it("delivered self-confirm still applies when the order is not cancelled", async () => {
+    seed("ord_delivered_self", {
+      deliveryStatus: "delivered",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+      lastProviderEventAtMs: Date.now(),
+    });
+    await webhook("ord_delivered_self", "DELIVERED", { timestamp: Date.now() - 5000 });
+
+    const doc = h.savedDocs["orders/ord_delivered_self"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    expect(doc.porterWebhookEvent).toBe("DELIVERED");
+  });
+
   it("a customer cancel never arms auto-rebook, even when Porter reports a rider cancel", async () => {
     seed("ord_customer_cancel", {
       customerCancelled: true,

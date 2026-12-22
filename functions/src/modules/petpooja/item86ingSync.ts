@@ -675,7 +675,43 @@ export async function handlePetpoojaStockWebhook(
   // Rest-id resolution is a live `branch_secrets` query, and every id in one
   // payload shares the same rest_id — so it is resolved ONCE here instead of
   // re-querying the same key for every item in the batch.
-  const branchId = await resolveBranchIdForRestId(rest_id);
+  //
+  // Outcome-aware (#18 parity): a transient branch-lookup read failure must
+  // NOT collapse into "unlinked outlet" (which parks + answers 200 and lets
+  // Petpooja never redeliver, silently dropping the 86/un-86). Answer
+  // retryable (route maps to HTTP 503) so the vendor redelivers. Definitive
+  // not_found / ambiguous still park for review with evidence, no throw.
+  let branchOutcome: BranchIdLookupOutcome;
+  try {
+    branchOutcome = await resolveBranchIdForRestIdOutcome(rest_id);
+  } catch (err: any) {
+    console.warn(
+      "[Petpooja 86ing] branch lookup threw — asking Petpooja to redeliver:",
+      err?.message || err,
+    );
+    return stockRetry("branch lookup failed");
+  }
+  if (branchOutcome.status === "unavailable") {
+    console.warn(
+      `[Petpooja 86ing] branch lookup unavailable (${branchOutcome.collection}, code ${branchOutcome.code}) — transient read failure, asking Petpooja to redeliver`,
+    );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "medium",
+      message: `Petpooja 86ing webhook branch lookup unavailable (${branchOutcome.collection}, code ${branchOutcome.code}) — toggle not applied, answered retryable for redelivery`,
+    });
+    return stockRetry(
+      `branch lookup unavailable (${branchOutcome.collection}, code ${branchOutcome.code}) — redelivery required`,
+    );
+  }
+  const branchId =
+    branchOutcome.status === "found" ? branchOutcome.branchId : null;
+  const branchParkReason =
+    branchOutcome.status === "ambiguous"
+      ? `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} resolves to more than one branch — ambiguous outlet binding`
+      : branchOutcome.status === "not_found"
+        ? `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`
+        : undefined;
 
   // Addon ids resolve through `customizations[].options[]` on the branch's
   // products, never through a `products/*` doc of their own.
@@ -687,6 +723,7 @@ export async function handlePetpoojaStockWebhook(
         in_stock,
         inStockBool,
         branchId,
+        branchParkReason,
       ),
     );
   }
@@ -722,6 +759,7 @@ export async function handlePetpoojaStockWebhook(
       inStockBool,
       branchId,
       productSnapshots.get(item_id),
+      branchParkReason,
     ),
   );
 }
@@ -809,6 +847,7 @@ async function applyStockToggleForItem(
   inStockBool: boolean,
   branchId: string | null,
   prodSnap: DocumentSnapshotLike | undefined,
+  branchParkReason?: string,
 ): Promise<PetpoojaStockWebhookResult> {
   // Fail-closed id shape: item_id comes from the POS vendor — slashes or
   // empties would throw/path-escape the doc write below and 500-retry.
@@ -825,6 +864,9 @@ async function applyStockToggleForItem(
   // `branchId` is resolved once per payload by the caller and passed in, so the
   // doc-id guard above still runs BEFORE anything is built from this id.
   if (!branchId) {
+    const unlinkedReason =
+      branchParkReason ||
+      `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`;
     console.warn(
       `[Petpooja 86ing] rest_id ${rest_id || "(empty)"} unlinked — capturing review evidence, no canonical mutation`,
     );
@@ -850,7 +892,7 @@ async function applyStockToggleForItem(
                 : in_stock
               : null,
           status: "needs_review",
-          reason: `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`,
+          reason: unlinkedReason,
           receivedAt: FieldValue.serverTimestamp(),
           // W7-R6-F1: top-level ordering key for the staff review queue. The
           // server timestamp alone cannot be ordered (legacy rows lack it), so a
@@ -1478,6 +1520,7 @@ async function applyAddonStockToggleForItem(
   in_stock: any,
   inStockBool: boolean,
   branchId: string | null,
+  branchParkReason?: string,
 ): Promise<PetpoojaStockWebhookResult> {
   if (!isSafeDocId(String(item_id))) {
     await captureErrorSnapshot({
@@ -1490,6 +1533,9 @@ async function applyAddonStockToggleForItem(
   }
 
   if (!branchId) {
+    const unlinkedReason =
+      branchParkReason ||
+      `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`;
     console.warn(
       `[Petpooja 86ing] rest_id ${rest_id || "(empty)"} unlinked — capturing addon review evidence, no canonical mutation`,
     );
@@ -1499,7 +1545,7 @@ async function applyAddonStockToggleForItem(
       item_id,
       in_stock,
       inStockBool,
-      reason: `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`,
+      reason: unlinkedReason,
     });
     await captureErrorSnapshot({
       source: "petpooja",

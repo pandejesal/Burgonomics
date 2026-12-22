@@ -1322,7 +1322,15 @@ describe("W33-R5-F1: a RazorpayX payout UTR is claimed estate-wide", () => {
     });
     expect(savedDocs[ledgerPath(BRANCH)].payoutBlocked).toBeUndefined();
     expect(savedDocs[ledgerPath(BRANCH)].payoutBlockedReason).toBeUndefined();
-    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toBeUndefined();
+    // The duplicate hold is cleared, but the pre-existing negative-outstanding
+    // debt recovery marker it superseded is restored, never erased.
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toMatchObject({
+      reason: "negative_outstanding",
+      amountOwedByBranchPaise: 45000,
+      outstandingPaise: -45000,
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired.payoutId).toBeUndefined();
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired.previousReason).toBeUndefined();
     expect(savedDocs[`unmatched_payments/${conflictDocId}`]).toMatchObject({
       status: "resolved",
       resolvedPayoutId: payoutId,
@@ -1565,11 +1573,81 @@ describe("W33-R5-F1: a RazorpayX payout UTR is claimed estate-wide", () => {
       conflictDocId,
     });
     expect(savedDocs[ledgerPath(BRANCH)].payoutBlocked).toBeUndefined();
-    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toBeUndefined();
+    // Resolving the re-raised duplicate hold restores the debt marker it
+    // superseded instead of deleting it.
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toMatchObject({
+      reason: "negative_outstanding",
+      amountOwedByBranchPaise: 45000,
+      outstandingPaise: -45000,
+    });
     expect(savedDocs[`unmatched_payments/${conflictDocId}`]).toMatchObject({
       status: "resolved",
       resolvedPayoutId: payoutId,
     });
+  });
+
+  it("resolving a duplicate-reference hold restores a negative-outstanding marker and stays idempotent", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_resolve_restore_debt");
+    const b = await statementFor(BRANCH_2, "2026-11", NOV, "o_resolve_restore_debt_b");
+    const payoutId = "payout_resolve_restore_debt";
+    const utr = "UTR-RESOLVE-RESTORE-DEBT";
+    savedDocs[claimPath(utr)] = {
+      referenceKey: utr,
+      reference: utr,
+      branchId: BRANCH_2,
+      monthKey: "2026-11",
+      statementId: b.id,
+      paidAtMs: DEC_10TH,
+    };
+    seedPayout(a, payoutId);
+    const priorMarker = {
+      statementId: a.id,
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      outstandingPaise: -45000,
+      amountOwedByBranchPaise: 45000,
+      surfacedAtMs: PAYOUT_NOW - 5000,
+      reason: "negative_outstanding",
+    };
+    savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired = { ...priorMarker };
+
+    await settlePayoutRecord({
+      payoutRecordId: payoutId,
+      razorpayPayoutId: "pout_resolve_restore_debt",
+      utr,
+      now: PAYOUT_NOW,
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toMatchObject({
+      reason: "duplicate_payment_reference",
+      previousReason: "negative_outstanding",
+      amountOwedByBranchPaise: 45000,
+      payoutId,
+      referenceKey: utr,
+    });
+
+    const resolved = await resolveSettlementReferenceConflict({
+      payoutId,
+      reason: "duplicate reconciled; debt remains owed",
+      confirm: true,
+      caller: OWNER,
+      now: PAYOUT_NOW + 5000,
+    });
+    expect(resolved).toMatchObject({ resolved: true, alreadyResolved: false, payoutId, referenceKey: utr });
+    const ledger = savedDocs[ledgerPath(BRANCH)];
+    expect(ledger.payoutBlocked).toBeUndefined();
+    expect(ledger.payoutBlockedReason).toBeUndefined();
+    expect(ledger.manualRecoveryRequired).toEqual(priorMarker);
+
+    // Repeated resolution stays idempotent and leaves the restored debt marker intact.
+    const second = await resolveSettlementReferenceConflict({
+      payoutId,
+      reason: "duplicate reconciled; debt remains owed",
+      confirm: true,
+      caller: OWNER,
+      now: PAYOUT_NOW + 6000,
+    });
+    expect(second).toMatchObject({ resolved: false, alreadyResolved: true, payoutId, referenceKey: utr });
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toEqual(priorMarker);
   });
 
   it("R5-P1: a legacy processed payout without credit evidence fails closed on a same-branch conflict", async () => {

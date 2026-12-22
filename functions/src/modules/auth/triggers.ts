@@ -195,32 +195,40 @@ async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
  */
 export async function onUserDeletedCleanup(
   uid: string,
-  authIdentity: AnonymisationIdentifiers = {}
+  authIdentity?: AnonymisationIdentifiers
 ): Promise<boolean> {
   if (!uid) return false;
 
   // Capture the identity copies BEFORE the batch below sanitises users/{uid}.
   // F1 (W22-R5): the Auth record's identity is passed in by the onDelete
   // trigger; users/{uid}.email/phone are client-writable display data and are
-  // never read as identity. A retried run (or the reconciliation sweep, where
-  // the Auth user is already gone) falls back to the ledger copy an earlier
-  // run persisted before it sanitised the profile.
-  const account = await readDeletedAccountContext(uid, authIdentity);
+  // never read as identity. As presence of the argument means the onDelete
+  // trigger AUTHORITATIVELY checked the Auth identity, an object with empty
+  // email/phone (`{ email: null, phone: null }`) means "checked, no trusted
+  // identifiers exist" — distinct from an absent argument (retry/sweep, where
+  // the Auth user is already gone) which must recover copies from the ledger
+  // or fail closed.
+  const identityAuthoritative = authIdentity !== undefined;
+  const account = await readDeletedAccountContext(uid, authIdentity ?? {});
   // A retried run often has no PII left on the profile: prefer what an earlier
   // run persisted on the ledger before it sanitised the profile.
   const identifiers = account.identifiers.email || account.identifiers.phone
     ? account.identifiers
     : account.ledgerIdentifiers;
   const resumeCompletedErasure = account.isDeleted && account.previouslyComplete;
+  const identityChecked = identityAuthoritative || account.identityChecked === true;
   const hasIdentifierCopies = !!(
     (typeof identifiers.email === "string" && identifiers.email.trim()) ||
     (typeof identifiers.phone === "string" && identifiers.phone.trim())
   );
+  const identityKnown = hasIdentifierCopies || identityChecked;
 
   // Persist FIRST: if this write fails, the profile must keep its PII so a
-  // retry can recapture the copies needed to find phone/email-only rows.
-  const persisted = hasIdentifierCopies
-    ? await persistErasureIdentifiers(uid, identifiers)
+  // retry can recapture the copies needed to find phone/email-only rows. For
+  // an authoritatively checked-empty identity this still persists the marker
+  // that lets a retry/sweep know it was checked (not unavailable).
+  const persisted = identityKnown
+    ? await persistErasureIdentifiers(uid, identifiers, { identityChecked })
     : true;
   let ok = true;
   if (!persisted) ok = false;
@@ -249,8 +257,10 @@ export async function onUserDeletedCleanup(
     // addresses/fcmTokens). If the identity copies could NOT be read, keep
     // this document for the retry (same when the ledger persist failed):
     // stripping it would permanently destroy the only way to find phone/email-
-    // only coin and audit rows. The run reports incomplete instead.
-    if ((hasIdentifierCopies && persisted) || resumeCompletedErasure) {
+    // only coin and audit rows. The run reports incomplete instead. An
+    // authoritatively checked-empty Auth identity is NOT "unavailable": the
+    // profile can be sanitised immediately.
+    if ((identityKnown && persisted) || resumeCompletedErasure) {
       const userRef = db.collection("users").doc(uid);
       batch.set(
         userRef,
@@ -323,6 +333,10 @@ export async function onUserDeletedCleanup(
     const anonymised = await anonymiseAndAuditDeletedUser(uid, {
       identifiers,
       resumeCompletedErasure,
+      // Only certify the identifier-dependent scopes empty when the ledger
+      // marker actually landed (otherwise a sweep could not distinguish this
+      // run from missing identity).
+      identityChecked: identityKnown && persisted,
     });
     if (
       anonymised.failed > 0 ||

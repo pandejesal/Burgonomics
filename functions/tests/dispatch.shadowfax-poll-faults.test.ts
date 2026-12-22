@@ -207,6 +207,32 @@ describe("Shadowfax poll rejected-promise accounting and alerting", () => {
     expect(doc.shadowfaxLastPollError).toBeUndefined();
   });
 
+  it("a provider 500 after a rider_cancelled/needsRebook wind-down must not overwrite or re-park it", async () => {
+    seedOrder("ord_rc_race", "3004");
+    fetchHandler = (url) => {
+      if (url.includes("/3004/")) {
+        savedDocs["orders/ord_rc_race"] = {
+          ...savedDocs["orders/ord_rc_race"],
+          deliveryStatus: "rider_cancelled",
+          needsRebook: true,
+          rebookTrigger: "carrier_cancelled",
+        };
+        return okJson({ detail: "boom" }, 500);
+      }
+      return okJson({ message: "not found" }, 404);
+    };
+
+    const res: any = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.parkedCount).toBe(0);
+    const doc = savedDocs["orders/ord_rc_race"];
+    expect(doc.deliveryStatus).toBe("rider_cancelled");
+    expect(doc.needsRebook).toBe(true);
+    expect(doc.rebookTrigger).toBe("carrier_cancelled");
+    expect(doc.shadowfaxPollCount).toBeUndefined();
+    expect(doc.shadowfaxLastPollError).toBeUndefined();
+  });
+
   it("a provider 500 after a rebook must not increment the dead-letter on the new booking", async () => {
     seedOrder("ord_rebook_race", "3002");
     fetchHandler = (url) => {

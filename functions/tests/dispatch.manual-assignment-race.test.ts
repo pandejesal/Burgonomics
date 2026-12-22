@@ -740,6 +740,44 @@ describe("canonical terminal status locks every claim path", () => {
     expect(docOf("ord_canon_race").deliveryStatus).toBeUndefined();
     expect(docOf("ord_canon_race_paste").porterOrderId).toBeUndefined();
   });
+  it("locks code-only and bare-string cancelled/delivered statuses on manual and direct Porter claim paths", async () => {
+    const shapes: Array<Record<string, any>> = [
+      { status: { code: "CANCELLED" } },
+      { status: "CANCELLED" },
+      { status: { code: "DELIVERED" } },
+      { status: "delivered" },
+      { status: { kind: "failed" } },
+    ];
+    config.porter.enabled = true;
+    config.mock.porterDispatch = true;
+    for (let i = 0; i < shapes.length; i++) {
+      const manualId = `ord_shape_manual_${i}`;
+      const porterId = `ord_shape_porter_${i}`;
+      seedOrder(manualId, { deliveryStatus: "ready", ...shapes[i] });
+      seedOrder(porterId, { deliveryStatus: "ready", ...shapes[i] });
+
+      await expect(
+        manualBranchDispatch({
+          orderId: manualId,
+          riderName: "Vikram Local Rider",
+          riderPhone: "+91 98980 12345",
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_LOCKED" });
+
+      await expect(bookPorterRider(porterId, "Ops")).rejects.toMatchObject({
+        statusCode: 409,
+        code: "DISPATCH_LOCKED",
+      });
+
+      expect(docOf(manualId).dispatchType).toBeUndefined();
+      expect(docOf(manualId).deliveryStatus).toBe("ready");
+      expect(docOf(porterId).porterOrderId).toBeUndefined();
+      expect(docOf(porterId).porterDispatchStatus).toBeUndefined();
+      expect(docOf(porterId).deliveryStatus).toBe("ready");
+    }
+    expect(control.writeCalls).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("claim transaction re-read of a deleted order fails 404 before provider work", () => {

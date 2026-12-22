@@ -249,7 +249,7 @@ describe("savePorterManualBooking vs claims (porter-paste double-book guard)", (
     expect(docOf("ord_noclaimtime").deliveryStatus).toBe("dispatched");
   });
 
-  it("5. NEGATIVE — RELEASED porter statuses (dispatch_failed / needs_reconciliation) do not block", async () => {
+  it("5. NEGATIVE — RELEASED porter status dispatch_failed does not block, but needs_reconciliation DOES refuse", async () => {
     seedOrder("ord_failed", {
       porterDispatchStatus: "dispatch_failed",
       porterDispatchClaimedAt: Date.now(), // claimed at this moment — but status NOT pending
@@ -260,12 +260,107 @@ describe("savePorterManualBooking vs claims (porter-paste double-book guard)", (
     });
 
     const ok1 = await savePorterManualBooking({ orderId: "ord_failed", porterOrderId: "POR-F1" });
-    const ok2 = await savePorterManualBooking({ orderId: "ord_needsrec", porterOrderId: "POR-NR1" });
     expect(ok1).toMatchObject({ success: true, provider: "porter", porterOrderId: "POR-F1" });
-    expect(ok2).toMatchObject({ success: true, provider: "porter", porterOrderId: "POR-NR1" });
-    // The paste must really settle each order, not just return success.
+    // The paste must really settle the order, not just return success.
     expect(docOf("ord_failed").deliveryStatus).toBe("dispatched");
-    expect(docOf("ord_needsrec").deliveryStatus).toBe("dispatched");
+
+    // An ambiguous Porter create may already hold a live rider: refuse the
+    // paste and leave the parked state untouched.
+    await expect(
+      savePorterManualBooking({ orderId: "ord_needsrec", porterOrderId: "POR-NR1" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_RECONCILIATION_REQUIRED" });
+    expect(docOf("ord_needsrec").deliveryStatus).not.toBe("dispatched");
+    expect(docOf("ord_needsrec").porterOrderId).toBeUndefined();
+    expect(savedDocs["porter_order_map/POR-NR1"]).toBeUndefined();
+    expect(savedDocs["dispatch_order_map/POR-NR1"]).toBeUndefined();
+  });
+
+  it("5b. REGRESSION — ambiguous Borzo/Shadowfax needs_reconciliation with cleared bindings refuses the paste", async () => {
+    seedOrder("ord_ambig_paste", {
+      // Exact ambiguous-create park shape: needs_reconciliation + released
+      // bindings (null/absent) + pending correlation. isActiveDispatch is false.
+      dispatchStatus: "needs_reconciliation",
+      dispatchProvider: null,
+      dispatchOrderId: null,
+      borzoOrderId: null,
+      shadowfaxOrderId: null,
+      porterOrderId: null,
+      deliveryStatus: "confirmed",
+      dispatchPendingCorrelation: {
+        token: "cr_ambig_1",
+        provider: "borzo",
+        generation: 1,
+        orderId: "ord_ambig_paste",
+      },
+    });
+
+    await expect(
+      savePorterManualBooking({ orderId: "ord_ambig_paste", porterOrderId: "POR-AMB-1" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_RECONCILIATION_REQUIRED" });
+    const doc = docOf("ord_ambig_paste");
+    expect(doc.dispatchStatus).toBe("needs_reconciliation");
+    expect(doc.dispatchProvider).toBeNull();
+    expect(doc.porterOrderId).toBeNull();
+    expect(doc.deliveryStatus).toBe("confirmed");
+    expect(savedDocs["dispatch_order_map/POR-AMB-1"]).toBeUndefined();
+    expect(savedDocs["porter_order_map/POR-AMB-1"]).toBeUndefined();
+  });
+
+  it("5c. REGRESSION — a lingering dispatchPendingCorrelation alone refuses the paste", async () => {
+    seedOrder("ord_pending_corr", {
+      dispatchStatus: "manual_pending",
+      dispatchPendingCorrelation: {
+        token: "cr_pending_1",
+        provider: "shadowfax",
+        generation: 1,
+        orderId: "ord_pending_corr",
+      },
+    });
+    await expect(
+      savePorterManualBooking({ orderId: "ord_pending_corr", porterOrderId: "POR-CORR-1" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_RECONCILIATION_REQUIRED" });
+    expect(docOf("ord_pending_corr").deliveryStatus).not.toBe("dispatched");
+    expect(savedDocs["dispatch_order_map/POR-CORR-1"]).toBeUndefined();
+  });
+
+  it("5d. REGRESSION — fallback path (no transaction) applies the same reconciliation fence", async () => {
+    seedOrder("ord_fallback_rec", {
+      dispatchStatus: "needs_reconciliation",
+      dispatchPendingCorrelation: { token: "cr_fb_1", provider: "borzo", generation: 1 },
+    });
+    const hadTx = mockDb.runTransaction;
+    try {
+      delete (mockDb as any).runTransaction;
+      await expect(
+        savePorterManualBooking({ orderId: "ord_fallback_rec", porterOrderId: "POR-FB-1" })
+      ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_RECONCILIATION_REQUIRED" });
+      expect(docOf("ord_fallback_rec").deliveryStatus).not.toBe("dispatched");
+      expect(savedDocs["dispatch_order_map/POR-FB-1"]).toBeUndefined();
+    } finally {
+      mockDb.runTransaction = hadTx;
+    }
+  });
+
+  it("5e. RACE — needs_reconciliation + correlation landing after pre-read still refuses", async () => {
+    seedOrder("ord_race_reconciliation");
+    race.docKey = "orders/ord_race_reconciliation";
+    race.afterRead = 2;
+    race.hook = () => {
+      docOf("ord_race_reconciliation").dispatchStatus = "needs_reconciliation";
+      docOf("ord_race_reconciliation").dispatchPendingCorrelation = {
+        token: "cr_race_1",
+        provider: "shadowfax",
+        generation: 1,
+      };
+    };
+    await expect(
+      savePorterManualBooking({
+        orderId: "ord_race_reconciliation",
+        porterOrderId: "POR-RACE-REC",
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_RECONCILIATION_REQUIRED" });
+    expect(docOf("ord_race_reconciliation").deliveryStatus).toBeUndefined();
+    expect(savedDocs["dispatch_order_map/POR-RACE-REC"]).toBeUndefined();
   });
 
   it("6. Timestamp-shaped claim (toMillis()) blocks while fresh — claimFreshMs honors real Firestore Timestamps", async () => {

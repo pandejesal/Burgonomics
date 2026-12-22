@@ -1580,6 +1580,7 @@ export async function handleDispatchWebhook(
               const storedClock = Number(freshOrder.lastProviderEventAtMs);
               if (
                 eventTs !== null &&
+                event !== "DELIVERED" &&
                 storedScope &&
                 storedScope === normalizeProviderOrderId(providerOrderId) &&
                 Number.isFinite(storedClock) &&
@@ -2134,10 +2135,13 @@ export async function handleDispatchWebhook(
     // not clear lastProviderEventAtMs on rebook, so an unscoped/mismatched
     // timestamp belongs to a superseded booking and must not park this
     // booking's events as stale. Legacy unscoped values reset on first use.
+    // DELIVERED is forward-only (Borzo has no status poller, so a late
+    // completion must still close the order / settle COD); the terminal guard
+    // above still refuses it on a cancelled order.
     const clockDispatchOrderId = normalizeProviderOrderId(
       freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null
     );
-    if (eventTs !== null) {
+    if (eventTs !== null && event !== "DELIVERED") {
       const stored = Number(freshOrder.lastProviderEventAtMs);
       const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
       // Providers commonly stamp events in the same second: equality is NOT

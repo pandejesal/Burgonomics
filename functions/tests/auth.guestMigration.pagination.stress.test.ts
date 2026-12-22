@@ -358,14 +358,14 @@ describe("Auth Module — Guest Account Migration Pagination & Chunk Stress (>40
     expect(result.migratedTicketsCount).toBe(0);
   });
 
-  it("migrates >400 tickets (450 tickets) across pages cleanly", async () => {
+  it("migrates >400 support tickets (450 tickets) across pages cleanly", async () => {
     const guestSessionId = "sess_stress_tickets_450";
     const permanentUid = "usr_stress_tickets_perm";
 
     for (let i = 1; i <= 450; i++) {
       const padId = String(i).padStart(4, "0");
       const ticketId = `tkt_guest_${padId}`;
-      savedDocs[`tickets/${ticketId}`] = {
+      savedDocs[`support_tickets/${ticketId}`] = {
         id: ticketId,
         guestSessionId,
         customerId: "guest",
@@ -389,7 +389,7 @@ describe("Auth Module — Guest Account Migration Pagination & Chunk Stress (>40
 
     for (let i = 1; i <= 450; i++) {
       const padId = String(i).padStart(4, "0");
-      expect(savedDocs[`tickets/tkt_guest_${padId}`].customerId).toBe(permanentUid);
+      expect(savedDocs[`support_tickets/tkt_guest_${padId}`].customerId).toBe(permanentUid);
     }
 
     for (const batch of committedBatches) {

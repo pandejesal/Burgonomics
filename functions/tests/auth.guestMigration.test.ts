@@ -392,6 +392,48 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       expect(deadWrites).toHaveLength(0);
     });
 
+    it("relinks guest support tickets in `support_tickets` and protects identified owners", async () => {
+      const guestSessionId = "sess_guest_support_ticket_1";
+      const permanentUid = "usr_support_ticket_owner";
+      savedDocs["support_tickets/tkt_guest_1"] = {
+        id: "tkt_guest_1",
+        guestSessionId,
+        customerId: "guest",
+        subject: "Cold burger",
+      };
+      savedDocs["support_tickets/tkt_protected_1"] = {
+        id: "tkt_protected_1",
+        guestSessionId,
+        customerId: "usr_someone_else",
+        subject: "Not a guest ticket",
+      };
+      // The retired `tickets` collection has no live writer; a stray doc there
+      // must not be touched (the real collection is `support_tickets`).
+      savedDocs["tickets/tkt_legacy_1"] = {
+        id: "tkt_legacy_1",
+        guestSessionId,
+        customerId: "guest",
+        subject: "Legacy stray doc",
+      };
+
+      const result = await migrateGuestAccount(
+        {
+          guestSessionId,
+          permanentUid,
+          guestProof: await proofFor(guestSessionId),
+        },
+        { uid: permanentUid }
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.migratedTicketsCount).toBe(1);
+      expect(result.skippedProtectedCount).toBe(1);
+      expect(savedDocs["support_tickets/tkt_guest_1"].customerId).toBe(permanentUid);
+      expect(savedDocs["support_tickets/tkt_guest_1"].migratedAt).toBe("MOCK_SERVER_TIMESTAMP");
+      expect(savedDocs["support_tickets/tkt_protected_1"].customerId).toBe("usr_someone_else");
+      expect(savedDocs["tickets/tkt_legacy_1"].customerId).toBe("guest");
+    });
+
     it("a FAILED relink batch never strands the welcome bonus (retry awards it in full)", async () => {
       // Finding: the ledger row used to be create()d BEFORE the batch — a
       // failed commit left a "granted" ledger row with no coins, and every

@@ -449,4 +449,62 @@ describe("anonymiseAgedRecordsWorker", () => {
     expect(row.attachments).toBeUndefined();
     expect(row.piiAnonymisedAt).toBe("MOCK_SERVER_TS");
   });
+
+  it("anonymises an order's customer:<uid> requestedBy using the order owner (customerId or legacy userId)", async () => {
+    const fake = createFakeFirestore({
+      support_tickets: [],
+      orders: [
+        {
+          id: "ord_customer",
+          data: {
+            createdAt: yearsAgo(9),
+            customerId: "u_age_owner_1",
+            userId: "u_age_owner_1",
+            customerName: "Ada Lovelace",
+            requestedBy: "customer:u_age_owner_1",
+            cancellationReason: "changed my mind",
+            totals: { grandTotal: 100 },
+          },
+        },
+        {
+          id: "ord_legacy_user",
+          data: {
+            createdAt: yearsAgo(9),
+            userId: "u_age_owner_2",
+            requestedBy: "customer:u_age_owner_2",
+            totals: { grandTotal: 200 },
+          },
+        },
+        {
+          id: "ord_staff_marker",
+          data: {
+            createdAt: yearsAgo(9),
+            customerId: "u_age_owner_3",
+            requestedBy: "staff_9",
+            totals: { grandTotal: 300 },
+          },
+        },
+      ],
+    });
+
+    const summary = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      logger: () => {},
+    });
+    expect(summary.failed).toBe(0);
+
+    const customerOrder = fake.store.get("orders/ord_customer");
+    expect(customerOrder.requestedBy).toBe("customer:anonymised");
+    expect(customerOrder.cancellationReason).toBe(REDACTED_TEXT);
+    expect(customerOrder.customerName).toBeUndefined();
+    expect(customerOrder.totals).toEqual({ grandTotal: 100 });
+
+    const legacyOrder = fake.store.get("orders/ord_legacy_user");
+    expect(legacyOrder.requestedBy).toBe("customer:anonymised");
+    expect(legacyOrder.totals).toEqual({ grandTotal: 200 });
+
+    // Staff-shaped markers are third-party data and must stay byte-identical.
+    expect(fake.store.get("orders/ord_staff_marker").requestedBy).toBe("staff_9");
+  });
 });

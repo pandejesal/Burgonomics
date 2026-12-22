@@ -146,6 +146,22 @@ describe("provider cancel — binding derivation", () => {
     expect(result.providerCancelSkipped).toBe("no_live_booking");
     expect(calls.courier).toHaveLength(0);
   });
+
+  it("needs_reconciliation with cleared bindings alerts instead of silently skipping", async () => {
+    savedDocs["orders/ord1"] = {
+      ...savedDocs["orders/ord1"],
+      dispatchStatus: "needs_reconciliation",
+      dispatchProvider: null,
+      dispatchOrderId: null,
+      deliveryStatus: "confirmed",
+    };
+    const result = await applyCancelSideEffects({ orderId: "ord1", requestedBy: "customer:c1" });
+    expect(result.providerCancelAttempted).toBe(false);
+    expect(result.providerCancelSkipped).not.toBe("no_live_booking");
+    expect(result.providerCancelSkipped).toBe("reconciliation_required");
+    expect(result.courierCleanup).toBe("failed");
+    expect(calls.courier).toHaveLength(0);
+  });
 });
 
 describe("coupon release — explicit non-release stays retryable", () => {

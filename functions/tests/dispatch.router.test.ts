@@ -865,19 +865,92 @@ describe("dispatchCancel", () => {
     });
   });
 
-  it("releases the guard when the finalize transaction throws after a successful remote cancel", async () => {
+  it("persists remoteCancelled when finalize throws after a successful remote cancel; retry finalizes WITHOUT calling the provider again", async () => {
     config.shadowfax.apiKey = "your_api_token";
     config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
     seedOrder("ord_sfx_finalize_throw", { deliveryStatus: "dispatched", dispatchProvider: "shadowfax", dispatchOrderId: "21030620" });
     fetchHandler = () => new Response(null, { status: 200 });
-    // Tx1 = guard set (ok), Tx2 = finalize (throws), Tx3 = guard release (ok).
+    // Tx1 = guard set (ok), Tx2 = mark remote cancelled (ok),
+    // Tx3 = finalize (throws), Tx4 = settle keeps the remoteCancelled guard (ok).
     const runTx = mockDb.runTransaction as any;
     const origImpl = runTx.getMockImplementation();
     runTx.mockImplementationOnce(origImpl);
-    runTx.mockImplementationOnce(async () => { throw new Error("finalize boom"); });
     runTx.mockImplementationOnce(origImpl);
+    runTx.mockImplementationOnce(async () => { throw new Error("finalize boom"); });
     await expect(dispatchCancel({ orderId: "ord_sfx_finalize_throw" })).rejects.toThrow("finalize boom");
+    const afterFail = docOf("ord_sfx_finalize_throw");
+    expect(afterFail.dispatchCancelPending).toMatchObject({
+      provider: "shadowfax",
+      providerOrderId: "21030620",
+      remoteCancelled: true,
+    });
+    expect(fetchCalls).toHaveLength(1);
+
+    // Retry: the persisted remoteCancelled fact skips the provider call and
+    // only re-runs finalization.
+    const retry = await dispatchCancel({ orderId: "ord_sfx_finalize_throw", staffName: "Ops" });
+    expect(retry).toMatchObject({ success: true, provider: "shadowfax", providerCancel: "confirmed" });
+    expect(fetchCalls).toHaveLength(1);
     expect(docOf("ord_sfx_finalize_throw").dispatchCancelPending ?? null).toBeNull();
+    expect(docOf("ord_sfx_finalize_throw").dispatchProviderCancel).toBe("confirmed");
+  });
+
+  it("recovers a STALE Shadowfax cancel guard instead of 409-wedging forever", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_stale_guard", {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "21030620",
+      dispatchCancelPending: {
+        provider: "shadowfax",
+        providerOrderId: "21030620",
+        startedAtMs: Date.now() - 11 * 60 * 1000,
+      },
+    });
+    fetchHandler = () => new Response(null, { status: 200 });
+    const res = await dispatchCancel({ orderId: "ord_sfx_stale_guard", staffName: "Ops" });
+    expect(res).toMatchObject({ success: true, provider: "shadowfax", providerCancel: "confirmed" });
+    expect(fetchCalls).toHaveLength(1);
+    expect(docOf("ord_sfx_stale_guard").dispatchCancelPending ?? null).toBeNull();
+  });
+
+  it("recovers a legacy un-timestamped Shadowfax cancel guard", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_legacy_guard", {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "21030620",
+      dispatchCancelPending: { provider: "shadowfax", providerOrderId: "21030620" },
+    });
+    fetchHandler = () => new Response(null, { status: 200 });
+    const res = await dispatchCancel({ orderId: "ord_sfx_legacy_guard", staffName: "Ops" });
+    expect(res).toMatchObject({ success: true, provider: "shadowfax", providerCancel: "confirmed" });
+    expect(fetchCalls).toHaveLength(1);
+    expect(docOf("ord_sfx_legacy_guard").dispatchCancelPending ?? null).toBeNull();
+  });
+
+  it("still rejects a FRESH Shadowfax cancel guard (in-progress conflict safety)", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_fresh_guard", {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "21030620",
+      dispatchCancelPending: {
+        provider: "shadowfax",
+        providerOrderId: "21030620",
+        startedAtMs: Date.now(),
+      },
+    });
+    fetchHandler = () => new Response(null, { status: 200 });
+    await expect(dispatchCancel({ orderId: "ord_sfx_fresh_guard" })).rejects.toMatchObject({
+      statusCode: 409,
+      code: "DISPATCH_CANCEL_IN_PROGRESS",
+    });
+    expect(fetchCalls).toHaveLength(0);
+    expect(docOf("ord_sfx_fresh_guard").dispatchOrderId).toBe("21030620");
   });
 
   it("releases the guard when finalize exits non-success (terminal) after a successful remote cancel", async () => {

@@ -91,6 +91,13 @@ const ADAPTERS: ProviderAdapter[] = [borzoAdapter, shadowfaxAdapter, porterAdapt
  * order in dispatch_pending forever (every future book would 202). */
 const DISPATCH_CLAIM_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * Shadowfax cancellation guard lease. A live cancel request is bounded by the
+ * provider HTTP timeout; a guard older than this is a crashed attempt and must
+ * be recoverable instead of 409-ing the order forever.
+ */
+const SHADOWFAX_CANCEL_GUARD_TTL_MS = 5 * 60 * 1000;
+
 function claimFreshMs(claimedAt: any): number {
   // Numeric local-clock lease (never a serverTimestamp sentinel: no toMillis
   // on re-read — see porter.service porterClaimFreshMs).
@@ -165,6 +172,18 @@ function isNeedsReconciliation(d: any): boolean {
     d?.dispatchStatus === "needs_reconciliation" ||
     d?.porterDispatchStatus === "needs_reconciliation"
   );
+}
+
+/**
+ * True while a booking attempt's correlation row is still attached to the
+ * order (claim wrote it before the provider POST; cleared only when the
+ * attempt settles). An ambiguous create can leave this behind with all
+ * provider bindings released, so it must fence replacement booking lanes the
+ * same way `needs_reconciliation` does.
+ */
+function hasPendingCorrelation(d: any): boolean {
+  const pending = d?.dispatchPendingCorrelation;
+  return pending !== null && pending !== undefined;
 }
 
 export function mintDispatchCorrelationToken(orderId: string, generation: number): string {
@@ -710,6 +729,9 @@ async function releaseClaimIdle(orderDoc: any, extra: Record<string, any> = {}):
       {
         dispatchStatus: null,
         dispatchClaimedAt: null,
+        // The claim never reached a provider POST: clear its correlation
+        // marker so a later paste/book lane is not fenced as ambiguous.
+        dispatchPendingCorrelation: null,
         updatedAt: FieldValue.serverTimestamp(),
         ...extra,
       },
@@ -738,6 +760,9 @@ async function releaseClaimFailed(
       {
         dispatchStatus: "dispatch_failed",
         dispatchClaimedAt: null,
+        // A known (non-ambiguous) failure never left a live remote booking:
+        // clear the correlation marker so replacement lanes stay usable.
+        dispatchPendingCorrelation: null,
         dispatchError: message,
         dispatchAttempts: attempts,
         ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
@@ -1532,6 +1557,10 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       {
         dispatchStatus: "manual_pending",
         dispatchClaimedAt: null,
+        // No provider accepted a booking from this walk (it landed on the
+        // manual paste lane); clear the correlation marker so the paste lane's
+        // reconciliation fence does not refuse the staff handover it awaits.
+        dispatchPendingCorrelation: null,
         // The staff paste lane now owns this order: clear any auto-rebook
         // flag/trigger so the scheduled worker cannot race the paste flow
         // with a second (automatic) booking.
@@ -2459,6 +2488,9 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       const fresh = await tx.get(orderDoc.ref);
       const d = fresh.exists ? (fresh.data() as any) : undefined;
       if (!d) return { missing: true as const };
+      // Re-authorize on the FRESH document: the pre-read verdict can be stale
+      // (order re-linked to another branch/store between read and commit).
+      if (caller) await assertOrderBranchAccess(caller, d);
       // Terminal orders stay frozen for BOTH callers of the snapshot (the
       // pre-read already refused the common case; this re-check closes the
       // same race window for a delivered/cancelled flip landing in-flight).
@@ -2476,6 +2508,12 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       // An in-house rider owns this order: pasting a provider booking over a
       // live manual assignment would present two riders for one delivery.
       if (isInHouseAssignmentActive(d)) return { inHouse: true as const };
+      // An ambiguous provider create parks needs_reconciliation with every
+      // binding cleared and a pending correlation row; a remote rider may
+      // already exist. Pasting over it would book a second rider.
+      if (isNeedsReconciliation(d) || hasPendingCorrelation(d)) {
+        return { needsReconciliation: true as const };
+      }
       const active = isActiveDispatch(d);
       const holder = d.dispatchOrderId || d.porterOrderId;
       // Replay: already dispatched WITH this porter id → idempotent success.
@@ -2498,6 +2536,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     if (outcome?.reuse) return storedDispatchSummary(outcome.reuse);
     if (outcome?.unconfirmedCancel) throw dispatchCancelUnconfirmedError(outcome.unconfirmedCancel);
     if (outcome?.inHouse) throw inHouseAssignmentError();
+    if (outcome?.needsReconciliation) throw dispatchReconciliationRequiredError();
     if (outcome?.foreignDispatch) throw foreignDispatchError(outcome.foreignDispatch);
     if (outcome?.busy) throw dispatchInProgressError();
     // Fail closed on an unrecognised outcome: a future return shape must not
@@ -2505,9 +2544,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     if (!outcome?.ok) throw new Error("savePorterManualBooking: unrecognised transaction outcome");
   } else {
     // Fallback for Firestore shims without transactions: same rules, one
-    // snapshot (the pre-read), no weaker guarantee than before.
-    assertDispatchNotLocked(order);
-    // Payment fence parity: re-read fresh when the ref allows it.
+    // fresh snapshot when the ref allows it (the pre-read may be stale).
     let pasteOrder = order;
     try {
       const freshSnap = await orderDoc.ref.get();
@@ -2516,19 +2553,25 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     } catch {
       pasteOrder = order;
     }
+    // Re-authorize on the FRESH document (same fence as the transaction).
+    if (caller) await assertOrderBranchAccess(caller, pasteOrder);
+    assertDispatchNotLocked(pasteOrder);
     assertOnlineOrderPaid(pasteOrder);
     assertWalkInTenderSettled(pasteOrder);
-    const unconfirmedCancel = pendingCancelBlocking(order);
+    const unconfirmedCancel = pendingCancelBlocking(pasteOrder);
     if (unconfirmedCancel) throw dispatchCancelUnconfirmedError(unconfirmedCancel);
-    if (isInHouseAssignmentActive(order)) throw inHouseAssignmentError();
-    const active = isActiveDispatch(order);
-    const holder = order.dispatchOrderId || order.porterOrderId;
-    if (active && holder === pid) return storedDispatchSummary(order);
-    if (active && holder && holder !== pid) {
-      throw foreignDispatchError(order);
+    if (isInHouseAssignmentActive(pasteOrder)) throw inHouseAssignmentError();
+    if (isNeedsReconciliation(pasteOrder) || hasPendingCorrelation(pasteOrder)) {
+      throw dispatchReconciliationRequiredError();
     }
-    if (isFreshGenericPending(order) || isFreshPorterPending(order)) throw dispatchInProgressError();
-    await orderDoc.ref.set(buildPasteWrite(order.delivery), { merge: true });
+    const active = isActiveDispatch(pasteOrder);
+    const holder = pasteOrder.dispatchOrderId || pasteOrder.porterOrderId;
+    if (active && holder === pid) return storedDispatchSummary(pasteOrder);
+    if (active && holder && holder !== pid) {
+      throw foreignDispatchError(pasteOrder);
+    }
+    if (isFreshGenericPending(pasteOrder) || isFreshPorterPending(pasteOrder)) throw dispatchInProgressError();
+    await orderDoc.ref.set(buildPasteWrite(pasteOrder.delivery), { merge: true });
   }
 
   // Both bindings: dispatch webhook resolution + porter's own webhook/poller.
@@ -2619,6 +2662,41 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
   const remoteShadowfaxId = order.dispatchProvider === "shadowfax"
     ? String(order.dispatchOrderId || order.shadowfaxOrderId || "")
     : null;
+
+  // The Shadowfax cancel guard serializes CONCURRENT cancellation requests.
+  // It is a lease, not a permanent lock: a crash between writing the guard and
+  // the remote cancel must be recoverable, and a successful remote cancel must
+  // be persisted BEFORE finalization so a crash/finalize retry never forgets
+  // the rider was already cancelled and calls the provider a second time.
+  //
+  // Guard shape: { provider:"shadowfax", providerOrderId, startedAtMs,
+  // remoteCancelled?:true, remoteCancelledAtMs? }. Legacy guards without a
+  // timestamp are treated as stale/recoverable (the crash-wedge this fixes).
+  const guardMatchesBooking = (pending: any, providerOrderId: string): boolean =>
+    !!pending &&
+    typeof pending === "object" &&
+    pending.provider === "shadowfax" &&
+    String(pending.providerOrderId || "") === providerOrderId;
+  const guardStartedAtMs = (pending: any): number => {
+    if (!pending || typeof pending !== "object") return 0;
+    for (const key of ["startedAtMs", "requestedAtMs", "createdAtMs", "atMs"]) {
+      const value = pending[key];
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+      if (value && typeof value.toMillis === "function") {
+        const ms = Number(value.toMillis());
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+    }
+    return 0;
+  };
+  const guardIsRecoverable = (pending: any, nowMs = Date.now()): boolean => {
+    const startedAtMs = guardStartedAtMs(pending);
+    // No timestamp (legacy write / crashed writer) is not proof a live
+    // request still owns the guard; an expired lease likewise stops blocking.
+    if (startedAtMs <= 0) return true;
+    return nowMs - startedAtMs >= SHADOWFAX_CANCEL_GUARD_TTL_MS;
+  };
+
   // Release the in-progress guard ONLY while it still names THIS booking, so a
   // stale failure never de-serializes a newer attempt that took the guard over.
   // Best-effort: a cleanup fault must never mask the error staff must act on.
@@ -2629,8 +2707,7 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
         const snapshot = await tx.get(orderDoc.ref);
         const fresh = snapshot.exists ? snapshot.data() : null;
         const pending = fresh?.dispatchCancelPending;
-        if (!pending || pending.provider !== "shadowfax") return;
-        if (String(pending.providerOrderId || "") !== providerOrderId) return;
+        if (!guardMatchesBooking(pending, providerOrderId)) return;
         tx.set(orderDoc.ref, { dispatchCancelPending: null }, { merge: true });
       });
     } catch (cleanupErr: any) {
@@ -2640,6 +2717,80 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
       );
     }
   };
+
+  // Persist the proven remote cancellation into the guard BEFORE finalization.
+  // Conditional on the guard still naming THIS booking so a concurrent/newer
+  // attempt's guard is never overwritten.
+  const markShadowfaxRemoteCancelled = async (providerOrderId: string): Promise<void> => {
+    await (db as any).runTransaction(async (tx: any) => {
+      const snapshot = await tx.get(orderDoc.ref);
+      const fresh = snapshot.exists ? snapshot.data() : null;
+      const pending = fresh?.dispatchCancelPending;
+      if (!guardMatchesBooking(pending, providerOrderId)) return;
+      if (pending.remoteCancelled === true) return;
+      tx.set(
+        orderDoc.ref,
+        {
+          dispatchCancelPending: {
+            ...pending,
+            remoteCancelled: true,
+            remoteCancelledAtMs: Date.now(),
+          },
+        },
+        { merge: true }
+      );
+    });
+  };
+
+  // After a successful remote cancel, a finalize failure must NOT erase the
+  // remoteCancelled fact and drop the guard to null (the retry would call the
+  // provider cancel again). Keep the guard while this booking is still active
+  // — retries skip the provider call and only retry finalization. If the
+  // binding is gone/changed or the order reached a non-cleanup terminal state,
+  // the guard protects nothing anymore and is released so it cannot wedge a
+  // future cancellation. Conditional on the guard still naming THIS booking.
+  const settleShadowfaxCancelGuardAfterFinalizeFailure = async (
+    providerOrderId: string
+  ): Promise<void> => {
+    if (!db || typeof (db as any).runTransaction !== "function") return;
+    try {
+      await (db as any).runTransaction(async (tx: any) => {
+        const snapshot = await tx.get(orderDoc.ref);
+        const fresh = snapshot.exists ? snapshot.data() : null;
+        const pending = fresh?.dispatchCancelPending;
+        if (!guardMatchesBooking(pending, providerOrderId)) return;
+        const terminal = terminalDeliveryStatus(fresh);
+        const stillLiveBooking =
+          !!fresh &&
+          isActiveDispatch(fresh) &&
+          fresh.dispatchProvider === "shadowfax" &&
+          String(fresh.dispatchOrderId || fresh.shadowfaxOrderId || "") === providerOrderId &&
+          (!terminal || (isCancelledOrder(fresh) && isActiveDispatch(fresh)));
+        if (stillLiveBooking) {
+          if (pending.remoteCancelled === true) return;
+          tx.set(
+            orderDoc.ref,
+            {
+              dispatchCancelPending: {
+                ...pending,
+                remoteCancelled: true,
+                remoteCancelledAtMs: Date.now(),
+              },
+            },
+            { merge: true }
+          );
+          return;
+        }
+        tx.set(orderDoc.ref, { dispatchCancelPending: null }, { merge: true });
+      });
+    } catch (cleanupErr: any) {
+      console.warn(
+        "[Dispatch] failed to settle the Shadowfax cancellation guard:",
+        cleanupErr?.message || cleanupErr
+      );
+    }
+  };
+
   if (remoteShadowfaxId !== null) {
     if (!db || typeof (db as any).runTransaction !== "function") {
       const err: any = new Error("Shadowfax cancellation requires transactional booking protection");
@@ -2647,7 +2798,7 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
       err.code = "DISPATCH_CANCEL_TRANSACTION_REQUIRED";
       throw err;
     }
-    await (db as any).runTransaction(async (tx: any) => {
+    const guardOutcome = await (db as any).runTransaction(async (tx: any) => {
       const snapshot = await tx.get(orderDoc.ref);
       const fresh = snapshot.exists ? snapshot.data() : null;
       if (!fresh || fresh.dispatchProvider !== "shadowfax" || String(fresh.dispatchOrderId || fresh.shadowfaxOrderId || "") !== remoteShadowfaxId || !isActiveDispatch(fresh) || (terminalDeliveryStatus(fresh) && !(cleanupOnly && isCancelledOrder(fresh)))) {
@@ -2657,28 +2808,45 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
         throw err;
       }
       if (caller) await assertOrderBranchAccess(caller, fresh);
-      if (fresh.dispatchCancelPending) {
+      const pending = fresh.dispatchCancelPending;
+      if (guardMatchesBooking(pending, remoteShadowfaxId) && pending.remoteCancelled === true) {
+        // The remote cancel already succeeded in an earlier attempt whose
+        // finalize failed/crashed: skip the provider call, retry finalize only.
+        return { skipRemote: true as const };
+      }
+      if (pending && !guardIsRecoverable(pending)) {
         const err: any = new Error("Shadowfax cancellation is pending or requires reconciliation");
         err.statusCode = 409;
         err.code = "DISPATCH_CANCEL_IN_PROGRESS";
         throw err;
       }
-      tx.set(orderDoc.ref, { dispatchCancelPending: { provider: "shadowfax", providerOrderId: remoteShadowfaxId } }, { merge: true });
+      tx.set(
+        orderDoc.ref,
+        {
+          dispatchCancelPending: {
+            provider: "shadowfax",
+            providerOrderId: remoteShadowfaxId,
+            startedAtMs: Date.now(),
+          },
+        },
+        { merge: true }
+      );
+      return { skipRemote: false as const };
     });
-    try {
-      await cancelShadowfaxOrder(remoteShadowfaxId);
-    } catch (cancelErr) {
-      // The guard serializes CONCURRENT cancellations, it is not a permanent
-      // ban: a provider fault (5xx/timeout/4xx) must leave the booking
-      // cancellable, otherwise the order is wedged on `dispatched` forever —
-      // no cancel (the guard 409s) and no rebook (the binding is still active).
-      // Released ONLY while the guard still names THIS booking, so a newer
-      // attempt that took it over is never de-serialized by a stale failure.
-      // (Existing behaviour for a provider failure, before any remote effect:
-      // unchanged — the finalize guard-release below starts only after a
-      // successful remote cancel.)
-      await releaseShadowfaxCancelGuard(remoteShadowfaxId);
-      throw cancelErr;
+    if (guardOutcome?.skipRemote !== true) {
+      try {
+        await cancelShadowfaxOrder(remoteShadowfaxId);
+      } catch (cancelErr) {
+        // The guard serializes CONCURRENT cancellations, it is not a permanent
+        // ban: a provider fault (5xx/timeout/4xx) must leave the booking
+        // cancellable, otherwise the order is wedged on `dispatched` forever —
+        // no cancel (the guard 409s) and no rebook (the binding is still active).
+        // Released ONLY while the guard still names THIS booking, so a newer
+        // attempt that took it over is never de-serialized by a stale failure.
+        await releaseShadowfaxCancelGuard(remoteShadowfaxId);
+        throw cancelErr;
+      }
+      await markShadowfaxRemoteCancelled(remoteShadowfaxId);
     }
   }
 
@@ -2750,13 +2918,13 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
     };
   };
 
-  // Finalize. For Shadowfax the remote cancel has ALREADY succeeded here, so
-  // ANY non-success exit (finalize transaction throws, or resolves to a
-  // terminal/bindingChanged/notActive/missing outcome that throws below)
-  // must release dispatchCancelPending — otherwise it wedges the order:
-  // every later cancel 409s DISPATCH_CANCEL_IN_PROGRESS forever. The release
-  // is conditional (see releaseShadowfaxCancelGuard) so it can never clear a
-  // newer attempt's guard. Success clears the guard inside its own payload.
+  // Finalize. For Shadowfax the remote cancel has ALREADY succeeded (and is
+  // persisted in the guard as remoteCancelled:true) before this block runs.
+  // A non-success exit must NOT erase that fact: while the same booking is
+  // still active the guard is kept as a remote-cancelled marker so the retry
+  // skips the provider call and only re-runs finalize; if the binding is no
+  // longer live the guard is released so it cannot wedge a later cancel.
+  // Success clears the guard inside its own payload.
   try {
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
@@ -2863,10 +3031,11 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
   };
   } catch (finalizeErr) {
     // Non-success exit AFTER the guard was set and the remote cancel
-    // succeeded: release the guard (conditionally, above) so a retry is not
-    // forever DISPATCH_CANCEL_IN_PROGRESS, then surface the original error.
+    // succeeded: settle the guard conditionally so a retry on the same live
+    // booking keeps the remoteCancelled fact (no second provider cancel) while
+    // a stale/other-booking guard is never cleared or overwritten.
     if (remoteShadowfaxId !== null) {
-      await releaseShadowfaxCancelGuard(remoteShadowfaxId);
+      await settleShadowfaxCancelGuardAfterFinalizeFailure(remoteShadowfaxId);
     }
     throw finalizeErr;
   }

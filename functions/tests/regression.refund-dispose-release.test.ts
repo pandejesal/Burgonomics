@@ -307,4 +307,43 @@ describe("releaseFailedRefund replay is a no-op", () => {
     expect(control.notifications).toHaveLength(1);
     expect(control.snapshots).toHaveLength(1);
   });
+
+  it("a reservationless refund.failed notifies once then replay is already_released", async () => {
+    const orderId = "ord_noledge";
+    const paymentId = "pay_noledge";
+    docs.set(`orders/${orderId}`, {
+      id: orderId,
+      branchId: "br_rel",
+      customerId: "cust_rel",
+      payment: { razorpayPaymentId: paymentId, capturedAmountPaise: 50000, refundStatus: "none" },
+    });
+    const input = (eventId: string) => ({
+      refundId: "rfnd_noledge",
+      orderId,
+      paymentId,
+      eventId,
+      gatewayReason: "bank declined the credit",
+    });
+
+    const first = await releaseFailedRefund(input("evt_noledge_1"));
+    expect(first.outcome).toBe("no_change");
+    await announceFailedRefund(first, input("evt_noledge_1"), docs.get(`orders/${orderId}`));
+    expect(control.notifications).toHaveLength(1);
+    expect(control.snapshots).toHaveLength(1);
+    expect(docs.get(`orders/${orderId}`).refundLastFailure).toMatchObject({
+      gatewayRefundId: "rfnd_noledge",
+      reason: "bank declined the credit",
+    });
+
+    // Redelivery under a fresh event id: same dead refund, no second notice.
+    const replay = await releaseFailedRefund(input("evt_noledge_2"));
+    expect(replay.outcome).toBe("already_released");
+    await announceFailedRefund(replay, input("evt_noledge_2"), docs.get(`orders/${orderId}`));
+    expect(control.notifications).toHaveLength(1);
+    expect(control.snapshots).toHaveLength(1);
+    // No money field was touched on either delivery.
+    expect(docs.get(`orders/${orderId}`).refundLedger).toBeUndefined();
+    expect(docs.get(`orders/${orderId}`).refundedTotalPaise).toBeUndefined();
+    expect(docs.get(`orders/${orderId}`).refundLastFailure.gatewayRefundId).toBe("rfnd_noledge");
+  });
 });

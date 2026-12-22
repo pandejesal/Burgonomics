@@ -695,6 +695,19 @@ const ALERT_LEASE_FIELD: Record<AlertStage, string> = {
   dead_letter_escalation: "kotDeadLetterEscalatedLeaseAt",
 };
 
+/**
+ * Failure generation stamped alongside each lease timestamp. A crashed worker
+ * leaves a lease for the generation it claimed; once a newer failure increments
+ * `petpoojaRetryCount`, that lease belongs to an older generation and must not
+ * suppress the new generation's alert for the rest of the lease TTL.
+ */
+const ALERT_LEASE_GENERATION_FIELD: Record<AlertStage, string> = {
+  "2m": "posPendingAlert2mLeaseGeneration",
+  "5m": "posPendingEscalated5mLeaseGeneration",
+  dead_letter: "kotDeadLetterAlertLeaseGeneration",
+  dead_letter_escalation: "kotDeadLetterEscalatedLeaseGeneration",
+};
+
 /** True when this FRESH doc still owes exactly this stage to staff. */
 function stageStillOwed(order: any, stage: AlertStage, now: number): boolean {
   if (!order || order.petpoojaOrderId) return false;
@@ -745,7 +758,18 @@ function stageGenerationStale(order: any, stage: AlertStage): boolean {
 function leaseIsFresh(order: any, stage: AlertStage, now: number): boolean {
   if (stageGenerationStale(order, stage)) return false;
   const leaseAt = timestampMs(order?.[ALERT_LEASE_FIELD[stage]]);
-  return leaseAt > 0 && now - leaseAt < POS_PENDING_ALERT_LEASE_MS;
+  if (!(leaseAt > 0 && now - leaseAt < POS_PENDING_ALERT_LEASE_MS)) return false;
+  const current = failureGeneration(order);
+  const stamped = order?.[ALERT_LEASE_GENERATION_FIELD[stage]];
+  if (typeof stamped === "number" && Number.isFinite(stamped)) {
+    // A lease stamped for an older failure generation is stale.
+    return stamped === current;
+  }
+  // Legacy lease without a generation stamp: while the order is still at
+  // generation 0 it blocks exactly as before; once a newer failure has
+  // incremented the generation it cannot be proven to belong to it, so fail
+  // toward alerting rather than suppressing the new generation.
+  return current === 0;
 }
 
 /**
@@ -769,7 +793,14 @@ async function claimAlertStage(
       const fresh = snap?.data?.() ?? scannedOrder;
       if (!stageStillOwed(fresh, stage, now)) return null;
       if (leaseIsFresh(fresh, stage, now)) return null;
-      tx.set(ref, { [leaseField]: now }, { merge: true });
+      tx.set(
+        ref,
+        {
+          [leaseField]: now,
+          [ALERT_LEASE_GENERATION_FIELD[stage]]: failureGeneration(fresh),
+        },
+        { merge: true }
+      );
       return fresh;
     });
   }
@@ -788,7 +819,13 @@ async function claimAlertStage(
   if (leaseIsFresh(fresh, stage, now)) return null;
   if (ref && typeof ref.set === "function") {
     // A lease we cannot record must not dispatch blind: fail closed.
-    await ref.set({ [leaseField]: now }, { merge: true });
+    await ref.set(
+      {
+        [leaseField]: now,
+        [ALERT_LEASE_GENERATION_FIELD[stage]]: failureGeneration(fresh),
+      },
+      { merge: true }
+    );
   }
   return fresh;
 }
@@ -799,7 +836,11 @@ async function finalizeAlertStage(
   stage: AlertStage,
   markerData: Record<string, any>
 ): Promise<void> {
-  const payload = { ...markerData, [ALERT_LEASE_FIELD[stage]]: 0 };
+  const payload = {
+    ...markerData,
+    [ALERT_LEASE_FIELD[stage]]: 0,
+    [ALERT_LEASE_GENERATION_FIELD[stage]]: 0,
+  };
   try {
     if (db && typeof (db as any).runTransaction === "function" && ref) {
       await (db as any).runTransaction(async (tx: any) => {
@@ -825,23 +866,37 @@ async function finalizeAlertStage(
 async function releaseAlertLease(
   ref: any,
   stage: AlertStage,
-  claimedAt: number
+  claimedAt: number,
+  claimedGeneration?: number | null
 ): Promise<void> {
   const leaseField = ALERT_LEASE_FIELD[stage];
+  const generationField = ALERT_LEASE_GENERATION_FIELD[stage];
+  const cleared = {
+    [leaseField]: 0,
+    [generationField]: 0,
+  };
   try {
     if (db && typeof (db as any).runTransaction === "function" && ref) {
       await (db as any).runTransaction(async (tx: any) => {
         if (typeof tx?.get !== "function") return;
         const snap = await tx.get(ref);
         const fresh = snap?.data?.();
-        // Another worker may have reclaimed after expiry; clear only ours.
+        // Another worker may have reclaimed after expiry or after a new
+        // failure generation started; clear only our own lease.
         if (timestampMs(fresh?.[leaseField]) !== claimedAt) return;
-        tx.set(ref, { [leaseField]: 0 }, { merge: true });
+        if (
+          typeof claimedGeneration === "number" &&
+          typeof fresh?.[generationField] === "number" &&
+          fresh[generationField] !== claimedGeneration
+        ) {
+          return;
+        }
+        tx.set(ref, cleared, { merge: true });
       });
       return;
     }
     if (ref && typeof ref.set === "function") {
-      await ref.set({ [leaseField]: 0 }, { merge: true });
+      await ref.set(cleared, { merge: true });
     }
   } catch {
     // Best effort: the lease expires on its own and the stage retries then.
@@ -904,6 +959,7 @@ export async function posPendingAlertsWorker(opts?: {
   const processCandidate = async (doc: any): Promise<void> => {
     const orderId = doc.id;
     let claimedStage: AlertStage | null = null;
+    let claimedGeneration: number | null = null;
     try {
       const order = (doc.data ? doc.data() : undefined) || {};
       // A POS-issued id is the only proof the ticket is reconcilable. An
@@ -932,6 +988,7 @@ export async function posPendingAlertsWorker(opts?: {
             claimedStage = null;
             return;
           }
+          claimedGeneration = failureGeneration(claimed);
           const label = orderLabel(claimed, orderId);
           const ok = await dispatchFCM({
             topic: `branch_${branchId}_orders`,
@@ -952,7 +1009,12 @@ export async function posPendingAlertsWorker(opts?: {
             });
             alerts2m++;
           } else {
-            await releaseAlertLease(doc.ref, "dead_letter", tickNow);
+            await releaseAlertLease(
+              doc.ref,
+              "dead_letter",
+              tickNow,
+              claimedGeneration
+            );
             await captureDispatchFailure(orderId, "dead_letter", branchId);
           }
           return;
@@ -968,6 +1030,7 @@ export async function posPendingAlertsWorker(opts?: {
           claimedStage = null;
           return;
         }
+        claimedGeneration = failureGeneration(claimed);
         const label = orderLabel(claimed, orderId);
         // Per-leg completion: a leg already stamped for this dead-letter
         // generation is not re-dispatched; only missing legs are attempted.
@@ -1027,7 +1090,12 @@ export async function posPendingAlertsWorker(opts?: {
           if (topicOk && !topicLegDone) partial[FIELD_DEAD_TOPIC_LEG] = tickNow;
           await finalizeAlertStage(doc.ref, "dead_letter_escalation", partial);
         } else {
-          await releaseAlertLease(doc.ref, "dead_letter_escalation", tickNow);
+          await releaseAlertLease(
+            doc.ref,
+            "dead_letter_escalation",
+            tickNow,
+            claimedGeneration
+          );
           await captureDispatchFailure(orderId, "dead_letter_escalation", branchId);
         }
         return;
@@ -1048,6 +1116,7 @@ export async function posPendingAlertsWorker(opts?: {
           return;
         }
         const generation = failureGeneration(claimed);
+        claimedGeneration = generation;
         const label = orderLabel(claimed, orderId);
         const minutes = Math.max(0, Math.floor((tickNow - paidAtMs(claimed)) / 60_000));
         const pendingReason = pendingReasonFor(claimed);
@@ -1135,7 +1204,7 @@ export async function posPendingAlertsWorker(opts?: {
           }
           await finalizeAlertStage(doc.ref, "5m", partial);
         } else {
-          await releaseAlertLease(doc.ref, "5m", tickNow);
+          await releaseAlertLease(doc.ref, "5m", tickNow, claimedGeneration);
           await captureDispatchFailure(orderId, "5m", branchId);
         }
         return;
@@ -1148,6 +1217,7 @@ export async function posPendingAlertsWorker(opts?: {
         claimedStage = null;
         return;
       }
+      claimedGeneration = failureGeneration(claimed);
       const label = orderLabel(claimed, orderId);
       const minutes = Math.max(0, Math.floor((tickNow - paidAtMs(claimed)) / 60_000));
       const pendingReason = pendingReasonFor(claimed);
@@ -1173,7 +1243,7 @@ export async function posPendingAlertsWorker(opts?: {
         });
         alerts2m++;
       } else {
-        await releaseAlertLease(doc.ref, "2m", tickNow);
+        await releaseAlertLease(doc.ref, "2m", tickNow, claimedGeneration);
         await captureDispatchFailure(orderId, "2m", branchId);
       }
     } catch (err: any) {
@@ -1185,7 +1255,7 @@ export async function posPendingAlertsWorker(opts?: {
         err?.message || err
       );
       if (claimedStage) {
-        await releaseAlertLease(doc.ref, claimedStage, tickNow);
+        await releaseAlertLease(doc.ref, claimedStage, tickNow, claimedGeneration);
       }
     }
   };

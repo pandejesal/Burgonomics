@@ -117,19 +117,54 @@ function pullStatus(data: any): string {
 }
 
 /**
+ * Terminal status parser matching dispatch.router.terminalDeliveryStatus /
+ * dispatch.webhooks.terminalDeliveryStatus: canonical object, code-only object,
+ * and legacy bare-string `status` shapes all count.
+ */
+function shadowfaxTerminalStatus(order: any): string | null {
+  const statusRaw = order?.status;
+  const statusCode =
+    typeof statusRaw === "string"
+      ? statusRaw.trim().toUpperCase()
+      : typeof statusRaw?.code === "string"
+        ? statusRaw.code.trim().toUpperCase()
+        : "";
+  const kind =
+    typeof statusRaw?.kind === "string" ? statusRaw.kind.trim().toLowerCase() : "";
+  if (statusCode === "CANCELLED" || statusCode === "CANCELED" || kind === "cancelled") {
+    return "cancelled";
+  }
+  const ds = order?.deliveryStatus;
+  if (ds === "delivered" || ds === "cancelled") return ds;
+  if (statusRaw?.terminal === true || kind === "completed" || kind === "failed") {
+    return "completed";
+  }
+  if (["DELIVERED", "COMPLETED", "PICKED_UP", "REFUNDED", "FAILED"].includes(statusCode)) {
+    return "completed";
+  }
+  return null;
+}
+
+/**
  * Closed or parked locally: a pull must never overwrite these. `needs_review`
  * is a human-owned containment (dead-letter or rider-cancel park); revealing
  * it back to dispatched/in_transit/delivered would silently undo that park.
  * A terminal/completed order `status` is the same fence when `deliveryStatus`
- * has not caught up yet.
+ * has not caught up yet. Active rider-cancel wind-down (`rider_cancelled` /
+ * `needsRebook`) and unproven reconciliation holds are equally closed fences:
+ * a stale pull must not resurrect the booking or settle COD on it.
  */
 function isClosedOrParked(order: any): boolean {
   return (
     order?.deliveryStatus === "delivered" ||
     order?.deliveryStatus === "cancelled" ||
     order?.deliveryStatus === "needs_review" ||
-    order?.status?.terminal === true ||
-    order?.status?.kind === "completed"
+    order?.deliveryStatus === "rider_cancelled" ||
+    order?.deliveryStatus === "needs_reconciliation" ||
+    order?.needsRebook === true ||
+    order?.dispatchStatus === "needs_reconciliation" ||
+    order?.porterDispatchStatus === "needs_reconciliation" ||
+    shadowfaxTerminalStatus(order) !== null
   );
 }
 
@@ -758,12 +793,63 @@ function shadowfaxClientOrderId(orderId: string, order: any): string | null {
 function isShadowfaxBookingLive(order: any): boolean {
   if (order?.dispatchProvider !== "shadowfax") return false;
   if (!String(order?.dispatchOrderId ?? order?.shadowfaxOrderId ?? "")) return false;
-  if (order?.needsRebook === true) return false;
+  if (isClosedOrParked(order)) return false;
   return (
     order?.deliveryStatus === "dispatched" ||
     order?.deliveryStatus === "in_transit" ||
     order?.deliveryStatus === "driver_allocated"
   );
+}
+
+/**
+ * Clear a pending dispatch-ready marker once the booking can never be
+ * signalled (terminal no-longer-live order or missing client order id), so
+ * dead rows cannot fill the bounded retry query forever. Conditional on the
+ * fresh document still carrying the SAME pending marker (clientOrderId and
+ * timestamp), so a newer booking's pending signal is never erased. Transient
+ * provider failures deliberately stay pending for the next retry.
+ */
+async function clearPendingShadowfaxReadySignal(
+  orderId: string,
+  order: Record<string, any>,
+  reason: string
+): Promise<void> {
+  const marker = order?.shadowfaxDispatchReady;
+  if (!marker || marker.pending !== true) return;
+  const clientOrderId =
+    typeof marker.clientOrderId === "string" ? marker.clientOrderId : null;
+  const timestamp = typeof marker.timestamp === "string" ? marker.timestamp : null;
+  const orderRef = db.collection("orders").doc(orderId);
+  const apply = async (tx: any) => {
+    const freshSnap = await tx.get(orderRef);
+    const fresh = freshSnap?.exists === false ? undefined : freshSnap?.data?.();
+    if (!fresh) return;
+    const current = fresh.shadowfaxDispatchReady;
+    if (!current || current.pending !== true) return;
+    if (clientOrderId && current.clientOrderId && current.clientOrderId !== clientOrderId) return;
+    if (timestamp && current.timestamp && current.timestamp !== timestamp) return;
+    await tx.set(
+      orderRef,
+      {
+        shadowfaxDispatchReady: {
+          ...current,
+          pending: false,
+          clearedAt: FieldValue.serverTimestamp(),
+          clearedReason: reason,
+        },
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await (db as any).runTransaction(apply);
+  } else {
+    await apply({
+      get: (ref: any) => ref.get(),
+      set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+    });
+  }
 }
 
 /**
@@ -780,12 +866,32 @@ export async function signalShadowfaxDispatchReady(
   orderId: string,
   order: Record<string, any>
 ): Promise<{ sent: boolean; reason?: string }> {
-  if (!isShadowfaxBookingLive(order)) return { sent: false, reason: "not_a_live_shadowfax_booking" };
+  if (!isShadowfaxBookingLive(order)) {
+    try {
+      await clearPendingShadowfaxReadySignal(orderId, order, "not_live");
+    } catch (err: any) {
+      console.warn(
+        `[Shadowfax Ready] could not clear dead pending signal for order ${orderId}:`,
+        err?.message || err
+      );
+    }
+    return { sent: false, reason: "not_a_live_shadowfax_booking" };
+  }
 
   const clientOrderId =
     (typeof order.dispatchClientOrderId === "string" && order.dispatchClientOrderId.trim()) ||
     shadowfaxClientOrderId(orderId, order);
-  if (!clientOrderId) return { sent: false, reason: "no_client_order_id" };
+  if (!clientOrderId) {
+    try {
+      await clearPendingShadowfaxReadySignal(orderId, order, "no_client_order_id");
+    } catch (err: any) {
+      console.warn(
+        `[Shadowfax Ready] could not clear unaddressable pending signal for order ${orderId}:`,
+        err?.message || err
+      );
+    }
+    return { sent: false, reason: "no_client_order_id" };
+  }
 
   // Already signalled for THIS booking: a duplicate signal is provider noise
   // (and the docs require callbacks to be idempotent, so we owe the same).
@@ -870,34 +976,59 @@ export interface ShadowfaxReadyRetryResult {
   failedCount: number;
 }
 
+/** Safety stop for dead-marker cleanup pages in one scheduler tick. */
+const SHADOWFAX_READY_RETRY_MAX_PAGES = 10;
+
 /**
  * Resends dispatch-ready for signals that never landed. Same 5-minute schedule
  * as the status poll; bounded per tick; each retry reuses the ORIGINAL
- * timestamp so the rider learns the real ready time.
+ * timestamp so the rider learns the real ready time. Dead pending markers are
+ * cleared by `signalShadowfaxDispatchReady` and the query is re-run (up to a
+ * bounded number of pages) so healthy signals behind them are not starved by
+ * the 25-row limit; transient provider errors stay pending for the next tick.
  */
 export async function retryPendingShadowfaxReadySignals(): Promise<ShadowfaxReadyRetryResult> {
   const result: ShadowfaxReadyRetryResult = { scanned: 0, retriedCount: 0, failedCount: 0 };
   if (!(config.shadowfax.apiKey || "").trim()) return result;
 
-  let snap: any;
-  try {
-    snap = await db
-      .collection("orders")
-      .where("shadowfaxDispatchReady.pending", "==", true)
-      .limit(SHADOWFAX_POLL_QUERY_LIMIT)
-      .get();
-  } catch (err: any) {
-    console.error("[Shadowfax Ready] query failed:", err?.message || err);
-    return result;
-  }
-
-  for (const doc of snap?.docs || []) {
-    result.scanned++;
-    const order = doc.data ? doc.data() : undefined;
-    if (!order) continue;
-    const outcome = await signalShadowfaxDispatchReady(doc.id, order);
-    if (outcome.sent) result.retriedCount++;
-    else if (outcome.reason === "provider_error") result.failedCount++;
+  const seen = new Set<string>();
+  let providerAttempts = 0;
+  for (let page = 0; page < SHADOWFAX_READY_RETRY_MAX_PAGES; page++) {
+    if (providerAttempts >= SHADOWFAX_POLL_QUERY_LIMIT) break;
+    let snap: any;
+    try {
+      snap = await db
+        .collection("orders")
+        .where("shadowfaxDispatchReady.pending", "==", true)
+        .limit(SHADOWFAX_POLL_QUERY_LIMIT)
+        .get();
+    } catch (err: any) {
+      console.error("[Shadowfax Ready] query failed:", err?.message || err);
+      return result;
+    }
+    const docs = snap?.docs || [];
+    if (docs.length === 0) break;
+    let sawUnseen = false;
+    for (const doc of docs) {
+      if (seen.has(doc.id)) continue;
+      seen.add(doc.id);
+      sawUnseen = true;
+      result.scanned++;
+      const order = doc.data ? doc.data() : undefined;
+      if (!order) continue;
+      const outcome = await signalShadowfaxDispatchReady(doc.id, order);
+      if (outcome.sent) {
+        result.retriedCount++;
+        providerAttempts++;
+      } else if (outcome.reason === "provider_error") {
+        result.failedCount++;
+        providerAttempts++;
+      }
+    }
+    // A full page that was entirely already-seen pending rows means no dead
+    // row was cleared this pass (e.g. all transient failures): stop paging.
+    if (!sawUnseen) break;
+    if (docs.length < SHADOWFAX_POLL_QUERY_LIMIT) break;
   }
   return result;
 }

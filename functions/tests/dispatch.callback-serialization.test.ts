@@ -152,7 +152,7 @@ describe("dispatch provider callback serialization", () => {
     expect(h.savedDocs[dedupKey!]).toMatchObject({ status: "parked", parkReason: "order_id_conflict" });
   });
 
-  it("rejects an older provider event after a newer event has been applied", async () => {
+  it("rejects an older non-terminal provider event after a newer event has been applied", async () => {
     seed("ord_clock", "BZ-CLOCK-1");
     const newer = { event: "COURIER_ASSIGNED", order_id: "BZ-CLOCK-1", timestamp: Date.now() - 1000 };
     const newerRaw = JSON.stringify(newer);
@@ -160,18 +160,38 @@ describe("dispatch provider callback serialization", () => {
     expect(h.savedDocs["orders/ord_clock"].deliveryStatus).toBe("dispatched");
     expect(h.savedDocs["orders/ord_clock"].lastProviderEventAtMs).toBe(newer.timestamp);
 
-    const older = { event: "DELIVERED", order_id: "BZ-CLOCK-1", timestamp: newer.timestamp - 5000 };
+    const older = { event: "STARTED_DELIVERY", order_id: "BZ-CLOCK-1", timestamp: newer.timestamp - 5000 };
     const olderRaw = JSON.stringify(older);
     await handleDispatchWebhook("borzo", olderRaw, sig(olderRaw), older);
 
     const doc = h.savedDocs["orders/ord_clock"];
     expect(doc.deliveryStatus).toBe("dispatched");
-    expect(doc.status?.code).not.toBe("DELIVERED");
+    expect(doc.status?.code).not.toBe("OUT_FOR_DELIVERY");
     expect(doc.lastProviderEventAtMs).toBe(newer.timestamp);
     const parked = Object.keys(h.savedDocs)
       .filter((key) => key.startsWith("unmatched_dispatch_events/"))
       .map((key) => h.savedDocs[key]);
     expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(true);
+  });
+
+  it("applies an older DELIVERED even after a newer event (forward-only, no stale park)", async () => {
+    seed("ord_clock_delivered", "BZ-CLOCK-DEL-1");
+    const newer = { event: "COURIER_ASSIGNED", order_id: "BZ-CLOCK-DEL-1", timestamp: Date.now() - 1000 };
+    const newerRaw = JSON.stringify(newer);
+    await handleDispatchWebhook("borzo", newerRaw, sig(newerRaw), newer);
+    expect(h.savedDocs["orders/ord_clock_delivered"].deliveryStatus).toBe("dispatched");
+
+    const older = { event: "DELIVERED", order_id: "BZ-CLOCK-DEL-1", timestamp: newer.timestamp - 5000 };
+    const olderRaw = JSON.stringify(older);
+    await handleDispatchWebhook("borzo", olderRaw, sig(olderRaw), older);
+
+    const doc = h.savedDocs["orders/ord_clock_delivered"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    const parked = Object.keys(h.savedDocs)
+      .filter((key) => key.startsWith("unmatched_dispatch_events/"))
+      .map((key) => h.savedDocs[key]);
+    expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(false);
   });
 
   it("allows a legitimately advancing DELIVERED at the SAME timestamp as ALLOTTED", async () => {

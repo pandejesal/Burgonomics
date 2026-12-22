@@ -1680,6 +1680,82 @@ export async function markSettlementPaid(
   return result;
 }
 
+/**
+ * Rebuilds the pre-existing recovery marker that a duplicate-reference hold
+ * superseded. Newer markers carry an exact `previousMarker` snapshot; legacy
+ * markers only preserved `previousReason` + debt fields, so reconstruct the
+ * debt marker from those (stripping every duplicate-conflict field).
+ */
+function restoredRecoveryMarkerAfterDuplicate(marker: Record<string, any> | null): Record<string, any> | null {
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return null;
+  if (String(marker.reason || "") !== "duplicate_payment_reference") return marker;
+  const previousReason = String(marker.previousReason || "").trim();
+  if (!previousReason || previousReason === "duplicate_payment_reference") return null;
+
+  const snapshot =
+    marker.previousMarker &&
+    typeof marker.previousMarker === "object" &&
+    !Array.isArray(marker.previousMarker)
+      ? (marker.previousMarker as Record<string, any>)
+      : null;
+  if (
+    snapshot &&
+    String(snapshot.reason || "") &&
+    String(snapshot.reason) !== "duplicate_payment_reference"
+  ) {
+    return {
+      ...snapshot,
+      statementId: String(snapshot.statementId || marker.statementId || ""),
+      branchId: String(snapshot.branchId || marker.branchId || ""),
+      monthKey: String(snapshot.monthKey || marker.monthKey || ""),
+      reason: previousReason,
+    };
+  }
+
+  const preserved: Record<string, any> = { ...marker };
+  for (const field of [
+    "payoutId",
+    "detectedAtMs",
+    "conflictingAmountPaise",
+    "claimedBranchId",
+    "claimedMonthKey",
+    "claimedStatementId",
+    "claimedPaidAtMs",
+    "foreignClaimedBranchId",
+    "foreignClaimedMonthKey",
+    "foreignClaimedStatementId",
+    "foreignClaimedPaidAtMs",
+    "referenceKey",
+    "reference",
+    "previousReason",
+    "previousMarker",
+    "note",
+  ]) {
+    delete preserved[field];
+  }
+  const owed = Math.abs(Number(preserved.amountOwedByBranchPaise) || 0);
+  const restored: Record<string, any> = {
+    ...preserved,
+    statementId: String(preserved.statementId || marker.statementId || ""),
+    branchId: String(preserved.branchId || marker.branchId || ""),
+    monthKey: String(preserved.monthKey || marker.monthKey || ""),
+    amountOwedByBranchPaise: Number.isFinite(Number(preserved.amountOwedByBranchPaise))
+      ? Number(preserved.amountOwedByBranchPaise)
+      : owed,
+    surfacedAtMs: Number.isFinite(Number(preserved.surfacedAtMs))
+      ? Number(preserved.surfacedAtMs)
+      : Number(marker.detectedAtMs ?? marker.surfacedAtMs) || 0,
+    reason: previousReason,
+  };
+  if (previousReason === "negative_outstanding") {
+    if (owed > 0) restored.outstandingPaise = -owed;
+  }
+  if (!Number.isFinite(Number(restored.outstandingPaise))) {
+    restored.outstandingPaise = Number(marker.outstandingPaise) || 0;
+  }
+  return restored;
+}
+
 export interface ResolveReferenceConflictInput {
   /** The payout record whose bank reference was already claimed elsewhere. */
   payoutId: string;
@@ -1926,13 +2002,19 @@ export async function resolveSettlementReferenceConflict(
       },
       { merge: true }
     );
+    // Clear the duplicate-reference hold fields, but do NOT erase a recovery
+    // marker this hold superseded (e.g. a pre-existing negative_outstanding
+    // debt): restore the preserved prior marker instead.
+    const restoredMarker = restoredRecoveryMarkerAfterDuplicate(marker);
     tx.set(
       ledgerRef,
       {
         payoutBlocked: FieldValue.delete(),
         payoutBlockedReason: FieldValue.delete(),
         payoutBlockedAtMs: FieldValue.delete(),
-        manualRecoveryRequired: FieldValue.delete(),
+        manualRecoveryRequired: restoredMarker
+          ? restoredMarker
+          : FieldValue.delete(),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }

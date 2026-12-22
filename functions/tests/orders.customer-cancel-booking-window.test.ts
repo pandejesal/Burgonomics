@@ -177,6 +177,70 @@ describe("A8-1 customerCancel — a FRESH booking claim fences the cancel", () =
     const res = await cancelOrderAsCustomer({ orderId: "ord_plain", uid: "cust_a" });
     expect(res.alreadyCancelled).toBe(false);
   });
+
+  it("409s parked needs_reconciliation orders (dispatch or Porter) with no side effects", async () => {
+    for (const [id, extra] of [
+      ["ord_parked_dispatch", { dispatchStatus: "needs_reconciliation" }],
+      ["ord_parked_porter", { porterDispatchStatus: "needs_reconciliation" }],
+    ] as const) {
+      savedDocs[`orders/${id}`] = OWNED(extra);
+      await expect(
+        cancelOrderAsCustomer({ orderId: id, uid: "cust_a" })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "DISPATCH_BOOKING_IN_PROGRESS",
+        message: expect.stringMatching(/contact the store/i),
+      });
+      expect(savedDocs[`orders/${id}`].status).toEqual(PREPARING);
+      expect(effects.calls).toHaveLength(0);
+    }
+  });
+
+  it("409s a lingering dispatchPendingCorrelation while a remote rider may exist", async () => {
+    savedDocs["orders/ord_pending_corr"] = OWNED({
+      dispatchStatus: "manual_pending",
+      dispatchPendingCorrelation: { token: "cr_1", provider: "borzo", generation: 1 },
+    });
+    await expect(
+      cancelOrderAsCustomer({ orderId: "ord_pending_corr", uid: "cust_a" })
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "DISPATCH_BOOKING_IN_PROGRESS",
+    });
+    expect(savedDocs["orders/ord_pending_corr"].status).toEqual(PREPARING);
+    expect(effects.calls).toHaveLength(0);
+  });
+
+  it("409s while an unconfirmed provider-cancellation record owns the order", async () => {
+    savedDocs["orders/ord_pending_cancel"] = OWNED({
+      deliveryStatus: "rider_cancelled",
+      dispatchPendingCancel: {
+        provider: "borzo",
+        providerOrderId: "BZ-1",
+        reason: "staff_cancelled",
+        state: "manual_required",
+        providerCanCancel: false,
+        requestedAt: "t",
+        requestedBy: "ops",
+        attempts: 0,
+        lastAttemptAt: null,
+        lastError: null,
+        confirmedAt: null,
+        confirmedBy: null,
+        confirmedByName: null,
+        confirmedNote: null,
+        staffActionRequired: "cancel in dashboard",
+      },
+    });
+    await expect(
+      cancelOrderAsCustomer({ orderId: "ord_pending_cancel", uid: "cust_a" })
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "DISPATCH_BOOKING_IN_PROGRESS",
+    });
+    expect(savedDocs["orders/ord_pending_cancel"].status).toEqual(PREPARING);
+    expect(effects.calls).toHaveLength(0);
+  });
 });
 
 describe("A8-6 customerCancel — a booking with NO rider stays cancellable", () => {

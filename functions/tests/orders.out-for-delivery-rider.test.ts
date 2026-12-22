@@ -183,19 +183,46 @@ describe("P1-G: OUT_FOR_DELIVERY needs a real rider on a delivery order", () => 
     expect(res.status).toMatchObject({ code: "OUT_FOR_DELIVERY" });
   });
 
-  it("allows it when the order is parked for a rebook decision (no silent lie either way)", async () => {
-    seedReadyDelivery("ord_p1g_rebook", {
-      deliveryStatus: "needs_review",
-      needsRebook: true,
-      rebookTrigger: "carrier_cancelled",
-    });
-
-    const res: any = await bumpOrderStatus({
-      orderId: "ord_p1g_rebook",
-      status: "out_for_delivery",
-      caller: ownBranchCaller,
-    });
-    expect(res.status).toMatchObject({ code: "OUT_FOR_DELIVERY" });
+  it("refuses parked/rebook-decision states — a parked order is not a rider", async () => {
+    const cases: Array<{ name: string; extra: Record<string, any> }> = [
+      {
+        name: "rebook",
+        extra: {
+          deliveryStatus: "needs_review",
+          needsRebook: true,
+          rebookTrigger: "carrier_cancelled",
+        },
+      },
+      {
+        name: "rider_cancelled",
+        extra: { deliveryStatus: "rider_cancelled", needsRebook: true },
+      },
+      {
+        name: "dispatch_failed",
+        extra: { dispatchStatus: "dispatch_failed", needsRebook: true },
+      },
+      {
+        name: "manual_pending",
+        extra: { dispatchStatus: "manual_pending", needsRebook: false },
+      },
+    ];
+    for (const c of cases) {
+      const id = `ord_p1g_${c.name}`;
+      seedReadyDelivery(id, c.extra);
+      await expect(
+        bumpOrderStatus({
+          orderId: id,
+          status: "out_for_delivery",
+          caller: ownBranchCaller,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: "DISPATCH_RIDER_REQUIRED",
+      });
+      expect(savedDocs[`orders/${id}`].status).toMatchObject({
+        code: "READY_FOR_PICKUP",
+      });
+    }
   });
 
   it("does not gate takeaway or dine-in, which have no courier at all", async () => {

@@ -1490,7 +1490,13 @@ async function syncPetpoojaMenuInternal(
     addonGroupsDroppedInvalidLimits += customizationCensus.addonGroupsDroppedInvalidLimits;
     requiredAddonUnsatisfiableGroupCount += customizationCensus.requiredAddonUnsatisfiableGroups;
     if (customizationCensus.forceItemUnsellable) itemsForcedUnsellableByCustomizationHazards++;
-    const inStock = !scopedAddonContract.unsupported && !customizationCensus.forceItemUnsellable && resolvePushStock(
+    // Fail-closed local contract verdicts (a customization hazard OR an
+    // unsupported variation-scoped add-on contract) force the item unsellable
+    // and are written even when the pre-run stock read failed on a keep/unknown
+    // flag — see `stockVerdictIsTrusted` below.
+    const forceUnsellableByContract =
+      scopedAddonContract.unsupported || customizationCensus.forceItemUnsellable;
+    const inStock = !forceUnsellableByContract && resolvePushStock(
       pushStockFlag,
       effectivePrice,
       currentInStock
@@ -1534,12 +1540,13 @@ async function syncPetpoojaMenuInternal(
     // `unavailable` fast path: a fenced vendor `0` (want=true) or `1`
     // (want=false) must write NO stock verdict, exactly like F4's
     // unread-state keep/unknown case.
-    // A customization-forced unsellable verdict writes even on keep/unknown
-    // flags (it is a local contract verdict, not a vendor stock guess), but
-    // never through the pending-divergence fence above.
+    // A fail-closed contract verdict (customization hazard or unsupported
+    // variation-scoped add-on contract) writes even on keep/unknown flags (it
+    // is a local contract verdict, not a vendor stock guess), but never through
+    // the pending-divergence fence above.
     const stockVerdictIsTrusted =
       !fencedByPendingDivergence &&
-      (customizationCensus.forceItemUnsellable ||
+      (forceUnsellableByContract ||
         pushStockFlag === "unavailable" ||
         !currentStockReadFailed ||
         (pushStockFlag !== "keep" && pushStockFlag !== "unknown"));

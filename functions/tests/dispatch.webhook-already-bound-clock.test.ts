@@ -237,13 +237,13 @@ describe("provider clock scoped by dispatchOrderId at bind/rebook", () => {
       orderId: "ord_rebooked",
       provider: "borzo",
     };
-    const payload = { event: "DELIVERED", order_id: "BZ-NEW-BOOKING", timestamp: ts };
+    const payload = { event: "STARTED_DELIVERY", order_id: "BZ-NEW-BOOKING", timestamp: ts };
     const raw = JSON.stringify(payload);
     await handleDispatchWebhook("borzo", raw, sig(raw), payload);
 
     const doc = h.savedDocs["orders/ord_rebooked"];
-    expect(doc.deliveryStatus).toBe("delivered");
-    expect(doc.status).toMatchObject({ code: "DELIVERED" });
+    expect(doc.deliveryStatus).toBe("in_transit");
+    expect(doc.status).toMatchObject({ code: "OUT_FOR_DELIVERY" });
     expect(doc.lastProviderEventAtMs).toBe(ts);
     expect(doc.lastProviderEventDispatchOrderId).toBe("BZ-NEW-BOOKING");
     const parked = Object.keys(h.savedDocs)
@@ -252,7 +252,7 @@ describe("provider clock scoped by dispatchOrderId at bind/rebook", () => {
     expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(false);
   });
 
-  it("still parks a genuinely older event scoped to the same booking", async () => {
+  it("still parks a genuinely older non-terminal event scoped to the same booking", async () => {
     h.savedDocs["orders/ord_clock"] = {
       branchId: "branch_1",
       dispatchProvider: "borzo",
@@ -266,7 +266,7 @@ describe("provider clock scoped by dispatchOrderId at bind/rebook", () => {
       provider: "borzo",
     };
     const payload = {
-      event: "DELIVERED",
+      event: "STARTED_DELIVERY",
       order_id: "BZ-CLOCK-SCOPED",
       timestamp: Date.now() - 6000,
     };
@@ -275,6 +275,40 @@ describe("provider clock scoped by dispatchOrderId at bind/rebook", () => {
 
     const doc = h.savedDocs["orders/ord_clock"];
     expect(doc.deliveryStatus).toBe("dispatched");
-    expect(doc.status?.code).not.toBe("DELIVERED");
+    expect(doc.status?.code).not.toBe("OUT_FOR_DELIVERY");
+    const parked = Object.keys(h.savedDocs)
+      .filter((k) => k.startsWith("unmatched_dispatch_events/"))
+      .map((k) => h.savedDocs[k]);
+    expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(true);
+  });
+
+  it("applies an older DELIVERED on the same booking (forward-only completion)", async () => {
+    h.savedDocs["orders/ord_clock_delivered"] = {
+      branchId: "branch_1",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-CLOCK-DELIVERED",
+      deliveryStatus: "in_transit",
+      lastProviderEventAtMs: Date.now() - 1000,
+      lastProviderEventDispatchOrderId: "BZ-CLOCK-DELIVERED",
+    };
+    h.savedDocs["dispatch_order_map/BZ-CLOCK-DELIVERED"] = {
+      orderId: "ord_clock_delivered",
+      provider: "borzo",
+    };
+    const payload = {
+      event: "DELIVERED",
+      order_id: "BZ-CLOCK-DELIVERED",
+      timestamp: Date.now() - 6000,
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, sig(raw), payload);
+
+    const doc = h.savedDocs["orders/ord_clock_delivered"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    const parked = Object.keys(h.savedDocs)
+      .filter((k) => k.startsWith("unmatched_dispatch_events/"))
+      .map((k) => h.savedDocs[k]);
+    expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(false);
   });
 });

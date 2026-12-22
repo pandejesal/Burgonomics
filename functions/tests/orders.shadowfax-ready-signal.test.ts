@@ -351,13 +351,78 @@ describe("Shadowfax dispatch-ready on the KDS ready bump", () => {
     });
     fetchHandler = () => okJson({ message: "done successfully" });
 
-    await bumpOrderStatus({ orderId: "ord_sfx_legacy", status: "ready", caller });
+    const res: any = await bumpOrderStatus({ orderId: "ord_sfx_legacy", status: "ready", caller });
 
+    expect(res.status).toMatchObject({ code: "READY_FOR_PICKUP" });
     expect(fetchCalls).toHaveLength(1);
     // cr_<sha256(orderId:gen) first 16 hex>_<gen> — the exact COID minted at
     // booking time, recomputed instead of guessed.
     expect(fetchCalls[0].url).toMatch(
       /^https:\/\/hlbackend\.staging\.shadowfax\.in\/api\/v2\/orders\/cr_[0-9a-f]{16}_3\/dispatch-ready\/$/
     );
+  });
+
+  it("clears dead pending markers and still retries a healthy signal queued behind 25 dead rows", async () => {
+    const deadIds: string[] = [];
+    for (let i = 0; i < 24; i++) {
+      const id = `ord_dead_${String(i).padStart(2, "0")}`;
+      deadIds.push(id);
+      seedPreparing(id, {
+        deliveryStatus: "cancelled",
+        shadowfaxDispatchReady: {
+          pending: true,
+          clientOrderId: "cr_dead_cancelled",
+          timestamp: "2026-11-02T05:10:00.000Z",
+          attempts: 1,
+          lastError: "shadowfax HTTP 500 (transient): internal error",
+        },
+      });
+    }
+    seedPreparing("ord_dead_nocoid", {
+      dispatchClientOrderId: null,
+      dispatchGeneration: undefined,
+      shadowfaxDispatchReady: {
+        pending: true,
+        clientOrderId: "cr_dead_nocoid",
+        timestamp: "2026-11-02T05:10:00.000Z",
+        attempts: 1,
+        lastError: "shadowfax HTTP 500 (transient): internal error",
+      },
+    });
+    deadIds.push("ord_dead_nocoid");
+
+    seedPreparing("ord_zz_healthy_signal", {
+      shadowfaxDispatchReady: {
+        pending: true,
+        clientOrderId: "cr_0123456789abcdef_3",
+        timestamp: "2026-11-02T05:11:00.000Z",
+        attempts: 1,
+        lastError: "shadowfax HTTP 500 (transient): internal error",
+      },
+    });
+    fetchHandler = () => okJson({ message: "done successfully" });
+
+    const res = await retryPendingShadowfaxReadySignals();
+
+    expect(res.retriedCount).toBe(1);
+    expect(res.failedCount).toBe(0);
+    // Exactly one provider call: the dead rows are cleared locally, never sent.
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].url).toBe(
+      "https://hlbackend.staging.shadowfax.in/api/v2/orders/cr_0123456789abcdef_3/dispatch-ready/"
+    );
+    expect(JSON.parse(fetchCalls[0].init.body)).toEqual({
+      shipment_ready_timestamp: "2026-11-02T05:11:00.000Z",
+    });
+    for (const id of deadIds) {
+      expect(docOf(id).shadowfaxDispatchReady).toMatchObject({ pending: false });
+      expect(docOf(id).shadowfaxDispatchReady.clearedAt).toBe("MOCK_TIMESTAMP");
+    }
+    expect(docOf("ord_dead_00").shadowfaxDispatchReady.clearedReason).toBe("not_live");
+    expect(docOf("ord_dead_nocoid").shadowfaxDispatchReady.clearedReason).toBe("no_client_order_id");
+    expect(docOf("ord_zz_healthy_signal").shadowfaxDispatchReady).toMatchObject({
+      pending: false,
+      timestamp: "2026-11-02T05:11:00.000Z",
+    });
   });
 });

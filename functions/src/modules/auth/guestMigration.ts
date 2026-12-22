@@ -525,15 +525,17 @@ export async function migrateGuestAccount(
     migratedOrdersCount++;
   }
 
-  // 2. ATOMIC TICKET RELINKING (guest-owned docs only, chunked)
+  // 2. ATOMIC TICKET RELINKING (guest-owned docs only, chunked).
+  // The live ticket collection is `support_tickets`; there is no `tickets`
+  // writer in the backend. Relinking the old name was a silent no-op.
   const ticketDocRefs: DocumentReference[] = [];
   if (guestSessionId) {
-    for (const ref of await collectRelink("tickets", "guestSessionId", guestSessionId)) {
+    for (const ref of await collectRelink("support_tickets", "guestSessionId", guestSessionId)) {
       if (!ticketDocRefs.some((r) => r.path === ref.path)) ticketDocRefs.push(ref);
     }
   }
   if (anonymousUid && anonymousUid !== permanentUid) {
-    for (const ref of await collectRelink("tickets", "customerId", anonymousUid)) {
+    for (const ref of await collectRelink("support_tickets", "customerId", anonymousUid)) {
       if (!ticketDocRefs.some((r) => r.path === ref.path)) ticketDocRefs.push(ref);
     }
   }

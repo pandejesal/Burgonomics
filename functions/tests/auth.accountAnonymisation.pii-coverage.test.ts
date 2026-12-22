@@ -466,6 +466,82 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     expect(store.get("coin_transactions/tx_phone_only").phone).toBe("+919800000777");
   });
 
+  it("sanitises the retained profile when the Auth identity was authoritatively checked and empty", async () => {
+    store.set(`users/${UID}`, {
+      ...store.get(`users/${UID}`),
+      fullName: "Ada Lovelace",
+      displayName: "Ada",
+      dateOfBirth: "1990-01-01",
+      gender: "female",
+      photoUrl: "https://example.com/ada.jpg",
+      addresses: [{ line1: "1 Secret Street" }],
+      fcmTokens: ["tok_1"],
+      // Client-writable display fields are untrusted and must not be required
+      // to sanitise the profile (the Auth record had only an unverified email).
+      email: "unverified@example.com",
+      phone: "+919999999999",
+    });
+
+    const ok = await onUserDeletedCleanup(UID, { email: null, phone: null });
+    expect(ok).toBe(true);
+
+    const user = store.get(`users/${UID}`);
+    expect(user.isDeleted).toBe(true);
+    expect(user.active).toBe(false);
+    expect(user.role).toBe("customer");
+    expect(user.name).toBe("Deleted User");
+    for (const field of [
+      "phone",
+      "email",
+      "fullName",
+      "displayName",
+      "dateOfBirth",
+      "gender",
+      "photoUrl",
+      "fcmTokens",
+    ] as const) {
+      expect(user[field]).toBeUndefined();
+    }
+    expect(user.addresses).toEqual([]);
+
+    const ledger = store.get(`${ANONYMISATION_LEDGER}/${UID}`);
+    expect(ledger.complete).toBe(true);
+    expect(ledger.incompleteScopes).toEqual([]);
+    expect(ledger.identifiers).toBeUndefined();
+    expect(ledger.identityChecked).toBeUndefined();
+    expect(ledger.completedScopes).toContain("coin_transactions");
+    expect(ledger.completedScopes).toContain("admin_audit_logs");
+  });
+
+  it("persists the checked-empty marker so a retry without Auth identity can settle after a partial failure", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    control.queryFail = "orders";
+
+    const first = await onUserDeletedCleanup(UID, { email: null, phone: null });
+    expect(first).toBe(false);
+    const profileAfterFirst = store.get(`users/${UID}`);
+    expect(profileAfterFirst.isDeleted).toBe(true);
+    expect(profileAfterFirst.name).toBe("Deleted User");
+    expect(profileAfterFirst.email).toBeUndefined();
+
+    const ledgerAfterFirst = store.get(`${ANONYMISATION_LEDGER}/${UID}`);
+    expect(ledgerAfterFirst.complete).toBe(false);
+    expect(ledgerAfterFirst.identityChecked).toBe(true);
+    expect(ledgerAfterFirst.identifiers).toBeUndefined();
+    expect(ledgerAfterFirst.incompleteScopes).toContain("orders");
+
+    // The retry/sweep has no Auth identity argument, but the persisted marker
+    // proves the identity was checked empty instead of unavailable.
+    control.queryFail = null;
+    const second = await onUserDeletedCleanup(UID);
+    expect(second).toBe(true);
+    const ledgerAfterSecond = store.get(`${ANONYMISATION_LEDGER}/${UID}`);
+    expect(ledgerAfterSecond.complete).toBe(true);
+    expect(ledgerAfterSecond.identityChecked).toBeUndefined();
+    expect(ledgerAfterSecond.incompleteScopes).toEqual([]);
+    warn.mockRestore();
+  });
+
   it("does not wedge retries when the first identity read fails", async () => {
     store.set("coin_transactions/tx_phone_only", {
       phone: "+919800000001",

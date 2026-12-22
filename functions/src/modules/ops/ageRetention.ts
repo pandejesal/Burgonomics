@@ -185,7 +185,9 @@ export const AGE_RETENTION_SPECS: readonly AgeSpec[] = [
   {
     collection: "orders",
     years: AGE_RETENTION_ORDER_YEARS,
-    buildPatch: (data) => orderAnonymisationPatch(data),
+    // Pass the owning uid: `orderAnonymisationPatch` replaces a
+    // `requestedBy: customer:<uid>` marker only when it receives that uid.
+    buildPatch: (data, uid) => orderAnonymisationPatch(data, uid),
   },
 ];
 
@@ -409,7 +411,13 @@ export async function anonymiseAgedRecordsWorker(
               result.skipped += 1;
               continue;
             }
-            const uid = typeof data.customerId === "string" ? data.customerId : "";
+            const customerUid = typeof data.customerId === "string" ? data.customerId : "";
+            // Orders may be legacy userId-only or carry disagreeing aliases;
+            // customerId is canonical, with userId as the legacy fallback.
+            const orderOwnerUid =
+              customerUid ||
+              (typeof data.userId === "string" ? data.userId : "");
+            const uid = spec.collection === "orders" ? orderOwnerUid : customerUid;
             const attachments =
               spec.collection === "support_tickets" && Array.isArray(data.attachments)
                 ? data.attachments

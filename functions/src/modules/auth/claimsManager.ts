@@ -277,9 +277,9 @@ function scopeSnapshotFrom(data: any): StaffScopeSnapshot {
 }
 
 /**
- * A revoked operator must not keep chat access through a stale participant
- * list. Firestore grants chat read/write to any authenticated uid in
- * `participantIds`, and neither demotion nor suspension used to touch it.
+ * A revoked or reassigned operator must not keep chat access through a stale
+ * participant list. Firestore grants chat read/write to any authenticated uid
+ * in `participantIds`, and neither demotion nor suspension used to touch it.
  * Idempotent (arrayRemove is a no-op when absent), so a retried revocation
  * converges.
  *
@@ -294,7 +294,59 @@ function scopeSnapshotFrom(data: any): StaffScopeSnapshot {
  */
 const REVOKED_CHAT_CLEANUP_BATCH_SIZE = 400;
 
-async function removeRevokedStaffFromChats(uid: string): Promise<void> {
+export interface ChatScopeSnapshot {
+  role?: string;
+  branchIds?: string[];
+  isBrandAdmin?: boolean;
+}
+
+function scopeBranchIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0)
+    : [];
+}
+
+/**
+ * Branch channel document ids are `channel_<branchId>` and only those carry
+ * channel-wide scope; every other id (including a DM that smuggles a branchId
+ * payload) is a member-only conversation and must not be stripped on a staff
+ * reassignment.
+ */
+function branchChannelIdOf(chatId: string): string | null {
+  if (typeof chatId !== "string" || !chatId.startsWith("channel_")) return null;
+  const branchId = chatId.slice("channel_".length);
+  return branchId.length > 0 ? branchId : null;
+}
+
+/** Whether the NEW staff scope still justifies branch-channel participation. */
+function branchChannelJustifiedForScope(
+  branchId: string,
+  scope: ChatScopeSnapshot
+): boolean {
+  const role = typeof scope.role === "string" ? scope.role.trim().toLowerCase() : "";
+  const isBrandAdmin =
+    scope.isBrandAdmin === true || role === "brand_owner" || role === "developer";
+  if (isBrandAdmin) return true;
+  // Support observes and replies in every branch channel through the
+  // `support_team` marker, so its branch participation is justified.
+  if (role === "support") return true;
+  // Branch owners/staff are scoped to the outlets in their new branchIds.
+  if (role === "branch_owner" || role === "branch_staff") {
+    return scopeBranchIds(scope.branchIds).includes(branchId);
+  }
+  // regional_manager is read-only oversight (rules read via
+  // regionalOrderRead); participantIds membership would grant write access it
+  // is not authorized for. Every other role has no branch-channel grant.
+  return false;
+}
+
+async function removeChatParticipants(
+  uid: string,
+  shouldRemove: (docId: string, data: any) => boolean
+): Promise<void> {
   const chats = db.collection("chats") as any;
   // Test shims and very old deploy targets may not expose the query API;
   // production Firestore always does.
@@ -309,8 +361,9 @@ async function removeRevokedStaffFromChats(uid: string): Promise<void> {
   const seen = new Set<string>();
   const refs: unknown[] = [];
   for (const doc of docs) {
+    let data: any;
     try {
-      const data = typeof doc?.data === "function" ? doc.data() : undefined;
+      data = typeof doc?.data === "function" ? doc.data() : undefined;
       if (Array.isArray(data?.participantIds) && !data.participantIds.includes(uid)) {
         continue;
       }
@@ -319,6 +372,15 @@ async function removeRevokedStaffFromChats(uid: string): Promise<void> {
     }
     const ref = doc?.ref ?? (doc?.id ? db.collection("chats").doc(doc.id) : null);
     if (!ref) continue;
+    const docId =
+      typeof doc?.id === "string" && doc.id
+        ? doc.id
+        : typeof (ref as any)?.id === "string" && (ref as any).id
+          ? (ref as any).id
+          : typeof (ref as any)?.path === "string"
+            ? String((ref as any).path).split("/").pop() || ""
+            : "";
+    if (!shouldRemove(docId, data)) continue;
     const key = String((ref as any)?.path ?? doc?.id ?? ref);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -332,6 +394,21 @@ async function removeRevokedStaffFromChats(uid: string): Promise<void> {
     }
     await batch.commit();
   }
+}
+
+async function removeRevokedStaffFromChats(uid: string): Promise<void> {
+  await removeChatParticipants(uid, () => true);
+}
+
+async function removeStaffFromUnauthorizedBranchChats(
+  uid: string,
+  scope: ChatScopeSnapshot
+): Promise<void> {
+  await removeChatParticipants(uid, (docId) => {
+    const branchId = branchChannelIdOf(docId);
+    if (!branchId) return false; // preserve legitimate DMs
+    return !branchChannelJustifiedForScope(branchId, scope);
+  });
 }
 
 /**
@@ -611,11 +688,35 @@ export async function setUserCustomClaims(
     );
   }
 
-  // Revocation is also an access boundary: drop the uid from every chat
-  // participant list so the demoted account cannot keep reading/writing a
-  // branch room (the rules trust participantIds membership).
+  // Role changes are also an access boundary: the rules trust participantIds
+  // membership, so a customer demotion drops the uid from every chat, while a
+  // staff reassignment (role or branch scope change) drops it from branch
+  // channels the new scope no longer owns. Legitimate DMs are preserved on a
+  // staff reassignment. No chat query is issued for a first provision (no
+  // previous staff scope could hold branch participation), for roles whose new
+  // scope justifies every branch channel, or for a no-op role/scope edit.
   if (!claims.isStaff) {
     await removeRevokedStaffFromChats(targetUid);
+  } else if (!claims.isBrandAdmin && validatedRole !== "support") {
+    const previousBranchIds = Array.isArray(previousScope.branchIds)
+      ? previousScope.branchIds
+      : [];
+    const previousRole =
+      typeof previousScope.role === "string" ? previousScope.role.trim() : "";
+    const previousHadStaffScope = previousRole.length > 0 || previousBranchIds.length > 0;
+    const roleChanged = previousRole !== validatedRole;
+    const previousSet = new Set(previousBranchIds);
+    const nextSet = new Set(branchIds);
+    const branchScopeChanged =
+      previousSet.size !== nextSet.size ||
+      [...nextSet].some((branchId) => !previousSet.has(branchId));
+    if (previousHadStaffScope && (roleChanged || branchScopeChanged)) {
+      await removeStaffFromUnauthorizedBranchChats(targetUid, {
+        role: validatedRole,
+        branchIds,
+        isBrandAdmin: claims.isBrandAdmin,
+      });
+    }
   }
 
   // Readiness-7: security-registry row for every role grant/revocation

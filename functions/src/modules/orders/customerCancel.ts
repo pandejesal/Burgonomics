@@ -5,6 +5,7 @@ import { applyCancelSideEffects } from "./cancelSideEffects";
 import { ensureCancelledPaidRefundObligation } from "./cancelRefundObligation";
 import { COMPLETED_STATUS_CODES } from "./orderStatus";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
+import { pendingCancelBlocking } from "../dispatch/dispatch.cancelPending";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
 
 /**
@@ -107,7 +108,26 @@ function bookingInProgress(order: any): boolean {
   const porter =
     order?.porterDispatchStatus === "dispatch_pending" &&
     Date.now() - claimFreshMs(order?.porterDispatchClaimedAt) < DISPATCH_CLAIM_TTL_MS;
-  return generic || porter;
+  if (generic || porter) return true;
+  // A parked ambiguous create (needs_reconciliation) or a still-pending
+  // correlation row means a remote rider MAY already exist even though the
+  // binding ids were cleared. A customer cancel here would commit underneath
+  // that uncertainty (and the cancel side effects would skip the provider
+  // cancel as "no_live_booking"). Refuse until staff reconcile.
+  if (
+    order?.dispatchStatus === "needs_reconciliation" ||
+    order?.porterDispatchStatus === "needs_reconciliation"
+  ) {
+    return true;
+  }
+  const pendingCorrelation = order?.dispatchPendingCorrelation;
+  if (pendingCorrelation !== null && pendingCorrelation !== undefined) return true;
+  // An unconfirmed provider cancellation (or an in-flight Shadowfax cancel
+  // guard) still owns the order: the remote rider may be live.
+  if (pendingCancelBlocking(order)) return true;
+  const cancelGuard = order?.dispatchCancelPending;
+  if (cancelGuard !== null && cancelGuard !== undefined) return true;
+  return false;
 }
 
 /** Legacy docs may store `status` as a plain string; new docs store a map. */
@@ -234,7 +254,7 @@ export async function cancelOrderAsCustomer(
     if (bookingInProgress(fresh)) {
       throw serviceError(
         "DISPATCH_BOOKING_IN_PROGRESS",
-        "A delivery partner is being booked for this order right now — please retry the cancellation in a few seconds.",
+        "A delivery partner booking for this order is still being confirmed — please retry the cancellation in a few seconds or contact the store to cancel.",
         409
       );
     }

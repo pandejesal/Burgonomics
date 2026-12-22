@@ -660,6 +660,7 @@ describe("RazorpayX franchise payouts", () => {
             items: [
               {
                 id: "pout_found_by_ref",
+                amount: 100000,
                 status: "processed",
                 utr: "UTR112233",
                 reference_id: payoutId,
@@ -673,6 +674,7 @@ describe("RazorpayX franchise payouts", () => {
           statusCode: 200,
           bodyText: JSON.stringify({
             id: "pout_found_by_ref",
+            amount: 100000,
             status: "processed",
             utr: "UTR112233",
           }),
@@ -735,7 +737,20 @@ describe("RazorpayX franchise payouts", () => {
         bankUpdatedAtMs: null,
       },
     };
-    const { transport: byIdTransport, calls: byIdCalls } = createFakeTransport();
+    const { transport: byIdTransport, calls: byIdCalls } = createFakeTransport(async (req) => {
+      if (req.method === "GET" && req.path === "/v1/payouts/pout_direct_99") {
+        return {
+          statusCode: 200,
+          bodyText: JSON.stringify({
+            id: "pout_direct_99",
+            amount: 50000,
+            status: "processed",
+            utr: "UTR_DIRECT_99",
+          }),
+        };
+      }
+      return { statusCode: 404, bodyText: "{}" };
+    });
     const recSummary = await reconcileUncertainPayouts({ transport: byIdTransport });
     expect(recSummary).toEqual({ scanned: 1, resolved: 1, stillPending: 0, failed: [] });
     expect(byIdCalls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /v1/payouts/pout_direct_99"]);
@@ -1683,6 +1698,131 @@ describe("RazorpayX franchise payouts", () => {
     expect(calls.every((c) => c.method === "GET")).toBe(true);
   });
 
+  it.each([
+    ["missing", undefined, null],
+    ["string", "60000", null],
+    ["wrong", 60100, 60100],
+  ])(
+    "fails closed on a %s amount in the createPayout sync response",
+    async (_label, amount) => {
+      enablePayoutsConfig();
+      const stmtId = seedStatement({ netPayablePaise: 60000, outstandingPaise: 60000 });
+      seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+      const { transport, calls } = createFakeTransport(async (req) => {
+        if (req.method === "POST" && req.path === "/v1/payouts") {
+          const entity: any = {
+            id: "pout_bad_sync",
+            entity: "payout",
+            status: "processed",
+            utr: "UTR_BAD_SYNC",
+          };
+          if (amount !== undefined) entity.amount = amount;
+          return { statusCode: 200, bodyText: JSON.stringify(entity) };
+        }
+        return { statusCode: 404, bodyText: "{}" };
+      });
+
+      await expect(
+        initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport })
+      ).rejects.toMatchObject({ code: "PAYOUT_AMOUNT_MISMATCH", statusCode: 503 });
+
+      const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`];
+      const payoutId = ledger.activePayoutId;
+      expect(payoutId).toBeTruthy();
+      const record = savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutId}`];
+      expect(record.status).toBe("uncertain");
+      expect(String(record.failureReason)).toContain("amount");
+      expect(ledger.activePayoutStatus).toBe("uncertain");
+      expect(Number(ledger.settledNetPaise) || 0).toBe(0);
+      expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${stmtId}`].paidStatus).toBe("unpaid");
+      expect(calls.filter((c) => c.path === "/v1/payouts")).toHaveLength(1);
+    }
+  );
+
+  it.each([
+    ["missing", undefined, null],
+    ["string", "60000", null],
+    ["wrong", 60100, 60100],
+  ])(
+    "parks a %s amount in the probe instead of settling it",
+    async (label, amount, expectedParked) => {
+      enablePayoutsConfig();
+      const stmtId = seedStatement({ netPayablePaise: 60000, outstandingPaise: 60000 });
+      seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+      const recordId = `payout_probe_bad_${label}`;
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+        branchId: BRANCH,
+        monthKey: MONTH,
+        settledNetPaise: 0,
+        activePayoutId: recordId,
+        activePayoutStatus: "processing",
+        payoutIds: [recordId],
+      };
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`] = {
+        recordType: "payout",
+        id: recordId,
+        branchId: BRANCH,
+        branchName: "Burgonomics - Surat",
+        monthKey: MONTH,
+        statementId: stmtId,
+        statementVersion: 1,
+        amountPaise: 60000,
+        currency: "INR",
+        mode: "IMPS",
+        idempotencyKey: `pyx_probe_bad_${label}`,
+        attemptNumber: 1,
+        status: "processing",
+        razorpayPayoutId: "pout_bad",
+        beneficiary: { fundAccountId: "fa_1" },
+        claimedAtMs: 1733100000000,
+        updatedAtMs: 1733100000000,
+      };
+
+      const { transport, calls } = createFakeTransport(async (req) => {
+        if (req.method === "GET" && req.path === "/v1/payouts/pout_bad") {
+          const entity: any = {
+            id: "pout_bad",
+            entity: "payout",
+            status: "processed",
+            utr: "UTR_BAD_PROBE",
+          };
+          if (amount !== undefined) entity.amount = amount;
+          return { statusCode: 200, bodyText: JSON.stringify(entity) };
+        }
+        return { statusCode: 404, bodyText: "{}" };
+      });
+
+      const outcome = await probeSettlementPayout({
+        payoutRecordId: recordId,
+        transport,
+        now: 1733100005000,
+      });
+
+      expect(outcome.resolved).toBe(false);
+      expect(outcome.probeSource).toBe("by_id");
+      expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].status).toBe("processing");
+      expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].settledNetPaise).toBe(0);
+      expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${stmtId}`].paidStatus).toBe("unpaid");
+      expect(outcome.payout.probeCount).toBe(1);
+
+      const parked = Object.entries(savedDocs)
+        .filter(([path]) => path.startsWith("unmatched_payments/"))
+        .map(([, data]) => data);
+      expect(parked).toHaveLength(1);
+      expect(parked[0]).toMatchObject({
+        eventId: null,
+        event: "probe:by_id",
+        payoutRecordId: recordId,
+        razorpayPayoutId: "pout_bad",
+        gatewayAmountPaise: expectedParked,
+        expectedAmountPaise: 60000,
+        status: "needs_review",
+        reason: "payout_amount_mismatch",
+      });
+      expect(calls.every((c) => c.method === "GET")).toBe(true);
+    }
+  );
+
   it("aborts the claim when bank details change after the fund account is ensured", async () => {
     enablePayoutsConfig();
     const stmtId = seedStatement();
@@ -1976,6 +2116,177 @@ describe("RazorpayX franchise payouts", () => {
     const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`];
     expect(ledger.activePayoutId).toBeNull();
     expect(ledger.manualRecoveryRequired).toBeUndefined();
+  });
+
+  it("does not erase a concurrently replaced stale-claim marker when releasing the claim", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    const now = 1733100000000;
+    const last4 = config.razorpayX.accountNumber.slice(-4);
+    const recordId = "payout_release_stale_race";
+    const ledgerId = `${BRANCH}_${MONTH}`;
+    const ledgerPath = `${SETTLEMENT_PAYMENTS}/${ledgerId}`;
+    const recordPath = `${SETTLEMENT_PAYMENTS}/${recordId}`;
+    const newerMarker = {
+      statementId: stmtId,
+      branchId: BRANCH,
+      monthKey: MONTH,
+      outstandingPaise: 12345,
+      amountOwedByBranchPaise: 12345,
+      surfacedAtMs: now + 1,
+      reason: "duplicate_payment_reference",
+      payoutId: "payout_newer_hold",
+      referenceKey: "UTR-NEWER",
+      reference: "UTR-NEWER",
+    };
+    savedDocs[ledgerPath] = {
+      branchId: BRANCH,
+      monthKey: MONTH,
+      settledNetPaise: 0,
+      activePayoutId: recordId,
+      activePayoutStatus: "claimed",
+      payoutAttemptCount: 1,
+      payoutIds: [recordId],
+      manualRecoveryRequired: {
+        statementId: stmtId,
+        branchId: BRANCH,
+        monthKey: MONTH,
+        outstandingPaise: 150000,
+        amountOwedByBranchPaise: 0,
+        surfacedAtMs: now - 1000,
+        reason: "stale_payout_claim",
+        payoutId: recordId,
+      },
+    };
+    savedDocs[recordPath] = {
+      recordType: "payout",
+      id: recordId,
+      branchId: BRANCH,
+      branchName: "Burgonomics - Surat",
+      monthKey: MONTH,
+      statementId: stmtId,
+      statementVersion: 1,
+      amountPaise: 150000,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      idempotencyKey: "pyx_release_stale_race",
+      attemptNumber: 1,
+      status: "claimed",
+      razorpayPayoutId: null,
+      beneficiary: { fundAccountId: "fa_1" },
+      sourceAccountNumberLast4: last4,
+      claimedAtMs: now - 31 * 60 * 1000,
+      updatedAtMs: now - 31 * 60 * 1000,
+    };
+    const lookup = createFakeTransport(async (req) => {
+      if (req.method === "GET" && req.path.startsWith("/v1/payouts?")) {
+        return { statusCode: 200, bodyText: JSON.stringify({ items: [] }) };
+      }
+      throw new Error(`Unexpected call ${req.method} ${req.path}`);
+    });
+
+    // Optimistic transaction double + a ledger-read hook that simulates a
+    // concurrent writer replacing the marker after the clear transaction read.
+    const originalCollection = mockDb.collection;
+    const originalRunTransaction = mockDb.runTransaction;
+    const applyWrite = (path: string, data: any, merge: boolean) => {
+      const base = merge && savedDocs[path] ? { ...savedDocs[path] } : {};
+      for (const [key, value] of Object.entries(data || {})) {
+        if (value && typeof value === "object" && (value as any).__delete === true) {
+          delete base[key];
+        } else if (value && typeof value === "object" && typeof (value as any).__inc === "number") {
+          base[key] = (Number(base[key]) || 0) + (value as any).__inc;
+        } else {
+          base[key] = value;
+        }
+      }
+      savedDocs[path] = base;
+    };
+    let injected = false;
+    mockDb.collection = (col: string) => {
+      const c = originalCollection(col);
+      if (col !== SETTLEMENT_PAYMENTS) return c;
+      return {
+        ...c,
+        doc: (id?: string) => {
+          const d = c.doc(id);
+          if (id !== ledgerId) return d;
+          return {
+            ...d,
+            get: async () => {
+              const snap = await d.get();
+              const captured = snap.exists ? JSON.parse(JSON.stringify(snap.data())) : undefined;
+              if (!injected && savedDocs[recordPath]?.status === "failed") {
+                const current = savedDocs[ledgerPath]?.manualRecoveryRequired;
+                if (current?.reason === "stale_payout_claim" && current?.payoutId === recordId) {
+                  injected = true;
+                  savedDocs[ledgerPath] = {
+                    ...savedDocs[ledgerPath],
+                    manualRecoveryRequired: newerMarker,
+                  };
+                }
+              }
+              return {
+                ...snap,
+                exists: snap.exists,
+                data: () => (captured === undefined ? undefined : JSON.parse(JSON.stringify(captured))),
+              };
+            },
+          };
+        },
+      };
+    };
+    mockDb.runTransaction = async (fn: any) => {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const reads = new Map<string, string>();
+        const writes: Array<{ path: string; data: any; merge?: boolean }> = [];
+        const tx = {
+          get: async (ref: any) => {
+            if (!reads.has(ref.path)) {
+              reads.set(ref.path, JSON.stringify(savedDocs[ref.path] ?? null));
+            }
+            const snap = await ref.get();
+            const captured = snap?.exists ? JSON.parse(JSON.stringify(snap.data())) : undefined;
+            return {
+              exists: !!snap?.exists,
+              data: () => (captured === undefined ? undefined : JSON.parse(JSON.stringify(captured))),
+              ref,
+            };
+          },
+          set: (ref: any, data: any, opts?: any) =>
+            void writes.push({ path: ref.path, data, merge: !!opts?.merge }),
+          update: (ref: any, data: any) => void writes.push({ path: ref.path, data, merge: true }),
+        };
+        const result = await fn(tx);
+        const conflicted = [...reads.entries()].some(
+          ([p, v]) => JSON.stringify(savedDocs[p] ?? null) !== v
+        );
+        if (conflicted) continue;
+        for (const w of writes) applyWrite(w.path, w.data, !!w.merge);
+        return result;
+      }
+      const err: any = new Error("ABORTED");
+      err.code = 10;
+      throw err;
+    };
+    try {
+      const released = await releaseStaleSettlementPayoutClaim({
+        caller: OWNER,
+        payoutId: recordId,
+        confirm: true,
+        transport: lookup.transport,
+        now,
+      });
+      expect(released.released).toBe(true);
+      expect(injected).toBe(true);
+      expect(savedDocs[recordPath].status).toBe("failed");
+      expect(savedDocs[ledgerPath].activePayoutId).toBeNull();
+      expect(savedDocs[ledgerPath].manualRecoveryRequired).toEqual(newerMarker);
+    } finally {
+      mockDb.collection = originalCollection;
+      mockDb.runTransaction = originalRunTransaction;
+    }
   });
 
   // -------------------------------------------------------------------

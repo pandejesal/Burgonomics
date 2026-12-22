@@ -202,6 +202,89 @@ describe("Shadowfax poll terminal/needs_review guard", () => {
     expect(buildShadowfaxPollPatch({ deliveryStatus: "dispatched" }, { status: "DISPATCHED" }, ts)).not.toBeNull();
   });
 
+  it("buildShadowfaxPollPatch refuses rider_cancelled, needsRebook, needs_reconciliation, and code-only/bare-string terminal statuses", () => {
+    const ts = "MOCK_TIMESTAMP";
+    const blocked = [
+      { deliveryStatus: "rider_cancelled" },
+      { deliveryStatus: "rider_cancelled", needsRebook: true },
+      { deliveryStatus: "dispatched", needsRebook: true },
+      { deliveryStatus: "dispatched", dispatchStatus: "needs_reconciliation" },
+      { deliveryStatus: "dispatched", status: { code: "CANCELLED" } },
+      { deliveryStatus: "dispatched", status: { code: "canceled" } },
+      { deliveryStatus: "dispatched", status: "CANCELLED" },
+      { deliveryStatus: "dispatched", status: "cancelled" },
+      { deliveryStatus: "dispatched", status: { terminal: true } },
+      { deliveryStatus: "dispatched", status: { kind: "cancelled" } },
+      { deliveryStatus: "dispatched", status: { code: "COMPLETED" } },
+      { deliveryStatus: "dispatched", status: "delivered" },
+    ];
+    for (const current of blocked) {
+      expect(buildShadowfaxPollPatch(current, { status: "DISPATCHED" }, ts)).toBeNull();
+      expect(buildShadowfaxPollPatch(current, { status: "DELIVERED" }, ts)).toBeNull();
+    }
+  });
+
+  it("mid-flight rider_cancelled/needsRebook wind-down wins over a DELIVERED pull (no overwrite, no delivered flip)", async () => {
+    seedOrder("ord_rider_cancel_race");
+    fetchHandler = () => {
+      // Auto-rebook wind-down lands while the pull is in flight.
+      savedDocs["orders/ord_rider_cancel_race"] = {
+        ...savedDocs["orders/ord_rider_cancel_race"],
+        deliveryStatus: "rider_cancelled",
+        needsRebook: true,
+        rebookTrigger: "carrier_cancelled",
+        status: {
+          code: "RIDER_CANCELLED",
+          label: "Rider cancelled — rebook required",
+          kind: "in_progress",
+          terminal: false,
+        },
+      };
+      return okJson(pullBody("DELIVERED"));
+    };
+
+    const res = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.updatedCount).toBe(0);
+    const doc = docOf("ord_rider_cancel_race");
+    expect(doc.deliveryStatus).toBe("rider_cancelled");
+    expect(doc.needsRebook).toBe(true);
+    expect(doc.rebookTrigger).toBe("carrier_cancelled");
+    expect(doc.status?.code).toBe("RIDER_CANCELLED");
+    expect(doc.deliveredAt).toBeUndefined();
+    expect(doc.shadowfaxPollCount).toBeUndefined();
+    expect(doc.shadowfaxPolledAt).toBeUndefined();
+  });
+
+  it("mid-flight code-only CANCELLED status blocks a DELIVERED pull (no overwrite, no COD settlement)", async () => {
+    seedOrder("ord_code_cancel_race", {
+      paymentChannel: "cash",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      settlementEffectiveAtMs: Date.now() - 86_400_000,
+    });
+    fetchHandler = () => {
+      savedDocs["orders/ord_code_cancel_race"] = {
+        ...savedDocs["orders/ord_code_cancel_race"],
+        // Legacy code-only cancelled status without terminal:true/kind.
+        status: { code: "CANCELLED" },
+      };
+      return okJson(pullBody("DELIVERED"));
+    };
+
+    const res = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.updatedCount).toBe(0);
+    const doc = docOf("ord_code_cancel_race");
+    expect(doc.status).toEqual({ code: "CANCELLED" });
+    expect(doc.deliveryStatus).toBe("dispatched");
+    expect(doc.deliveredAt).toBeUndefined();
+    expect(doc.cashCollectedPaise).toBeUndefined();
+    expect(doc.paymentStatus).toBe("pending");
+    expect(doc.shadowfaxPolledAt).toBeUndefined();
+  });
+
   it("mid-flight needs_review park wins over a DELIVERED pull (no un-park, no delivered flip)", async () => {
     seedOrder("ord_parked_race");
     fetchHandler = () => {

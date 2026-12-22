@@ -295,6 +295,24 @@ export async function releaseFailedRefund(
           { merge: true }
         );
       }
+      // No reservation existed, but the failure still needs durable replay
+      // idempotency: without this marker every redelivery returns `no_change`
+      // again and `announceFailedRefund` re-alerts ops and re-messages the
+      // customer. Persist the same per-refund failure marker the released
+      // path writes; no money field is touched.
+      tx.set(
+        orderRef,
+        {
+          refundLastFailure: {
+            gatewayRefundId: refundId,
+            reason,
+            eventId,
+            at: FieldValue.serverTimestamp(),
+          },
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
       return { outcome: "no_change" as const };
     }
 

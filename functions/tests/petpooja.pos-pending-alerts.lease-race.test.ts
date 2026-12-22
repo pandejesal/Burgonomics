@@ -173,4 +173,62 @@ describe("POS pending alerts — lease and resolve race", () => {
     await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
     expect(dispatchFCM).toHaveBeenCalledTimes(2);
   });
+
+  it("a crashed 2m claim from an older failure generation does not suppress the new generation's alert", async () => {
+    addOrder("race_crash_gen_2m", {
+      petpoojaRetryCount: 0,
+      posPendingAlert2mLeaseAt: Date.now(),
+      posPendingAlert2mLeaseGeneration: 0,
+    });
+    // A new failure increments the generation while the crashed lease is still
+    // inside its 10-minute TTL.
+    savedDocs["orders/race_crash_gen_2m"].petpoojaRetryCount = 1;
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(1);
+    const doc = savedDocs["orders/race_crash_gen_2m"];
+    expect(doc.posPendingAlert2mAt).toBeTypeOf("number");
+    expect(doc.posPendingAlert2mGeneration).toBe(1);
+    expect(doc.posPendingAlert2mLeaseAt).toBe(0);
+    expect(doc.posPendingAlert2mLeaseGeneration).toBe(0);
+  });
+
+  it("treats an unstamped legacy lease as stale once a newer failure generation exists", async () => {
+    addOrder("race_crash_legacy_2m", {
+      petpoojaRetryCount: 1,
+      posPendingAlert2mLeaseAt: Date.now(),
+    });
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(1);
+    expect(savedDocs["orders/race_crash_legacy_2m"].posPendingAlert2mGeneration).toBe(1);
+  });
+
+  it("still suppresses a duplicate alert for a fresh lease stamped with the current generation", async () => {
+    addOrder("race_same_gen_2m", {
+      petpoojaRetryCount: 1,
+      posPendingAlert2mLeaseAt: Date.now(),
+      posPendingAlert2mLeaseGeneration: 1,
+    });
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 0 });
+    expect(dispatchFCM).not.toHaveBeenCalled();
+  });
+
+  it("a crashed 5m escalation claim from an older failure generation does not suppress the new generation's escalation", async () => {
+    addOrder("race_crash_gen_5m", {
+      petpoojaRetryCount: 2,
+      posPendingEscalated5mLeaseAt: Date.now(),
+      posPendingEscalated5mLeaseGeneration: 2,
+    });
+    savedDocs["orders/race_crash_gen_5m"].payment.verifiedAt = Date.now() - 6 * MINUTE;
+    savedDocs["orders/race_crash_gen_5m"].petpoojaRetryCount = 3;
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 1 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(2);
+    const doc = savedDocs["orders/race_crash_gen_5m"];
+    expect(doc.posPendingEscalatedGeneration).toBe(3);
+    expect(doc.posPendingEscalated5mLeaseAt).toBe(0);
+    expect(doc.posPendingEscalated5mLeaseGeneration).toBe(0);
+  });
 });

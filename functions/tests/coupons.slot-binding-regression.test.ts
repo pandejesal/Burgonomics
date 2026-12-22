@@ -108,6 +108,65 @@ describe("reserve retry identity fences", () => {
     await base("ord_cash", { paymentIntentId: "ord_cash", commitNow: true });
     expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
   });
+  it("commitNow retry at the exact totalCap still commits (own reservation excluded)", async () => {
+    seed({ totalCap: 1 });
+    await base("ord_cap_ok", { paymentIntentId: "ord_cap_ok" });
+    const committed: any = await base("ord_cap_ok", { paymentIntentId: "ord_cap_ok", commitNow: true });
+    expect(committed.status).toBe("committed");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+    expect(Object.keys(store.get("coupon_stats/SAVE50").reservations ?? {})).toHaveLength(0);
+    expect(store.get("coupon_obligations/ord_cap_ok").status).toBe("settled");
+  });
+  it("commitNow retry flags a conflict instead of exceeding a lowered totalCap", async () => {
+    seed({ totalCap: 2 });
+    await base("ord_cap_a", { paymentIntentId: "ord_cap_a" });
+    await base("ord_cap_b", { paymentIntentId: "ord_cap_b", customerId: "uid_b" });
+    (store.get("coupons/SAVE50") as any).totalCap = 1;
+    const outcome: any = await base("ord_cap_a", {
+      paymentIntentId: "ord_cap_a",
+      commitNow: true,
+    });
+    expect(outcome.status).toBe("reserved");
+    expect(store.get("coupon_stats/SAVE50").committed ?? 0).toBe(0);
+    expect(Object.keys(store.get("coupon_stats/SAVE50").reservations ?? {}).sort()).toEqual([
+      "ord_cap_a",
+      "ord_cap_b",
+    ]);
+    expect(store.get("coupon_conflicts/ord_cap_a")).toMatchObject({
+      reason: "commit_exceeds_total_cap",
+      state: "review",
+    });
+    expect(store.get("coupon_obligations/ord_cap_a").status).toBe("flagged");
+  });
+  it("commitNow retry flags a conflict instead of exceeding a lowered perCustomerLimit", async () => {
+    seed({ totalCap: 10, perCustomerLimit: 2 });
+    await base("ord_cust_a", { paymentIntentId: "ord_cust_a" });
+    await base("ord_cust_b", { paymentIntentId: "ord_cust_b" });
+    (store.get("coupons/SAVE50") as any).perCustomerLimit = 1;
+    const outcome: any = await base("ord_cust_a", {
+      paymentIntentId: "ord_cust_a",
+      commitNow: true,
+    });
+    expect(outcome.status).toBe("reserved");
+    expect(store.get("coupon_stats/SAVE50").committed ?? 0).toBe(0);
+    expect(store.get("coupon_customer_usage/SAVE50__uid_a").committed ?? 0).toBe(0);
+    expect(store.get("coupon_conflicts/ord_cust_a")).toMatchObject({
+      reason: "commit_exceeds_customer_limit",
+      state: "review",
+    });
+    expect(store.get("coupon_obligations/ord_cust_a").status).toBe("flagged");
+  });
+  it("commitNow retry refuses a deactivated coupon and does not commit its counter", async () => {
+    seed();
+    await base("ord_inactive", { paymentIntentId: "ord_inactive" });
+    (store.get("coupons/SAVE50") as any).active = false;
+    await expect(
+      base("ord_inactive", { paymentIntentId: "ord_inactive", commitNow: true })
+    ).rejects.toMatchObject({ code: "COUPON_INACTIVE", statusCode: 400 });
+    expect(store.get("coupon_stats/SAVE50").committed ?? 0).toBe(0);
+    expect(Object.keys(store.get("coupon_stats/SAVE50").reservations ?? {})).toEqual(["ord_inactive"]);
+    expect(store.get("coupon_obligations/ord_inactive").status).toBe("pending");
+  });
 });
 
 describe("terminal-refund settlement intent fence", () => {
