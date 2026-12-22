@@ -278,8 +278,8 @@ inputs, site test script and rollback are in
 
 Current verified state on `burgonomics-prod`:
 
-- **Readiness (2026-12-22, `hl-road-readiness.mjs --live --json`):**
-  Firestore 13/13 PASS (0 blockers). Local profile: 4 blockers (`PETPOOJA_ONLY=true`,
+- **Readiness (2026-12-23, `hl-road-readiness.mjs --live --json`):**
+  Firestore 12/13 PASS (1 blocker: menu sync 35h stale > 24h). Local profile: 4 blockers (`PETPOOJA_ONLY=true`,
   non-live/missing Razorpay server keys, non-live customer `VITE_RAZORPAY_KEY_ID`)
   and 4 warnings (`VITE_PETPOOJA_ENABLED=false` both apps, stock push off,
   Shadowfax off, owner-accepted FSSAI). Endpoints: 3 blockers (`menu-scope` 503,
@@ -287,7 +287,7 @@ Current verified state on `burgonomics-prod`:
   runtime: 3 blockers (`api`-only with 0 Cloud Scheduler jobs, `PETPOOJA_ONLY=true`,
   missing VPC connector `burgonomics-conn`/`ALL_TRAFFIC`), 2 supporting warnings
   (Razorpay server keys, no courier env), OTP PASS and deployed Petpooja config
-  check PASS (enabled + credentials + live URLs); total 10 BLOCK / 6 WARN / 19 PASS.
+  check PASS (enabled + credentials + live URLs); total 11 BLOCK / 6 WARN / 18 PASS (adds `firestore.menu_sync` stale > 24h while the api-only deployment has no scheduler job).
 - **VPC egress (fixed in source 2026-12-21, not yet deployed):** the deployed
   `api` has no VPC connector. `functions/src/config/vpcEgress.ts`, imported first
   by `functions/src/index.ts`, now applies `burgonomics-conn` + `ALL_TRAFFIC` via

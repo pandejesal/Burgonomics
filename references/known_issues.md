@@ -327,8 +327,8 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   PKCS#12/JKS structure in release secrets, and requires exact `<10-char Team ID>.<bundle>`
   AASA appIDs + JavaScript content types on `.js` assets. Partner pins the server-owned
   `isOpen` gate from the fresh read on `updateStore` and `bulkUpsert` open-store paths.
-- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`, 2026-12-22, after fifth wave):**
-  Firestore 13/13 PASS, 0 blockers. Local profile 4 blockers (`PETPOOJA_ONLY=true`,
+- **Readiness (`node scripts/release/hl-road-readiness.mjs --live --json`, 2026-12-23, re-run after eighth wave):**
+  Firestore 12/13 PASS (1 blocker: menu sync 35h stale > 24h; 0 warnings). Local profile 4 blockers (`PETPOOJA_ONLY=true`,
   non-live `RAZORPAY_KEY_ID`, missing `RAZORPAY_KEY_SECRET`, non-live customer
   `VITE_RAZORPAY_KEY_ID`) and 4 warnings (`VITE_PETPOOJA_ENABLED=false` in both
   apps, stock push off, Shadowfax off, owner-accepted FSSAI). Endpoints: 3
@@ -337,7 +337,7 @@ Four gaps the r1 reply fix left open, found in review because they break in real
   Scheduler jobs, `PETPOOJA_ONLY=true`, missing VPC connector `burgonomics-conn`/
   `ALL_TRAFFIC`), 2 supporting warnings (Razorpay server keys, no courier env),
   OTP PASS and deployed Petpooja config check PASS (enabled + credentials + live
-  URLs). Total 10 BLOCK / 6 WARN / 19 PASS.
+  URLs). Total 11 BLOCK / 6 WARN / 18 PASS (the extra blocker is `firestore.menu_sync`: the latest sync is 35h old, max 24h, because the api-only deployment has no scheduler job).
 - **Deployed runtime (2026-12-21):** only `api` (GEN2, `asia-south1`). No VPC
   connector, no Razorpay key id/secret (webhook secret present), no
   Borzo/Shadowfax env or credentials, 0 scheduler jobs. The local production
