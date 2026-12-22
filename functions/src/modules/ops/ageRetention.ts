@@ -510,11 +510,16 @@ export async function anonymiseAgedRecordsWorker(
     if (result.evidenceFailed > 0) {
       await captureOpsFailure({
         snapshotId: opsFailureSnapshotId("age_retention_evidence_failed", result.collection),
-        message: `Age retention could not delete Storage evidence for ${result.evidenceFailed} ${result.collection} row(s); rows were left retryable`,
+        message:
+          `Age retention could not delete Storage evidence for ${result.evidenceFailed} ` +
+          `${result.collection} row(s); those rows were left un-anonymised ` +
+          `(retryable transport failures clear on the next run, an \`evidence_unbound\` row needs ` +
+          `a person to rebind or remove the attachment)`,
         context: {
           collection: result.collection,
           evidenceFailed: result.evidenceFailed,
           evidenceDeleted: result.evidenceDeleted,
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
         },
       });
     }
