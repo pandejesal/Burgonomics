@@ -106,4 +106,12 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Webview and a11y suites
-        run: npx playwright test --reporter=line
+        # Playwright exits 0 when every test is skipped or a project grep drops
+        # them, so the JSON summary is the floor: at least 24 of the 28 listed
+        # tests must actually execute.
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_JSON_OUTPUT_NAME="$RUNNER_TEMP/web-e2e.json"
+          npx playwright test --reporter=line,json
+          node burgonomics-foundation-core/scripts/check-playwright-summary.mjs \
+            "$RUNNER_TEMP/web-e2e.json" --min-expected=24

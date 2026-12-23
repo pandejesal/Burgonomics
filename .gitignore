@@ -18,6 +18,8 @@ CLIENT_HANDOVER_AND_KEYS.md
 *.jks
 *.keystore
 *.p12
+# App Store Connect API key (iOS releases use ASC_API_KEY_BASE64)
+*.p8
 *.key
 *.cer
 *.mobileprovision

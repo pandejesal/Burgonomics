@@ -235,10 +235,22 @@ jobs:
             echo "::error::APPLE_TEAM_ID secret is absent in the production environment -- refusing to deploy hosting without a real AASA team id"
             exit 1
           fi
+          # The build steps below also fail closed on these, but the GATE must
+          # not print "required secrets present" after checking only half of them.
+          if [ -z "${MOBILE_PRODUCTION_ENV:-}" ]; then
+            echo "::error::MOBILE_PRODUCTION_ENV (or MOBILE_PRODUCTION_ENV_CUSTOMER) is absent -- prepare-native-config would fail after checkout"
+            exit 1
+          fi
+          if [ -z "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON_BASE64 (or GOOGLE_SERVICES_JSON_CUSTOMER) is absent -- prepare-native-config would fail"
+            exit 1
+          fi
           echo "production hosting gates: required secrets present (values not printed)"
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_CUSTOMER || secrets.MOBILE_PRODUCTION_ENV }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_CUSTOMER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Install Firebase CLI (pinned, same as deploy-production.yml)
         run: npm install --global firebase-tools@15.34.2 --ignore-scripts

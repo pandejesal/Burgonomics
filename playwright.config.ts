@@ -2,7 +2,8 @@ import path from 'node:path';
 import { defineConfig, devices } from '@playwright/test';
 
 /**
- * Serves the two production web builds for playwright-webview-tests.spec.ts.
+ * Serves the two web bundles built by web-e2e.yml with `--mode staging` (NOT a
+ * production release build; the workflow header says staging).
  *
  * Each served directory is the vite `build.outDir` of that app, verified
  * against the app's own config:
