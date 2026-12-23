@@ -9,6 +9,7 @@ const { captureSnapshot } = vi.hoisted(() => ({
 vi.mock("../src/core/errors", () => ({ captureErrorSnapshot: captureSnapshot }));
 
 import {
+  AUDIT_AUDIT_LOG_COLLECTION,
   AUDIT_ARCHIVE_COLLECTION,
   AUDIT_LEGAL_HOLD_EXTENSION_DAYS,
   archiveAdminAuditLogsWorker,
@@ -36,11 +37,17 @@ function createFakeDb(seed: Record<string, any>) {
   }
   const archiveWrites: string[] = [];
   let failArchive = false;
+  const failHotReread = new Set<string>();
 
   function ref(name: string, id: string) {
     const path = `${name}/${id}`;
     return {
-      get: async () => ({ exists: store.has(path), data: () => store.get(path) }),
+      get: async () => {
+        if (name === AUDIT_AUDIT_LOG_COLLECTION && failHotReread.has(id)) {
+          throw new Error("hot re-read unavailable");
+        }
+        return { exists: store.has(path), data: () => store.get(path) };
+      },
       set: async (data: Record<string, any>, options?: { merge?: boolean }) => {
         if (name === AUDIT_ARCHIVE_COLLECTION && failArchive) {
           throw new Error("archive unavailable");
@@ -108,6 +115,7 @@ function createFakeDb(seed: Record<string, any>) {
     failArchive: (value: boolean) => {
       failArchive = value;
     },
+    failHotReread: (id: string) => failHotReread.add(id),
   };
 }
 
@@ -284,6 +292,26 @@ describe("admin audit archive and legal hold", () => {
       expect.objectContaining({ message: expect.stringMatching(/scan cap/i) }),
       expect.objectContaining({ snapshotId: "ops_audit_archive_truncated" }),
     );
+  });
+
+  it("keeps the hot row when its freshness cannot be proven before delete", async () => {
+    // A page snapshot is stale by the time the copy finishes; a legal hold set
+    // concurrently must not race the delete. An unreadable re-read is unproven
+    // staleness, so the row stays hot for the next run.
+    const { db, store, failHotReread } = createFakeDb({
+      expired: { action: "refund_processed", expiresAt: new Date(NOW - DAY) },
+    });
+    failHotReread("expired");
+
+    const summary = await archiveAdminAuditLogsWorker({
+      db,
+      now: () => NOW,
+      logger: () => undefined,
+    });
+    expect(summary.archived).toBe(1);
+    expect(summary.deleted).toBe(0);
+    expect(summary.skipped).toBe(1);
+    expect(store.has("admin_audit_logs/expired")).toBe(true);
   });
 
   it("fails loudly when Firestore is unavailable", async () => {

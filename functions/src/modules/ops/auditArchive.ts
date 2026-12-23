@@ -361,6 +361,36 @@ export async function archiveAdminAuditLogsWorker(
         continue;
       }
 
+      // A page snapshot is stale by the time the copy finishes. A legal hold set
+      // concurrently (auditLegalHold extends expiresAt transactionally) must not
+      // race this delete: re-read the hot row and require it to STILL be expired
+      // and unheld. Deleting on the stale snapshot destroyed the hold's case
+      // metadata even though the durable copy survived.
+      let freshData: Record<string, any> | undefined;
+      try {
+        const fresh = typeof doc.ref.get === "function" ? await doc.ref.get() : undefined;
+        freshData =
+          fresh && fresh.exists !== false && typeof fresh.data === "function"
+            ? fresh.data()
+            : undefined;
+      } catch {
+        // Unreadable: never delete on an unproven staleness assumption.
+        summary.skipped += 1;
+        continue;
+      }
+      const freshExpiresMs = millisOf(freshData?.expiresAt);
+      if (
+        !freshData ||
+        freshData.legalHold === true ||
+        freshExpiresMs === null ||
+        freshExpiresMs > now()
+      ) {
+        // A hold appeared or the row is no longer expired: the next run extends
+        // and re-copies it. Skipped, not deleted, and not a failure.
+        summary.skipped += 1;
+        continue;
+      }
+
       try {
         await doc.ref.delete();
         summary.deleted += 1;
