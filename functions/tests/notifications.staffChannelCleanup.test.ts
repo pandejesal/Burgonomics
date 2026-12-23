@@ -207,8 +207,51 @@ describe("staff notification channel cleanup", () => {
     );
   });
 
-  it("is a no-op when the scope did not shrink", async () => {
-    h.docs["device_tokens/tokA"] = { userId: "u1" };
+  it("keeps a tracked topic the reduced scope still justifies", async () => {
+    // The ledger is a superset (a brand/support token can hold a branch topic
+    // the scope diff cannot enumerate). A scope reduction from [b1,b2] to [b1]
+    // must not unsubscribe b1's KOT merely because it is in the ledger.
+    h.docs["device_tokens/tokA"] = {
+      userId: "u1",
+      topics: ["branch_b1_orders", "branch_b2_orders"],
+    };
+    h.docs["users/u1"] = { fcmTokens: ["tokA"] };
+
+    const result = await releaseStaffNotificationChannels({
+      uid: "u1",
+      previous: { role: "branch_owner", branchIds: ["b1", "b2"] },
+      next: { role: "branch_owner", branchIds: ["b1"] },
+    });
+
+    const released = h.unsubscribeCalls.map((c) => c.topic);
+    expect(released).toContain("branch_b2_orders");
+    expect(released).not.toContain("branch_b1_orders");
+    expect(result.status).toBe("succeeded");
+  });
+
+  it("keeps branch subscriptions when the demotion target is still a brand admin", async () => {
+    // A brand admin may subscribe to any branch topic (sees-all), so a branch
+    // topic in the ledger remains justified even though the scope list cannot
+    // enumerate it.
+    h.docs["device_tokens/tokA"] = {
+      userId: "u1",
+      topics: ["branch_b1_orders"],
+    };
+    h.docs["users/u1"] = { fcmTokens: ["tokA"] };
+
+    const result = await releaseStaffNotificationChannels({
+      uid: "u1",
+      previous: { role: "branch_owner", branchIds: ["b1"] },
+      next: { role: "brand_owner", isBrandAdmin: true },
+    });
+
+    expect(result.status).toBe("succeeded");
+    expect(result.removedTokens).toBe(0);
+    expect(h.unsubscribeCalls).toHaveLength(0);
+    expect(h.docs["device_tokens/tokA"]).toBeDefined();
+  });
+
+  it("is a no-op when the scope did not shrink", async () => {    h.docs["device_tokens/tokA"] = { userId: "u1" };
     const result = await releaseStaffNotificationChannels({
       uid: "u1",
       previous: { role: "branch_staff", branchIds: ["b1"] },

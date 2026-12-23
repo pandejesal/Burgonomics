@@ -132,7 +132,31 @@ export async function releaseStaffNotificationChannels(params: {
           )
         : [];
       const topicsToRelease = [...new Set([...releaseTopics, ...trackedTopics])];
-      for (const topic of topicsToRelease) {
+      // The tracked set is a superset (a brand/support token can hold an
+      // arbitrary branch topic the scope diff cannot enumerate), but the NEXT
+      // scope still justifies some of it. Releasing those would silently stop
+      // a subscription the operator keeps - e.g. a scope reduction from
+      // [b1,b2] to [b1] unsubscribing b1's KOT because it happened to be in the
+      // ledger. Filter by what `next` still grants.
+      const next = params.next ?? null;
+      const nextJustified = new Set(
+        next ? topicsForStaffScope(next as TopicCaller) : [],
+      );
+      // A remaining brand admin may subscribe to ANY branch topic (sees-all),
+      // so a branch topic in the ledger is still justified for that role even
+      // though the scope list cannot enumerate it.
+      const nextHoldsAllBranches = !!next && next.isBrandAdmin === true;
+      const releaseSet = topicsToRelease.filter((topic) => {
+        if (nextHoldsAllBranches && topic.startsWith("branch_")) return false;
+        return !nextJustified.has(topic);
+      });
+      if (releaseSet.length === 0) {
+        // Every tracked topic is still justified (or there was nothing tracked):
+        // there is no stale membership to release, so keep the row - detaching
+        // it would strand the subscriptions it documents.
+        return;
+      }
+      for (const topic of releaseSet) {
         if (!result.releasedTopics.includes(topic)) result.releasedTopics.push(topic);
       }
 
@@ -143,7 +167,7 @@ export async function releaseStaffNotificationChannels(params: {
       // clean. Only unregister once EVERY stale topic was released.
       let allTopicsReleased = true;
       if (unsubscribe) {
-        for (const topic of topicsToRelease) {
+        for (const topic of releaseSet) {
           try {
             const topicResult: any = await unsubscribe(token, topic);
             // FCM's unsubscribe resolves a response object on partial/failed
@@ -169,7 +193,7 @@ export async function releaseStaffNotificationChannels(params: {
         }
       } else {
         allTopicsReleased = false;
-        result.topicUnsubscribeFailures += topicsToRelease.length;
+        result.topicUnsubscribeFailures += releaseSet.length;
         result.errors.push("topic_unsubscribe_failed:unavailable");
       }
 

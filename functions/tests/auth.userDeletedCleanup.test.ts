@@ -6,7 +6,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const { mockDb, store, control, calls } = vi.hoisted(() => {
   const store = new Map<string, any>();
   const calls: string[] = [];
-  const control = { failRecursivePath: "", failDeletePath: "" };
+  const control = {
+    failRecursivePath: "",
+    failDeletePath: "",
+    failUnsubscribe: false,
+    unsubscribeCalls: [] as string[],
+  };
 
   const subcollectionNames = (parentPath: string): string[] => {
     const names = new Set<string>();
@@ -72,6 +77,9 @@ const { mockDb, store, control, calls } = vi.hoisted(() => {
       set: async (data: any, options?: any) => {
         applySet(path, data, options);
       },
+      update: async (data: any) => {
+        applySet(path, data, { merge: true });
+      },
       delete: async () => {
         if (control.failDeletePath && control.failDeletePath === path) {
           throw new Error("simulated delete failure");
@@ -104,6 +112,16 @@ const { mockDb, store, control, calls } = vi.hoisted(() => {
         if (p === ref.path || p.startsWith(`${ref.path}/`)) store.delete(p);
       }
     },
+    // `unregisterDeviceToken` (the owner-gated detach the topic release uses)
+    // runs its ownership compare + delete in one transaction; the fake must
+    // model that surface or a successful release cannot detach the row.
+    runTransaction: async (fn: any) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        delete: (ref: any) => ref.delete?.(),
+        set: (ref: any, data: any, options?: any) => ref.set?.(data, options),
+        update: (ref: any, data: any) => ref.update?.(data),
+      }),
   };
 
   return { mockDb, store, control, calls };
@@ -112,6 +130,16 @@ const { mockDb, store, control, calls } = vi.hoisted(() => {
 vi.mock("../src/core/firebase", () => ({
   db: mockDb,
   auth: { revokeRefreshTokens: vi.fn(async () => {}) },
+  // The cleanup path reaches FCM through this module; without it a vitest
+  // access throws ("No messaging export") and every release reports failed.
+  messaging: {
+    unsubscribeFromTopic: async (token: string, topic: string) => {
+      control.unsubscribeCalls.push(`${token}:${topic}`);
+      return control.failUnsubscribe
+        ? { failureCount: 1, successCount: 0 }
+        : { failureCount: 0, successCount: 1 };
+    },
+  },
 }));
 
 vi.mock("firebase-admin", () => {
@@ -131,11 +159,22 @@ vi.mock("firebase-admin", () => {
   const storageFn: any = vi.fn(() => ({
     bucket: () => ({ name: "mock.firebasestorage.app", deleteFiles: vi.fn(async () => [[]]) }),
   }));
+  // FCM topic release seam: the cleanup path asks FCM to unsubscribe the
+  // deleted staff account's recorded topics. `control.failUnsubscribe` makes
+  // that call fail so the retry path (persisted scope) can be exercised.
+  const messagingObj = {
+    unsubscribeFromTopic: vi.fn(async (_token: string, topic: string) => {
+      control.unsubscribeCalls.push(topic);
+      return control.failUnsubscribe
+        ? { failureCount: 1, successCount: 0 }
+        : { failureCount: 0, successCount: 1 };
+    }),
+  };
   return {
     default: {
       firestore: firestoreFn,
       auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
-      messaging: vi.fn(() => ({})),
+      messaging: vi.fn(() => messagingObj),
       storage: storageFn,
       initializeApp: vi.fn(),
       apps: [{ name: "mock" }],
@@ -144,7 +183,7 @@ vi.mock("firebase-admin", () => {
     FieldValue,
     FieldPath,
     auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
-    messaging: vi.fn(() => ({})),
+    messaging: vi.fn(() => messagingObj),
     storage: storageFn,
     initializeApp: vi.fn(),
     apps: [{ name: "mock" }],
@@ -223,6 +262,43 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
     await onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" });
     expect(store.has("device_tokens/tok_1")).toBe(false);
     expect(store.has("device_tokens/tok_2")).toBe(true);
+  });
+
+  it("releases a deleted staff account's recorded topics on a retry from the persisted scope", async () => {
+    // The cleanup batch destroys admins/{uid} + users.role in the same run, so
+    // a retry after a failed unsubscribe could no longer read the scope:
+    // the release was skipped and the token rows deleted, leaving live branch
+    // subscriptions on a deleted operator's phone with no handle left.
+    store.clear();
+    control.unsubscribeCalls.length = 0;
+    control.failUnsubscribe = true;
+    store.set("admins/u_staff", { role: "branch_owner", branchIds: ["b1"] });
+    store.set("users/u_staff", { role: "branch_owner", branchIds: ["b1"] });
+    store.set("device_tokens/tok_staff", {
+      userId: "u_staff",
+      token: "tok_staff",
+      topics: ["branch_b1_orders"],
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(onUserDeletedCleanup("u_staff", { email: null, phone: null })).resolves.toBe(false);
+    // The rows survive a failed release so a retry can still reach them...
+    expect(store.has("device_tokens/tok_staff")).toBe(true);
+    // ...and the scope is durable for that retry.
+    expect(store.get("account_pii_anonymisation/u_staff").pendingTopicReleaseScope).toMatchObject({
+      role: "branch_owner",
+      branchIds: ["b1"],
+    });
+
+    control.failUnsubscribe = false;
+    await onUserDeletedCleanup("u_staff", { email: null, phone: null });
+    expect(store.has("device_tokens/tok_staff")).toBe(false);
+    expect(
+      store.get("account_pii_anonymisation/u_staff").pendingTopicReleaseScope,
+    ).toBeUndefined();
+    // The retry released the recorded topic even though admins/users are gone.
+    expect(control.unsubscribeCalls).toContain("tok_staff:branch_b1_orders");
+    warn.mockRestore();
   });
 
   it("is idempotent", async () => {

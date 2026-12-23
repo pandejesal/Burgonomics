@@ -181,6 +181,34 @@ async function previousDeletedStaffScope(uid: string) {
   }
 }
 
+/**
+ * The staff scope a PREVIOUS run recorded on the erasure ledger before it tore
+ * the authority docs down. A retry (the erasure sweep re-runs this cleanup)
+ * cannot read admins/users any more, so without this the release would be
+ * silently skipped and the token rows deleted - leaving a deleted operator's
+ * phone subscribed to branch KOT/ticket topics with no handle left.
+ */
+async function pendingDeletedStaffScope(uid: string) {
+  try {
+    const snap = await db.collection(ANONYMISATION_LEDGER).doc(uid).get();
+    const stored = snap.exists ? (snap.data() || {}).pendingTopicReleaseScope : undefined;
+    if (!stored || typeof stored !== "object") return null;
+    const role = typeof (stored as any).role === "string" ? (stored as any).role : undefined;
+    if (!role) return null;
+    return {
+      role,
+      branchIds: Array.isArray((stored as any).branchIds)
+        ? ((stored as any).branchIds as unknown[]).filter(
+            (value): value is string => typeof value === "string" && value.length > 0,
+          )
+        : [],
+      isBrandAdmin: (stored as any).isBrandAdmin === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Removes the device-token identity docs bound to a deleted account. */
 async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
   try {
@@ -261,6 +289,30 @@ export async function onUserDeletedCleanup(
   let ok = true;
   if (!persisted) ok = false;
   const previousStaffScope = await previousDeletedStaffScope(uid);
+  // Persist the scope BEFORE the batch below destroys the authority docs.
+  // A retry re-runs after a failed unsubscribe, and by then admins/{uid} and
+  // users.role are gone - without this record the release is skipped, the
+  // token rows are deleted, and the phone keeps live branch subscriptions
+  // with nothing left that can release them.
+  if (previousStaffScope) {
+    try {
+      await db
+        .collection(ANONYMISATION_LEDGER)
+        .doc(uid)
+        .set(
+          {
+            pendingTopicReleaseScope: previousStaffScope,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+    } catch (err: any) {
+      console.warn(
+        `[Auth Cleanup] could not persist the staff topic scope for ${uid} (a retry may not release topics):`,
+        err?.message || err,
+      );
+    }
+  }
 
   // Belt-and-braces: deletion destroys Auth tokens, but revoke anyway in
   // case this ever runs pre-deletion.
@@ -332,17 +384,32 @@ export async function onUserDeletedCleanup(
   // subscriptions live on the token, not the Firestore row), then remove the
   // token identity rows. If an unsubscribe fails, keep the rows so a retry has
   // the only handle that can reach those subscriptions.
+  //
+  // The scope may come from this run's pre-batch read (normal) or, on a retry
+  // after a failed release, from the ledger record written above - the
+  // authority docs are already gone by then.
   let unsubscribeFailed = false;
-  if (previousStaffScope) {
+  const staffScopeToRelease = previousStaffScope ?? (await pendingDeletedStaffScope(uid));
+  if (staffScopeToRelease) {
     try {
       const release = await releaseStaffNotificationChannels({
         uid,
-        previous: previousStaffScope,
+        previous: staffScopeToRelease,
         next: null,
       });
       if (release.status === "failed") {
         unsubscribeFailed = true;
         ok = false;
+      } else {
+        // The release is proven; drop the recovery record.
+        try {
+          await db
+            .collection(ANONYMISATION_LEDGER)
+            .doc(uid)
+            .set({ pendingTopicReleaseScope: FieldValue.delete() }, { merge: true });
+        } catch {
+          /* the ledger is a recovery aid; never fail the cleanup over it */
+        }
       }
     } catch {
       unsubscribeFailed = true;
