@@ -19,6 +19,27 @@ export interface ClassifiedFirestoreError {
   permanent: boolean;
 }
 
+/** Transient gRPC codes a retry can clear (DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, INTERNAL, UNAVAILABLE). */
+const TRANSIENT_FIRESTORE_CODES: ReadonlySet<number> = new Set([4, 8, 10, 13, 14]);
+
+/**
+ * True only for a datastore fault worth a 503 ("retry"). An UNTYPED crash in a
+ * money route must not be reported as an outage: that tells the client to retry
+ * the same crashing request and hides the defect behind a generic message.
+ */
+export function isTransientDatastoreError(err: unknown): boolean {
+  const { code } = classifyFirestoreError(err);
+  if (typeof code === "number") return TRANSIENT_FIRESTORE_CODES.has(code);
+  const message = String((err as { message?: unknown } | null)?.message ?? "").toUpperCase();
+  return (
+    message.includes("UNAVAILABLE") ||
+    message.includes("DEADLINE_EXCEEDED") ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    message.includes("ABORTED") ||
+    message.includes("ECONNRESET")
+  );
+}
+
 /** Extract error code and classify whether it is a permanent Firestore rules/index/auth fault. */
 export function classifyFirestoreError(err: unknown): ClassifiedFirestoreError {
   const raw = (err as { code?: unknown } | null | undefined)?.code;

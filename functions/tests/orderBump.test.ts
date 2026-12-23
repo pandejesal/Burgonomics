@@ -168,7 +168,10 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
       caller: ownBranchCaller,
     });
     expect(savedDocs["orders/ord_staff_cancel"].cancellationOrigin).toBeUndefined();
-    expect(savedDocs["orders/ord_staff_cancel"].petpoojaCancelRequestedBy).toBe("Branch Staff");
+    // Attribution is the VERIFIED caller (staff_1), not the body label: a
+    // "customer:spoofed" staffName used to be neutralised but a real colleague's
+    // name would have been accepted.
+    expect(savedDocs["orders/ord_staff_cancel"].petpoojaCancelRequestedBy).toBe("staff_1");
 
     savedDocs["orders/ord_sweep_cancel"] = { branchId: "b1", status: { code: "PLACED" }, ...cashLane };
     await bumpOrderStatus({
@@ -427,7 +430,9 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
     expect(savedDocs["orders/ord_otp_brand"].timeline).toHaveLength(1);
     expect(savedDocs["orders/ord_otp_brand"].timeline[0]).toMatchObject({
       title: "Marked delivered (brand override)",
-      actor: "owner@burgonomics.test",
+      // Server-stamped attribution: the client-chosen actor is overridden by
+      // the verified caller so a fabricated note cannot look server-authored.
+      actor: "brand_1",
     });
   });
 

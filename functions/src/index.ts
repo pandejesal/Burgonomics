@@ -1984,6 +1984,8 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, guardPetpoojaReplay, async (
       scope: "petpooja/menu-sync",
       message: "Menu webhook failed",
       code: "MENU_WEBHOOK_FAILED",
+      // Untyped crashes must be opaque 5xx, never a 4xx carrying internals.
+      opaqueWhenUntyped: true,
     });
   }
 });
@@ -2157,6 +2159,8 @@ app.post(
         scope: "petpooja/resolveKot",
         message: "KOT reconciliation failed",
         code: "KOT_RECONCILE_FAILED",
+        // A fallback 409 must not carry an internal TypeError's message.
+        opaqueWhenUntyped: true,
       });
     }
   }
@@ -2273,10 +2277,12 @@ app.post(
 
 // MT-01: sandbox 5-scenario relay (dine-in KOT / modifiers / delivery GST+fee /
 // cancel+discount / bulk). The cancelled scenario is refused 409 before any
-// POST (no safe cancel relay — save_order would mint a live ticket). Mock
+// POST (no safe cancel relay - save_order would mint a live ticket). Mock
 // mode reports petpoojaOrderId:null / simulated:true, never a fabricated POS
 // id. branch_staff is deliberately NOT admitted (F2): this relay can print a
 // live kitchen ticket, so it stays with the higher/developer roles above.
+// `superadmin`/`manager` are NOT canonical staff roles (no admins row can hold
+// them and no claim schema admits them); they only widened a live-POS relay.
 app.post(
   "/petpooja/testRunner",
   requireAuth,
@@ -2284,8 +2290,6 @@ app.post(
     "brand_owner",
     "developer",
     "branch_owner",
-    "superadmin",
-    "manager",
   ]),
   validateBody(petpoojaTestRunnerSchema),
   async (req: AuthenticatedRequest, res) => {
@@ -3530,6 +3534,21 @@ app.post(
         // order cannot turn a retry into a 403 for feedback that exists.
         const existing = await feedbackRef.get();
         if (existing.exists) {
+          // Replay is only the SAME submission: a reused key with different
+          // content must not be answered as "already submitted" (the row the
+          // operator believes was stored never was).
+          const stored = (existing.data() || {}) as Record<string, unknown>;
+          const samePayload =
+            Number(stored.rating) === Number(req.body.rating) &&
+            String(stored.comment ?? "") === String(req.body.comment ?? "") &&
+            (stored.orderId ?? null) === (requestedOrderId ?? null);
+          if (!samePayload) {
+            res.status(409).json({
+              error: "That idempotency key was already used for a different feedback submission.",
+              code: "IDEMPOTENCY_CONFLICT",
+            });
+            return;
+          }
           res.status(201).json({ id, idempotentReplay: true });
           return;
         }

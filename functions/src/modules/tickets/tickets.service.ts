@@ -688,6 +688,23 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
     if (existing.exists) {
       // A retry whose first attempt committed: answer with the SAME ticket.
       // No second write, no second creation trigger, no second push.
+      // A REUSED key with different content must not be answered as success:
+      // the ticket the caller believes it raised would never have existed.
+      const stored = (existing.data() || {}) as Record<string, any>;
+      const requestedOrderId =
+        typeof input.orderId === "string" && input.orderId.trim() ? input.orderId.trim() : null;
+      const samePayload =
+        String(stored.subject ?? "") === subject &&
+        String(stored.category ?? "") === String(input.category) &&
+        String(stored.branchId ?? "") === String(input.branchId) &&
+        (stored.orderId ?? null) === requestedOrderId;
+      if (!samePayload) {
+        throw serviceError(
+          "IDEMPOTENCY_CONFLICT",
+          "That idempotency key was already used to raise a different ticket.",
+          409
+        );
+      }
       return { ...(existing.data() as Record<string, any>), idempotentReplay: true };
     }
   }
@@ -1172,7 +1189,25 @@ export async function addTicketMessage(params: {
   // random-id path can never find a match.
   if (idempotencyKey) {
     const stored = findTimelineEvent(ticket, messageId);
-    if (stored) return stored;
+    if (stored) {
+      // A REUSED key with different text/visibility must not be answered as
+      // "already sent": the reply the operator believes was posted never was.
+      // Internal notes keep a TEXT-FREE marker in the parent timeline (their
+      // text lives only in staff_notes), so the marker cannot be compared.
+      if (isInternalNote) return stored;
+      const samePayload =
+        String((stored as Record<string, any>).message ?? "") === cleanText &&
+        String((stored as Record<string, any>).visibility ?? "customer") ===
+          String(visibility ?? "customer");
+      if (!samePayload) {
+        throw serviceError(
+          "IDEMPOTENCY_CONFLICT",
+          "That idempotency key was already used for a different ticket message.",
+          409
+        );
+      }
+      return stored;
+    }
   }
 
   // Staff-only notes live in `support_tickets/{ticketId}/staff_notes/{eventId}`

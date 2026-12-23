@@ -2,6 +2,7 @@ import type { Response } from "express";
 import type { AuthenticatedRequest } from "../../core/middleware";
 import { createOnlineDraft, OnlineDraftError, retireOnlineDraft } from "./createOnlineDraft";
 import { isCouponRefusal } from "../coupons/couponAuthority";
+import { isTransientDatastoreError } from "../../core/utils/firestoreErrors";
 
 export async function handleCreateOnlineDraft(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -29,6 +30,14 @@ export async function handleCreateOnlineDraft(req: AuthenticatedRequest, res: Re
       res.status(409).json({
         code: "ORDER_DRAFT_INVALID",
         error: refusal.message || "This order was not created by the server checkout draft path.",
+      });
+      return;
+    }
+    if (!isTransientDatastoreError(error)) {
+      console.error("[Online Draft] unexpected failure:", (error as Error)?.message || error);
+      res.status(500).json({
+        code: "ONLINE_DRAFT_FAILED",
+        error: "The checkout draft could not be confirmed. Retry once; if it repeats, contact support.",
       });
       return;
     }

@@ -164,6 +164,20 @@ describe("POST /support/feedback idempotency", () => {
     expect(feedbackWrites()[0].data.customerId).toBe("u_owner");
   });
 
+  it("rejects a REUSED key with different content as a conflict", async () => {
+    const key = "feedback-conflict-key-1";
+    const first = await post({ rating: 5, comment: "great", idempotencyKey: key });
+    expect(first.status).toBe(201);
+    // Same key, different rating: answering "already submitted" would hide that
+    // the new feedback was never stored.
+    const replay = await post({ rating: 1, comment: "terrible", idempotencyKey: key });
+    expect(replay.status).toBe(409);
+    expect((await replay.json()) as Record<string, unknown>).toMatchObject({
+      code: "IDEMPOTENCY_CONFLICT",
+    });
+    expect(feedbackWrites()).toHaveLength(1);
+  });
+
   it("writes a separate row for a different key", async () => {
     const a = (await (await post({ rating: 4, idempotencyKey: "feedback-key-aaaa" })).json()) as {
       id: string;

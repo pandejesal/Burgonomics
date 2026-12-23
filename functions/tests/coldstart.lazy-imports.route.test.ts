@@ -50,6 +50,7 @@ const h = vi.hoisted(() => {
   const verifyIdToken = vi.fn(async (token: string) => {
     if (token === "brand-token") return { uid: "u_brand", role: "brand_owner" };
     if (token === "staff-token") return { uid: "u_staff", role: "branch_staff" };
+    if (token === "legacy-token") return { uid: "u_legacy", role: "superadmin" };
     throw new Error("invalid token");
   });
 
@@ -292,6 +293,23 @@ describe("each stack is fetched on demand by its own route", () => {
       "/petpooja/testRunner",
       { scenarioId: "dinein-basic-kot" },
       "staff-token"
+    );
+    expect(response.status).toBe(403);
+    expect(h.loaded).toEqual(loadedBefore);
+    expect(h.loaded).not.toContain("petpooja.testRunner");
+  });
+
+  it("/petpooja/testRunner refuses non-canonical legacy roles (F6)", async () => {
+    // `superadmin`/`manager` used to be admitted to a relay that can print a
+    // LIVE kitchen ticket, yet no admins row or claim schema can legitimately
+    // hold either role.
+    h.db.collection("users").doc("u_legacy").set({ active: true });
+    h.db.collection("admins").doc("u_legacy").set({ role: "superadmin", active: true });
+    const loadedBefore = [...h.loaded];
+    const response = await post(
+      "/petpooja/testRunner",
+      { scenarioId: "dine_in" },
+      "legacy-token"
     );
     expect(response.status).toBe(403);
     expect(h.loaded).toEqual(loadedBefore);

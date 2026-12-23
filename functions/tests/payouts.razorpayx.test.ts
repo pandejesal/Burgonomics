@@ -970,6 +970,30 @@ describe("RazorpayX franchise payouts", () => {
     expect(ok.monthKey).toBe(MONTH);
   });
 
+  it("answers a malformed record id with a typed 400, not a 500", async () => {
+    enablePayoutsConfig();
+    seedStatement();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+
+    // A slash reaches `doc(...)`, where the Admin SDK throws an argument error
+    // that the route mapped to a 500 for a caller mistake.
+    for (const bad of ["a/b", "a b", "a".repeat(200), "a\u0000b"]) {
+      const statusErr = await getPayoutStatus({ caller: OWNER, statementId: bad }).catch((e) => e);
+      expect(statusErr).toBeInstanceOf(PayoutError);
+      expect(statusErr.code).toBe("PAYOUT_ID_INVALID");
+      expect(statusErr.statusCode).toBe(400);
+
+      const releaseErr = await releaseStaleSettlementPayoutClaim({
+        caller: OWNER,
+        payoutId: bad,
+        confirm: true,
+      }).catch((e) => e);
+      expect(releaseErr).toBeInstanceOf(PayoutError);
+      expect(releaseErr.code).toBe("PAYOUT_ID_INVALID");
+      expect(releaseErr.statusCode).toBe(400);
+    }
+  });
+
   it("verifies payout webhook signatures with its own secret and handles processed, failed, and reversed events", async () => {
     enablePayoutsConfig();
     const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });

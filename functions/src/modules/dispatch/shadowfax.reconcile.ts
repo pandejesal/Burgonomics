@@ -934,17 +934,26 @@ export async function signalShadowfaxDispatchReady(
 
   try {
     await markShadowfaxDispatchReady(clientOrderId, timestamp);
-    await db
-      .collection("orders")
-      .doc(orderId)
-      .set(
+    // Fence the "sent" stamp on the marker this call was made for: a rebook
+    // mid-flight owns a newer pending signal and must not be marked sent.
+    const orderRef = db.collection("orders").doc(orderId);
+    const applySuccess = async (tx: any) => {
+      const snap = await tx.get(orderRef);
+      const fresh = snap?.exists === false ? undefined : snap?.data?.();
+      const current = fresh?.shadowfaxDispatchReady;
+      if (current) {
+        if (current.clientOrderId && current.clientOrderId !== clientOrderId) return;
+        if (current.timestamp && current.timestamp !== timestamp) return;
+      }
+      await tx.set(
+        orderRef,
         {
           shadowfaxDispatchReady: {
             pending: false,
             clientOrderId,
             timestamp,
             sentAtBookingId: bookingId,
-            attempts: Number(previous?.attempts || 0) + 1,
+            attempts: Number((current ?? previous)?.attempts || 0) + 1,
             lastError: null,
             sentAt: FieldValue.serverTimestamp(),
           },
@@ -952,6 +961,15 @@ export async function signalShadowfaxDispatchReady(
         },
         { merge: true }
       );
+    };
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(applySuccess);
+    } else {
+      await applySuccess({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+      });
+    }
     return { sent: true };
   } catch (err: any) {
     const message = String(err?.message || err).slice(0, 300);
@@ -975,22 +993,44 @@ export async function signalShadowfaxDispatchReady(
       message
     );
     try {
-      await db
-        .collection("orders")
-        .doc(orderId)
-        .set(
+      // Fence the retry stamp on the marker this call was made for. A rebook
+      // that wrote a newer booking's marker while the provider call was in
+      // flight must keep its OWN pending signal (a stale overwrite silently
+      // dropped it).
+      const orderRef = db.collection("orders").doc(orderId);
+      const applyFailure = async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh = snap?.exists === false ? undefined : snap?.data?.();
+        const current = fresh?.shadowfaxDispatchReady;
+        if (current) {
+          if (current.pending !== true) return;
+          if (clientOrderId && current.clientOrderId && current.clientOrderId !== clientOrderId) return;
+          if (timestamp && current.timestamp && current.timestamp !== timestamp) return;
+        }
+        await tx.set(
+          orderRef,
           {
             shadowfaxDispatchReady: {
+              ...(current ?? {}),
               pending: true,
               clientOrderId,
               timestamp,
               sentAtBookingId: null,
-              attempts: Number(previous?.attempts || 0) + 1,
+              attempts: Number((current ?? previous)?.attempts || 0) + 1,
               lastError: message,
             },
           },
           { merge: true }
         );
+      };
+      if (db && typeof (db as any).runTransaction === "function") {
+        await (db as any).runTransaction(applyFailure);
+      } else {
+        await applyFailure({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        });
+      }
     } catch (writeErr: any) {
       // The bump already succeeded; record-keeping for the retry is best-effort
       // and a failed stamp must not surface as a kitchen error.
@@ -1088,43 +1128,66 @@ async function parkDeadShadowfaxReadySignal(
   attempts: number,
   reason: string
 ): Promise<void> {
-  try {
-    const previous = order.shadowfaxDispatchReady ?? {};
-    await db
-      .collection("orders")
-      .doc(orderId)
-      .set(
-        {
-          shadowfaxDispatchReady: {
-            pending: false,
-            clientOrderId: previous.clientOrderId ?? null,
-            timestamp: previous.timestamp ?? null,
-            sentAtBookingId: null,
-            attempts,
-            lastError: previous.lastError ?? null,
-            deadLetteredAt: FieldValue.serverTimestamp(),
-            deadLetterReason: reason,
-          },
+  const marker = order?.shadowfaxDispatchReady ?? {};
+  const clientOrderId = typeof marker.clientOrderId === "string" ? marker.clientOrderId : null;
+  const timestamp = typeof marker.timestamp === "string" ? marker.timestamp : null;
+  const orderRef = db.collection("orders").doc(orderId);
+  let parked = false;
+  // Transaction-fenced like `clearPendingShadowfaxReadySignal`: a rebook that
+  // replaced the marker while this provider call was in flight owns the newer
+  // booking, and writing the stale snapshot here would silently drop ITS ready
+  // signal.
+  const apply = async (tx: any) => {
+    const freshSnap = await tx.get(orderRef);
+    const fresh = freshSnap?.exists === false ? undefined : freshSnap?.data?.();
+    const current = fresh?.shadowfaxDispatchReady;
+    if (!current || current.pending !== true) return;
+    if (clientOrderId && current.clientOrderId && current.clientOrderId !== clientOrderId) return;
+    if (timestamp && current.timestamp && current.timestamp !== timestamp) return;
+    await tx.set(
+      orderRef,
+      {
+        shadowfaxDispatchReady: {
+          ...current,
+          pending: false,
+          attempts,
+          deadLetteredAt: FieldValue.serverTimestamp(),
+          deadLetterReason: reason,
         },
-        { merge: true }
-      );
-    try {
-      const { captureErrorSnapshot } = await import("../../core/errors");
-      await captureErrorSnapshot({
-        source: "dispatch",
-        severity: "high",
-        message: `Shadowfax dispatch-ready dead-lettered for order ${orderId} after ${attempts} provider errors - the rider never received the ready signal; resend manually or rebook`,
-        orderId,
-        branchId: order.branchId,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    parked = true;
+  };
+  try {
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(apply);
+    } else {
+      await apply({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
       });
-    } catch {
-      // Alert is best-effort; the durable marker is the record.
     }
   } catch (err: any) {
     console.warn(
       `[Shadowfax Ready] could not dead-letter order ${orderId}:`,
       err?.message || err
     );
+    return;
+  }
+  if (!parked) return;
+  try {
+    const { captureErrorSnapshot } = await import("../../core/errors");
+    await captureErrorSnapshot({
+      source: "dispatch",
+      severity: "high",
+      message: `Shadowfax dispatch-ready dead-lettered for order ${orderId} after ${attempts} provider errors - the rider never received the ready signal; resend manually or rebook`,
+      orderId,
+      branchId: order.branchId,
+    });
+  } catch {
+    // Alert is best-effort; the durable marker is the record.
   }
 }
 

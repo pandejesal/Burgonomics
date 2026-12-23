@@ -3,6 +3,7 @@ import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { assertPayoutsConfigured, config } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { db as defaultDb } from "../../core/firebase";
+import { isSafeDocId } from "../../core/security";
 import type { StaffCaller } from "../../core/middleware";
 import { BRANCH_SECRETS } from "../branches/branchSecrets";
 import {
@@ -3057,6 +3058,11 @@ export async function releaseStaleSettlementPayoutClaim(
   if (!payoutRecordId) {
     throw new PayoutError("PAYOUT_ID_REQUIRED", "payoutId is required", 400);
   }
+  // A slash/odd character in a document id makes the Admin SDK throw an
+  // argument error, which surfaced as a 500 for a caller mistake.
+  if (!isSafeDocId(payoutRecordId)) {
+    throw new PayoutError("PAYOUT_ID_INVALID", "payoutId is not a valid record id", 400);
+  }
   assertPayoutsConfigured();
 
   const firestore = input.db ?? defaultDb;
@@ -3297,6 +3303,14 @@ export async function getPayoutStatus(input: GetPayoutStatusInput): Promise<{
   let statement: SettlementStatement | null = null;
   let branchId = input.branchId ? String(input.branchId).trim() : null;
   let monthKey = input.monthKey ? String(input.monthKey).trim() : null;
+  // Ids reach `doc(...)`: a slash makes the Admin SDK throw (an internal 500
+  // for a caller mistake). Validate before any Firestore call.
+  if (input.statementId !== undefined && !isSafeDocId(String(input.statementId).trim())) {
+    throw new PayoutError("PAYOUT_ID_INVALID", "statementId is not a valid record id", 400);
+  }
+  if (input.payoutId !== undefined && !isSafeDocId(String(input.payoutId).trim())) {
+    throw new PayoutError("PAYOUT_ID_INVALID", "payoutId is not a valid record id", 400);
+  }
 
   if (input.statementId) {
     const snap = await firestore

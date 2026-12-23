@@ -210,6 +210,19 @@ describe("ticket create — idempotent retries", () => {
     expect(stored.customerId).toBe("u_a");
   });
 
+  it("refuses a reused key whose ticket content differs (no silent fake success)", async () => {
+    const first = await createTicket({ ...baseTicket, customerId: "u_conflict", idempotencyKey: KEY_A });
+    await expect(
+      createTicket({
+        ...baseTicket,
+        customerId: "u_conflict",
+        idempotencyKey: KEY_A,
+        subject: "A completely different complaint",
+      }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT", statusCode: 409 });
+    expect(ticketPaths("u_conflict")).toEqual([`support_tickets/${first.id}`]);
+  });
+
   it("creates a separate ticket for a different key", async () => {
     const a = await createTicket({ ...baseTicket, customerId: "u_a", idempotencyKey: KEY_A });
     const b = await createTicket({ ...baseTicket, customerId: "u_a", idempotencyKey: KEY_B });
@@ -305,6 +318,18 @@ describe("ticket message — idempotent retries", () => {
     expect(stored.timeline).toHaveLength(1);
     expect(stored.timeline[0].id).toBe(first.id);
     // The customer push fires exactly once (the replay dispatches nothing).
+    expect(notifySpies.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a reused key whose MESSAGE text differs", async () => {
+    seedTicket();
+    const caller = { uid: "u_msg", role: "customer" };
+    const params = { ticketId: "tkt_msg_1", senderRole: "customer", text: "Any update?", caller };
+    await addTicketMessage({ ...params, idempotencyKey: KEY_A });
+    await expect(
+      addTicketMessage({ ...params, idempotencyKey: KEY_A, text: "A different question" }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT", statusCode: 409 });
+    expect(h.store["support_tickets/tkt_msg_1"].timeline).toHaveLength(1);
     expect(notifySpies.reply).toHaveBeenCalledTimes(1);
   });
 

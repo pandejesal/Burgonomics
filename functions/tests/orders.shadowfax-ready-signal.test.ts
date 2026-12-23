@@ -324,6 +324,46 @@ describe("Shadowfax dispatch-ready on the KDS ready bump", () => {
     });
   });
 
+  it("does not dead-letter a marker a rebook replaced mid-flight", async () => {
+    seedPreparing("ord_sfx_ready_rebook", {
+      shadowfaxDispatchReady: {
+        pending: true,
+        clientOrderId: "cr_booking_A",
+        timestamp: "2026-11-02T05:10:00.000Z",
+        attempts: 2,
+        lastError: "shadowfax HTTP 400 (not_serviced)",
+      },
+    });
+    fetchHandler = () => {
+      // A staff rebook writes a NEW booking's pending marker while the old
+      // booking's provider call is still in flight. Replace the stored doc
+      // (Firestore snapshots are immutable; mutating the shared object would
+      // not what the scanner already holds).
+      const path = "orders/ord_sfx_ready_rebook";
+      savedDocs[path] = {
+        ...savedDocs[path],
+        shadowfaxDispatchReady: {
+          pending: true,
+          clientOrderId: "cr_booking_B",
+          timestamp: "2026-11-02T06:00:00.000Z",
+          attempts: 0,
+          lastError: null,
+        },
+      };
+      return okJson({ detail: "client_order_id unknown" }, 400);
+    };
+
+    const res = await retryPendingShadowfaxReadySignals();
+    expect(res.failedCount).toBe(1);
+    // The stale park must NOT overwrite booking B's ready signal.
+    expect(docOf("ord_sfx_ready_rebook").shadowfaxDispatchReady).toMatchObject({
+      pending: true,
+      clientOrderId: "cr_booking_B",
+      timestamp: "2026-11-02T06:00:00.000Z",
+    });
+    expect(docOf("ord_sfx_ready_rebook").shadowfaxDispatchReady.deadLetterReason).toBeUndefined();
+  });
+
   it("makes no provider call for a Borzo order", async () => {
     seedPreparing("ord_borzo_ready", {
       dispatchProvider: "borzo",

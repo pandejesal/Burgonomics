@@ -40,6 +40,11 @@ export interface RefundListRow {
     /** HOW the money went back (customer's choice); absent on legacy rows. */
     returnMethod?: "upi" | "cash";
   };
+  /**
+   * True for a machine-cut cancellation refund: only brand/support may dispose
+   * it, so the console must not offer a branch role a Reject that 403s.
+   */
+  requiresBrandDispose?: boolean;
 }
 
 export interface ListRefundsParams {
@@ -327,6 +332,10 @@ export async function listRefundsForStaff(
         reason: safeText(raw.reason) || safeText(raw.detail),
         createdAt: displayTimestamp(raw.createdAt),
         ...(counterReturn ? { counterReturn } : {}),
+        // The console cannot tell a machine-cut cancellation refund (which
+        // only brand/support may dispose) from a human row without this flag;
+        // it used to offer Reject to branch roles and then 403.
+        requiresBrandDispose: isMachineRefund(raw),
       });
     }
     if (!stoppedEarly && docs.length < batchLimit) exhausted = true;

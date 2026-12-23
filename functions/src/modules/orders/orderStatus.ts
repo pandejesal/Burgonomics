@@ -329,9 +329,12 @@ function assertRiderForOutForDelivery(fresh: any, fulfillment: string, canonical
 
 export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   const { orderId, status, cancellationReason, timelineEvent, caller } = params;
+  // Attribution comes from the VERIFIED caller only. A body `staffName` used to
+  // win, so a branch staffer could cancel an order in the branch owner's (or a
+  // brand admin's) name in the POS-cancel intent, the rider-cancel record and
+  // the customer-visible timeline.
   const staffNameForCancel = () => {
     const candidate =
-      (typeof params.staffName === "string" && params.staffName.trim()) ||
       (typeof caller?.email === "string" && caller.email) ||
       (typeof caller?.uid === "string" && caller.uid) ||
       "Branch Staff";
@@ -397,6 +400,12 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   if (timelineEvent) {
     payload.timeline = FieldValue.arrayUnion({
       ...timelineEvent,
+      // The entry is server-stamped, so its actor must be the verified caller
+      // too: a client-chosen actor made a fabricated note look server-authored.
+      actor:
+        (typeof caller?.email === "string" && caller.email) ||
+        (typeof caller?.uid === "string" && caller.uid) ||
+        timelineEvent.actor,
       timestamp: new Date().toISOString(),
     });
   }
