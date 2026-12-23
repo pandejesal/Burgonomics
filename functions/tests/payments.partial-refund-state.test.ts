@@ -119,9 +119,16 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 const couponSettle = vi.hoisted(() => ({ settleCouponOnTerminalRefund: vi.fn(async () => "released") }));
+const coins = vi.hoisted(() => ({
+  restoreRedeemedCoins: vi.fn(async () => ({ restored: 0, balanceAfter: 0, alreadyDone: true })),
+}));
 vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/modules/coupons/couponAuthority")>()),
   settleCouponOnTerminalRefund: couponSettle.settleCouponOnTerminalRefund,
+}));
+vi.mock("../src/modules/customers/customerCoins", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/modules/customers/customerCoins")>()),
+  restoreRedeemedCoins: coins.restoreRedeemedCoins,
 }));
 
 import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
@@ -575,6 +582,7 @@ describe("refund.processed coupon settlement wiring", () => {
   let prevPp = false;
   beforeEach(() => {
     couponSettle.settleCouponOnTerminalRefund.mockClear();
+    coins.restoreRedeemedCoins.mockClear();
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
     prevPg = config.mock.paymentGateway;
     prevPp = config.mock.petpoojaPos;
@@ -623,5 +631,55 @@ describe("refund.processed coupon settlement wiring", () => {
     await handleRazorpayWebhook(call.req, call.res);
     expect(call.out().statusCode).toBe(200);
     expect(couponSettle.settleCouponOnTerminalRefund).not.toHaveBeenCalled();
+  });
+});
+
+describe("refund.processed Grill-Coins restore wiring", () => {
+  let prevPg = false;
+  let prevPp = false;
+  beforeEach(() => {
+    coins.restoreRedeemedCoins.mockClear();
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    prevPg = config.mock.paymentGateway;
+    prevPp = config.mock.petpoojaPos;
+    config.mock.paymentGateway = true;
+    config.mock.petpoojaPos = true;
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevPg;
+    config.mock.petpoojaPos = prevPp;
+  });
+
+  it("restores redeemed coins only on a FULL refund, never a partial or unknown capture", async () => {
+    savedDocs["orders/order_coins_full"] = {
+      id: "order_coins_full",
+      paymentStatus: "completed",
+      payment: { razorpayPaymentId: "pay_coins_full", status: "completed", capturedAmountPaise: 30000 },
+    };
+
+    let call = mockReqRes(refundPayload("evt_coins_1", "rfnd_coins_1", "pay_coins_full", 5000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(coins.restoreRedeemedCoins).not.toHaveBeenCalled();
+
+    call = mockReqRes(refundPayload("evt_coins_2", "rfnd_coins_2", "pay_coins_full", 25000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(coins.restoreRedeemedCoins).toHaveBeenCalledTimes(1);
+    expect(coins.restoreRedeemedCoins).toHaveBeenCalledWith({ orderId: "order_coins_full" });
+  });
+
+  it("never restores coins when the capture amount is unknown", async () => {
+    savedDocs["orders/order_coins_unknown"] = {
+      id: "order_coins_unknown",
+      paymentStatus: "completed",
+      payment: { razorpayPaymentId: "pay_coins_unknown", status: "completed" },
+    };
+    const call = mockReqRes(
+      refundPayload("evt_coins_u1", "rfnd_coins_u1", "pay_coins_unknown", 5000)
+    );
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(coins.restoreRedeemedCoins).not.toHaveBeenCalled();
   });
 });

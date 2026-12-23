@@ -3018,6 +3018,21 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               message: `Coupon settlement failed after a FULL refund on order ${orderDoc.id} — usage may stay consumed (${err?.message || err})`,
             }).catch(() => undefined);
           }
+          // Grill Coins: a full refund must hand redeemed coins back, exactly
+          // like the cancellation lane. Idempotent by a deterministic ledger id;
+          // a no-op while redemption is disabled. The refund.processed branch
+          // had NO coin code, so when the gateway callback won the race the
+          // customer's redeemed coins stayed debited for ever.
+          try {
+            const { restoreRedeemedCoins } = await import("../customers/customerCoins");
+            await restoreRedeemedCoins({ orderId: orderDoc.id });
+          } catch (err: any) {
+            await captureErrorSnapshot({
+              source: "payments",
+              severity: "high",
+              message: `Grill-Coins restore failed after a FULL refund on order ${orderDoc.id} — remediate via adjustCustomerCoins (${err?.message || err})`,
+            }).catch(() => undefined);
+          }
         }
         // Customer notice only for a refund we had not recorded yet — a
         // duplicate delivery must not re-announce the same money.
