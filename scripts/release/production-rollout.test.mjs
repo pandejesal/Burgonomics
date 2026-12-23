@@ -1372,11 +1372,18 @@ test("the checked-in owner risk acceptance passes the legal gate with the real l
   assert.ok(existsSync(acceptancesPath), `${acceptancesPath} must exist`);
   const acceptanceText = readFileSync(acceptancesPath, "utf8");
 
-  // Use the real generated file when this checkout has it; otherwise run
-  // against the same Part 2 shape the generator produces, so the test stays
-  // hermetic in a standalone root checkout.
+  // Use the REAL generated file. A synthetic fallback would quietly validate
+  // the acceptance against a hand-written fixture whenever the app checkout was
+  // missing, so a real legal-fact change (or a new blocking fact) could never
+  // fail this suite. Root CI checks the customer repo out; its absence is a
+  // broken lane, not an acceptable state.
   const legalFactsPath = path.join(REPO_ROOT, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md");
-  const legalFacts = existsSync(legalFactsPath) ? readFileSync(legalFactsPath, "utf8") : fssaiLegalFacts();
+  if (!existsSync(legalFactsPath)) {
+    assert.fail(
+      `${legalFactsPath} is missing: the owner acceptance must be checked against the REAL generated legal facts (root CI checks the customer repo out)`,
+    );
+  }
+  const legalFacts = readFileSync(legalFactsPath, "utf8");
 
   const root = makeValidFixture();
   try {
