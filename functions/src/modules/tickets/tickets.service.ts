@@ -693,9 +693,20 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
       const stored = (existing.data() || {}) as Record<string, any>;
       const requestedOrderId =
         typeof input.orderId === "string" && input.orderId.trim() ? input.orderId.trim() : null;
+      // An EDITED draft must not replay the first ticket as success: the client
+      // key is minted per draft and the old comparison ignored description,
+      // priority and attachments, so editing them and retrying returned the
+      // original ticket and the edit silently vanished.
+      const requestedPriority =
+        input.priority ||
+        (input.category === "payment_issue" || input.category === "wrong_item"
+          ? "high"
+          : "medium");
       const samePayload =
         String(stored.subject ?? "") === subject &&
+        String(stored.description ?? "") === String(input.description ?? "") &&
         String(stored.category ?? "") === String(input.category) &&
+        String(stored.priority ?? "") === String(requestedPriority) &&
         String(stored.branchId ?? "") === String(input.branchId) &&
         (stored.orderId ?? null) === requestedOrderId;
       if (!samePayload) {

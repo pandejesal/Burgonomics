@@ -396,3 +396,27 @@ describe("normalizeIdempotencyKey", () => {
     );
   });
 });
+
+  it("refuses a reused key whose DESCRIPTION was edited (the old replay lost the edit)", async () => {
+    // A draft key is minted per draft. A submit that committed but lost its
+    // response, followed by an EDITED description and a retry, used to replay
+    // the FIRST ticket as success - the edit vanished. The comparison now
+    // covers description (and priority), so the edited retry is a conflict.
+    const first = await createTicket({ ...baseTicket, customerId: "u_edit", idempotencyKey: KEY_B });
+    await expect(
+      createTicket({
+        ...baseTicket,
+        customerId: "u_edit",
+        idempotencyKey: KEY_B,
+        description: "Different details: the drink was missing too.",
+      }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT", statusCode: 409 });
+    expect(ticketPaths("u_edit")).toEqual([`support_tickets/${first.id}`]);
+  });
+
+  it("still replays when the whole payload is identical", async () => {
+    const first = await createTicket({ ...baseTicket, customerId: "u_same", idempotencyKey: KEY_B });
+    const second = await createTicket({ ...baseTicket, customerId: "u_same", idempotencyKey: KEY_B });
+    expect(second.id).toBe(first.id);
+    expect((second as any).idempotentReplay).toBe(true);
+  });
