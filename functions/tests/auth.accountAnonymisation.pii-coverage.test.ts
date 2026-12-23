@@ -833,3 +833,36 @@ describe("paged erasure under a small budget", () => {
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).complete).toBe(false);
   });
 });
+
+describe("resume cursor fail-closed", () => {
+  beforeEach(seed);
+
+  it("keeps the cursor and refuses to guess when the resume document is gone", async () => {
+    // A persisted cursor pointing at a doc that no longer exists must NOT restart
+    // from the head (that livelocks the cap) and must NOT skip: the scope fails
+    // closed with the entry kept so the sweep escalates.
+    store.set(`order_ratings/stale_pii`, {
+      uid: UID,
+      orderId: "ord_stale",
+      stars: 5,
+      tags: [],
+      comment: "call me on 98000 12345",
+      createdAt: "MOCK_SERVER_TS",
+    });
+    store.set(`${ANONYMISATION_LEDGER}/${UID}`, {
+      uid: UID,
+      complete: false,
+      scanCursors: { "ratings:q0": "order_ratings/doc_that_is_gone" },
+    });
+    const counts = await anonymiseAndAuditDeletedUser(UID, WITH_IDENTIFIERS);
+
+    expect(counts.incompleteScopes).toContain("ratings");
+    expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).complete).toBe(false);
+    // The row was not silently scrubbed by a restarted walk, and the cursor
+    // survives for the operator/retry path.
+    expect(store.get("order_ratings/stale_pii").comment).toContain("98000");
+    expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).scanCursors).toMatchObject({
+      "ratings:q0": "order_ratings/doc_that_is_gone",
+    });
+  });
+});

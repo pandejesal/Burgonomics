@@ -136,6 +136,11 @@ export interface AnonymisationOptions {
    * profile is sanitised — there are no identifiers left to re-capture.
    */
   resumeCompletedErasure?: boolean;
+  /**
+   * Per-query resume cursors from a previous incomplete run (ledger
+   * `scanCursors`). Keys are `scope:qN`, values are full document paths.
+   */
+  resumeCursors?: Record<string, string>;
 }
 
 /** Order fields that are personal data by name and are deleted outright. */
@@ -246,6 +251,8 @@ export interface AnonymisationCounts {
   skipped: number;
   failed: number;
   remaining: number;
+  /** Resume cursors for queries that did not finish this run (scope:qN -> path). */
+  scanCursors?: Record<string, string>;
 }
 
 const ZERO: Omit<AnonymisationCounts, "completedScopes" | "incompleteScopes"> = {
@@ -1031,6 +1038,12 @@ interface PageBudget {
 interface CollectionScan {
   /** Stable label used for dedupe keys and the completeness gate. */
   scope: ErasureScope;
+  /** Resume-cursor identity for THIS query (`scope:qN`). */
+  cursorKey: string;
+  /** Persisted last fully processed document path, when resuming. */
+  resumePath?: string;
+  /** Called with the new path, or null when the query is exhausted. */
+  onCursor: (path: string | null) => void;
   build: () => any;
   onDoc: (doc: any) => Promise<void> | void;
   seen: Set<string>;
@@ -1063,6 +1076,19 @@ function markScopeIncomplete(
  * cursor that makes no progress marks the scope incomplete instead of quietly
  * treating the first N rows as the whole collection.
  */
+/**
+ * Validate a persisted cursor path (`collection/doc` or a nested
+ * `collection/doc/collection/doc`). Any odd/empty/dot segment is rejected: a
+ * malformed cursor must fail closed, never resume from a guessed place.
+ */
+function parseCursorPath(raw: string | undefined): { parent: string; id: string } | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const parts = raw.split("/");
+  if (parts.length < 2 || parts.length % 2 !== 0) return null;
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  return { parent: parts.slice(0, -1).join("/"), id: parts[parts.length - 1] };
+}
+
 async function scanCollection(scan: CollectionScan): Promise<void> {
   const { scope, build, onDoc, seen, pageSize, maxPages, now, deadline, counts, pageBudget } = scan;
   const complete = () => {
@@ -1073,13 +1099,43 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
   const incomplete = (reason: string) => markScopeIncomplete(counts, scope, reason);
 
   let cursor: any = null;
+  let lastPath: string | null = null;
   try {
+    // RESUME: rebuild the DocumentSnapshot from the persisted PATH through
+    // collection().doc() (every fake implements that, unlike a top-level
+    // db.doc()). A missing/unreadable/invalid cursor fails the SCOPE closed and
+    // keeps the entry, so the sweep escalates instead of silently restarting
+    // from the head for ever.
+    if (scan.resumePath) {
+      const parsed = parseCursorPath(scan.resumePath);
+      if (!parsed) {
+        incomplete("cursor-invalid");
+        return;
+      }
+      let snap: any;
+      try {
+        snap = await db.collection(parsed.parent).doc(parsed.id).get();
+      } catch {
+        incomplete("cursor-read-failed");
+        return;
+      }
+      if (!snap || snap.exists === false) {
+        incomplete("cursor-doc-missing");
+        return;
+      }
+      cursor =
+        snap.ref && snap.id
+          ? snap
+          : { ...snap, id: parsed.id, ref: { id: parsed.id, path: scan.resumePath }, path: scan.resumePath };
+    }
     for (;;) {
       if (pageBudget.used >= maxPages) {
+        if (lastPath) scan.onCursor(lastPath);
         incomplete("page-cap");
         return;
       }
       if (now() > deadline) {
+        if (lastPath) scan.onCursor(lastPath);
         incomplete("deadline");
         return;
       }
@@ -1092,9 +1148,11 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
       if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
       pageBudget.used += 1;
 
+      const failedBeforePage = counts.failed;
       const snap: any = await query.get();
       const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
       if (docs.length === 0) {
+        scan.onCursor(null);
         complete();
         return;
       }
@@ -1109,6 +1167,7 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
         await onDoc(doc);
       }
       if (docs.length <= pageSize) {
+        scan.onCursor(null);
         complete();
         return;
       }
@@ -1124,6 +1183,18 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
           return;
         }
       }
+      // A PAGE THAT SWALLOWED A WRITE FAILURE MUST NOT ADVANCE THE CURSOR:
+      // commit/apply count the failure in `counts.failed`, and advancing would
+      // resume PAST a row that was never scrubbed. Keep the previous cursor.
+      if (counts.failed > failedBeforePage) {
+        incomplete("page-failed");
+        return;
+      }
+      const path = String(
+        pageDocs[pageDocs.length - 1]?.ref?.path ?? pageDocs[pageDocs.length - 1]?.path ?? ""
+      );
+      lastPath = path || lastPath;
+      if (lastPath) scan.onCursor(lastPath);
       cursor = pageDocs[pageDocs.length - 1];
     }
   } catch (err: any) {
@@ -1145,6 +1216,9 @@ export async function anonymiseDeletedUserPii(
 ): Promise<AnonymisationCounts> {
   if (!uid || typeof uid !== "string") return freshCounts();
   const counts = freshCounts();
+  // Keep every UNTOUCHED resume entry: a scope that could not run (deadline,
+  // missing cursor doc) must not silently DROP the pointer on the ledger write.
+  counts.scanCursors = { ...(options.resumeCursors ?? {}) };
   const now = options.now ?? (() => Date.now());
   const budgetMs = options.budgetMs ?? 45_000;
   const pageSize = Math.max(1, Math.min(500, options.pageSize ?? 200));
@@ -1171,6 +1245,7 @@ export async function anonymiseDeletedUserPii(
     }
   };
 
+  const scanQueriesPerScope = new Map<ErasureScope, number>();
   const scan = (
     scope: ErasureScope,
     build: () => any,
@@ -1186,7 +1261,31 @@ export async function anonymiseDeletedUserPii(
       }
       budget = shared;
     }
-    return scanCollection({ scope, build, onDoc, seen, pageSize, maxPages, now, deadline, counts, pageBudget: budget });
+    // A stable per-scope query index (`scope:qN`) identifies the cursor across
+    // runs. Within one code version the scan order is fixed; the key names no
+    // field VALUES and no identity, only positions in this module's code.
+    const index = scanQueriesPerScope.get(scope) ?? 0;
+    scanQueriesPerScope.set(scope, index + 1);
+    const cursorKey = `${scope}:q${index}`;
+    return scanCollection({
+      scope,
+      cursorKey,
+      resumePath: options.resumeCursors?.[cursorKey],
+      onCursor: (path) => {
+        if (!counts.scanCursors) counts.scanCursors = {};
+        if (path) counts.scanCursors[cursorKey] = path;
+        else delete counts.scanCursors[cursorKey];
+      },
+      build,
+      onDoc,
+      seen,
+      pageSize,
+      maxPages,
+      now,
+      deadline,
+      counts,
+      pageBudget: budget,
+    });
   };
 
   /**
@@ -1474,8 +1573,29 @@ export async function anonymiseAndAuditDeletedUser(
   options: AnonymisationOptions = {}
 ): Promise<AnonymisationCounts> {
   let counts = freshCounts();
+  // Resume cursors live on this admin-only ledger. A row already marked
+  // `complete: true` must NOT seed a resume (stale cursors of a proven erasure).
+  let resumeCursors: Record<string, string> = {};
   try {
-    counts = await anonymiseDeletedUserPii(uid, options);
+    const ledgerSnap: any = await db.collection(ANONYMISATION_LEDGER).doc(uid).get();
+    const row = ledgerSnap?.exists && typeof ledgerSnap.data === "function" ? ledgerSnap.data() : null;
+    const stored = row && row.complete !== true ? row.scanCursors : null;
+    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+      for (const [key, value] of Object.entries(stored as Record<string, unknown>)) {
+        if (typeof key === "string" && typeof value === "string" && value.trim() && value.length <= 1500) {
+          resumeCursors[key] = value;
+        }
+      }
+    }
+  } catch {
+    // Unreadable ledger: start from the head rather than guess a cursor.
+    resumeCursors = {};
+  }
+  try {
+    counts = await anonymiseDeletedUserPii(uid, {
+      ...options,
+      resumeCursors: options.resumeCursors ?? resumeCursors,
+    });
   } catch (err: any) {
     counts.failed += 1;
     markScopeIncomplete(counts, "orders", "anonymisation crashed");
@@ -1523,6 +1643,18 @@ export async function anonymiseAndAuditDeletedUser(
               }
             : {}),
           ...counts,
+          // Cleared when every query exhausted (or a proven erasure); written
+          // with the same final ledger write so the next run resumes exactly
+          // where this one stopped.
+          ...(counts.scanCursors && Object.keys(counts.scanCursors).length > 0
+            ? {
+                scanCursors: counts.scanCursors,
+                scanCursorsAt: FieldValue.serverTimestamp(),
+              }
+            : {
+                scanCursors: FieldValue.delete(),
+                scanCursorsAt: FieldValue.delete(),
+              }),
         },
         { merge: true }
       );
