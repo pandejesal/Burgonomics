@@ -2321,14 +2321,28 @@ export async function handleDispatchWebhook(
     return;
   }
   if (outcome.kind === "stale_event") {
-    log(`Out-of-order ${rawEvent} ignored: a newer provider event is already applied`);
+    // A dropped LOCATION update is noise; a dropped STATE-CHANGING event is a
+    // lost fact (a carrier cancel or delivery the order will never record).
+    // The clock rejects it on every redelivery, so nobody would otherwise ever
+    // see it - alert HIGH with a snapshot for the state-changing kinds.
+    const stateChangingStale = new Set([
+      "DRIVER_ALLOCATED",
+      "ARRIVED_AT_PICKUP",
+      "STARTED_DELIVERY",
+      "DELIVERED",
+      "RIDER_CANCELLED",
+    ]).has(event);
+    log(
+      `Out-of-order ${rawEvent} ignored: a newer provider event is already applied` +
+        (stateChangingStale ? " (state-changing event parked for staff review)" : "")
+    );
     await parkDispatchEvent(
       provider,
       parkId,
       { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
-      `${provider} ${rawEvent || "unknown"} arrived after a newer event — no state rewind`,
-      "low",
-      { snapshot: false }
+      `${provider} ${rawEvent || "unknown"} arrived after a newer event - no state rewind`,
+      stateChangingStale ? "high" : "low",
+      { snapshot: stateChangingStale }
     );
     await markParked("stale_provider_event");
     return;
