@@ -1984,8 +1984,6 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, guardPetpoojaReplay, async (
       scope: "petpooja/menu-sync",
       message: "Menu webhook failed",
       code: "MENU_WEBHOOK_FAILED",
-      // Untyped crashes must be opaque 5xx, never a 4xx carrying internals.
-      opaqueWhenUntyped: true,
     });
   }
 });
@@ -2159,8 +2157,6 @@ app.post(
         scope: "petpooja/resolveKot",
         message: "KOT reconciliation failed",
         code: "KOT_RECONCILE_FAILED",
-        // A fallback 409 must not carry an internal TypeError's message.
-        opaqueWhenUntyped: true,
       });
     }
   }
