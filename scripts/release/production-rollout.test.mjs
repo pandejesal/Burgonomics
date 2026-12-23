@@ -359,6 +359,9 @@ test("REGRESSION: OTP_HMAC_SECRET must be 32+ chars and not a placeholder", () =
     /newline|carriage-return/,
   );
   assert.match(otpSecretProblems("OTP", "mock-0123456789abcdef0123456789abcdef")[0], /placeholder/);
+  // PRESENT but whitespace-only is not absent: the raw shell check passes, the
+  // runtime HMAC helper then throws on every OTP.
+  assert.match(otpSecretProblems("OTP", "   ")[0], /whitespace-only/);
 });
 
 test("REGRESSION: the Partner VITE_API_BASE must be the API root, not a sub-path", () => {

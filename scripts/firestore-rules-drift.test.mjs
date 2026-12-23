@@ -22,6 +22,7 @@ import {
   compareRulesCopies,
   digestRules,
   formatReport,
+  isMainEntry,
   normaliseLineEndings,
   rawRulesUrl,
   sha256Hex,
@@ -276,7 +277,9 @@ test("CLI --local-only: an absent checkout exits 0 with an explicit UNVERIFIED w
   const stdout = run.stdout.toString();
   assert.match(stdout, /local-only mode: copies without a sibling checkout were NOT compared/);
   assert.match(stdout, /partner mirror .* UNVERIFIED/);
-  assert.match(stdout, /RESULT: PASS/);
+  // Not "PASS": a skipped mirror was never read, so the run is INCOMPLETE.
+  assert.match(stdout, /RESULT: INCOMPLETE - compared copies match, but 1 mirror\(s\) were NOT checked/);
+  assert.doesNotMatch(stdout, /RESULT: PASS/);
 });
 
 test("CLI: a missing canonical file exits 2 with a fail-closed message", () => {
@@ -285,4 +288,14 @@ test("CLI: a missing canonical file exits 2 with a fail-closed message", () => {
 
   assert.equal(run.status, 2);
   assert.match(run.stderr.toString(), /canonical rules file missing/);
+});
+
+test("clear-text: the entry guard is case-insensitive (Windows file system)", () => {
+  // On a case-insensitive file system `node scripts\FIRESTORE-RULES-DRIFT.MJS`
+  // executes the file; a case-sensitive endsWith guard would print nothing and
+  // exit 0, so the operator believes the drift check ran and passed.
+  assert.equal(isMainEntry("C:/repo/scripts/firestore-rules-drift.mjs"), true);
+  assert.equal(isMainEntry("C:\\repo\\scripts\\FIRESTORE-RULES-DRIFT.MJS"), true);
+  assert.equal(isMainEntry("/repo/scripts/other.mjs"), false);
+  assert.equal(isMainEntry(undefined), false);
 });

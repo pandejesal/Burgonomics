@@ -374,6 +374,12 @@ test("a firestore-scope deploy proves the composite shapes AFTER the manifest sh
   assert.match(post, /verify-firestore-indexes\.mjs --project burgonomics-prod/, "the check must run the real preflight");
   assert.match(post, /for attempt in 1 2 3 4 5 6 7 8 9 10; do/, "a freshly built index needs a bounded retry loop");
   assert.match(post, /sleep 60/, "the retry loop must wait between attempts");
+  // Exit 2 = the probe could not RUN (credentials/permissions/network). It
+  // must fail immediately with that diagnosis instead of a 10-minute wait
+  // that ends with "indexes are not READY".
+  assert.match(post, /code=\$\?/, "the post-deploy check must capture the exit code");
+  assert.match(post, /if \[ "\$code" -eq 2 \]/, "exit 2 must be separated from a missing index");
+  assert.match(post, /could not run \(exit 2/, "exit 2 must say the probe could not run");
 });
 
 test("the firestore-only deploy path never needs a Razorpay key", () => {

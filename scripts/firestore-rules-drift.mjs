@@ -169,7 +169,17 @@ export function formatReport(result) {
   for (const warning of result.warnings) lines.push(`WARNING: ${warning}`);
   for (const problem of result.problems) lines.push(`PROBLEM: ${problem}`);
   if (result.ok) {
-    lines.push("RESULT: PASS — every compared copy of firestore.rules matches");
+    // A skipped mirror is UNVERIFIED, not a pass. The local-only mode runs
+    // without sibling checkouts, and "PASS" there told a developer the drift
+    // guard had checked copies it never read.
+    const skipped = result.entries.filter((entry) => entry.status === "skipped").length;
+    if (skipped > 0) {
+      lines.push(
+        `RESULT: INCOMPLETE - compared copies match, but ${skipped} mirror(s) were NOT checked`
+      );
+    } else {
+      lines.push("RESULT: PASS - every compared copy of firestore.rules matches");
+    }
   } else {
     lines.push("RESULT: FAIL — firestore.rules copies diverged or could not be read");
     for (const entry of result.entries) {
@@ -311,7 +321,12 @@ export async function main(argv = process.argv, io = { stdout: process.stdout, s
   }
 }
 
-if (process.argv[1]?.endsWith("firestore-rules-drift.mjs")) {
+/** True when argv[1] names this script, regardless of symlink/case spelling. */
+export function isMainEntry(argv1) {
+  return typeof argv1 === "string" && argv1.toLowerCase().endsWith("firestore-rules-drift.mjs");
+}
+
+if (isMainEntry(process.argv[1])) {
   main().then((exitCode) => {
     process.exitCode = exitCode;
   });

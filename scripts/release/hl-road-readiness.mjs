@@ -1807,7 +1807,16 @@ async function main() {
     // One counter for the summary and the exit code: a live read error is an
     // extra blocker that has no check object of its own.
     const blockers = blockChecks + (liveError ? 1 : 0);
-    console.log(`\nSummary: ${all.length - blockChecks - warnings} passed, ${warnings} warning(s), ${blockers} blocker(s) - ${blockers === 0 ? "READY" : "NOT READY"}`);
+    // A run without --live proves the LOCAL profile only. Printing bare
+    // "READY" there let a grep/exit-code check treat it as launch readiness
+    // while the whole live half never ran.
+    const verdict =
+      blockers === 0
+        ? live
+          ? "READY"
+          : "LOCAL PROFILE PASS (live checks skipped - NOT launch readiness)"
+        : "NOT READY";
+    console.log(`\nSummary: ${all.length - blockChecks - warnings} passed, ${warnings} warning(s), ${blockers} blocker(s) - ${verdict}`);
   }
 
   const blockers = local.blockers + (firestore?.blockers || 0) + (deployedFunction?.blockers || 0) + (endpoints?.blockers || 0) + (liveError ? 1 : 0);

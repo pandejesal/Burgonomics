@@ -245,7 +245,14 @@ export function otpSecretProblems(label, value) {
     return [`${label} must not contain newline or carriage-return characters`];
   }
   const secret = raw.trim();
-  if (!secret) return [];
+  // Absent ("") is gated by the caller; a PRESENT value that is only
+  // whitespace is not absent: the shell -z check passes, the runtime HMAC
+  // helper then throws on every OTP.
+  if (!secret) {
+    return raw.length > 0
+      ? [`${label} is whitespace-only; provide a real secret or leave it unset`]
+      : [];
+  }
   const problems = [];
   if (secret.length < OTP_HMAC_MIN_LENGTH) {
     problems.push(

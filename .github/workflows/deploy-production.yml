@@ -629,10 +629,18 @@ jobs:
             if node scripts/verify-firestore-indexes.mjs --project burgonomics-prod; then
               echo "composite indexes verified after the firestore deploy"
               exit 0
+            else
+              code=$?
+            fi
+            # Exit 2 means the CHECK COULD NOT RUN (ADC/permissions/network),
+            # not "an index is building". Retrying it for 10 minutes and then
+            # blaming the indexes sends the operator to the wrong fix.
+            if [ "$code" -eq 2 ]; then
+              echo "::error::composite-index preflight could not run (exit 2: credentials/permissions/network) - fix the probe, then re-run"
+              exit 2
             fi
             echo "::warning::required composite index shapes are not all ready (attempt ${attempt}/10) - waiting 60s"
             sleep 60
           done
           echo "::error::composite indexes are not READY 10 minutes after the firestore deploy"
           exit 1
-          echo "rules-scope deploy recorded; /api/health is deliberately not probed"
