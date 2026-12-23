@@ -981,30 +981,44 @@ function eventDocId(
  * (fail-closed).
  */
 export function eventTimestampMs(payload: any): number | null {
-  const raw =
-    payload?.timestamp ??
-    payload?.event_time ??
-    payload?.created_at ??
-    payload?.updated_at ??
-    payload?.occurred_at ??
+  // Candidate order matters: cancellation/terminal fields come BEFORE the
+  // lifecycle clocks. A CANCELLED shadowfax payload commonly carries
+  // `allot_time` too, and dating the cancel by the older allotment made the
+  // event look stale - it was parked `stale_event` forever and the
+  // cancellation was never contained.
+  const candidates = [
+    payload?.timestamp,
+    payload?.event_time,
+    payload?.created_at,
+    payload?.updated_at,
+    payload?.occurred_at,
     // Borzo callbacks: `event_datetime` (both order + delivery envelopes).
-    payload?.event_datetime ??
-    payload?.delivery?.status_datetime ??
-    payload?.order?.status_datetime ??
-    // Shadowfax per-status time fields (whichever the payload carries).
-    payload?.allot_time ??
-    payload?.arrival_time ??
-    payload?.dispatch_time ??
-    payload?.customer_doorstep_arrival_time ??
-    payload?.delivery_time ??
-    payload?.return_time ??
-    payload?.rts_time ??
-    // Shadowfax CANCELLED callbacks carry ONLY `cancel_time`; without this the
-    // event was parked as "missing_timestamp" and the cancellation was never
-    // contained (the order stayed dispatched until the 15-minute poller).
-    payload?.cancel_time ??
-    payload?.cancelled_at ??
-    payload?.time;
+    payload?.event_datetime,
+    payload?.delivery?.status_datetime,
+    payload?.order?.status_datetime,
+    // Shadowfax CANCELLED calls carry `cancel_time`; the first PRESENT value
+    // used to be returned even when it was unparseable, masking a valid later
+    // field. Every candidate is tried until one PARSES.
+    payload?.cancel_time,
+    payload?.cancelled_at,
+    payload?.return_time,
+    payload?.rts_time,
+    payload?.delivery_time,
+    payload?.customer_doorstep_arrival_time,
+    payload?.arrival_time,
+    payload?.dispatch_time,
+    payload?.allot_time,
+    payload?.time,
+  ];
+  for (const raw of candidates) {
+    const parsed = parseEventTimestampValue(raw);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+/** Parses ONE vendor timestamp candidate; null when absent/unparseable. */
+function parseEventTimestampValue(raw: any): number | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return raw < 1e12 ? raw * 1000 : raw;

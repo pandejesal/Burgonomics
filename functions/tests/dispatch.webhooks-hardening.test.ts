@@ -664,6 +664,24 @@ describe("vendor event timestamps: naive IST is not read as server-local", () =>
     expect(eventTimestampMs({ event_datetime: {} })).toBeNull();
   });
 
+  it("prefers the event's own clock and skips unparseable candidates", () => {
+    // A CANCELLED snapshot carrying an older allot_time must be dated by
+    // cancel_time; dating it by the allotment parked it `stale_event` forever.
+    expect(
+      eventTimestampMs({
+        allot_time: "2026-10-29T15:00:00+05:30",
+        cancel_time: "2026-10-29T16:00:00+05:30",
+      })
+    ).toBe(Date.parse("2026-10-29T16:00:00+05:30"));
+    // A malformed high-priority candidate must not mask a valid later field.
+    expect(
+      eventTimestampMs({
+        timestamp: { bogus: true },
+        event_datetime: "2026-10-29T16:48:57+05:30",
+      })
+    ).toBe(Date.parse("2026-10-29T16:48:57+05:30"));
+  });
+
   it("a fresh naive-IST Borzo callback is applied, not parked by the future-skew guard", async () => {
     seedOrder("ord_naive_ts", {
       deliveryStatus: "dispatched",
