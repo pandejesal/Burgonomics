@@ -155,6 +155,16 @@ export const CANCELLED_STATUS_CODES: ReadonlySet<string> = Object.freeze(
   new Set<string>(["CANCELLED", "CANCELED"])
 );
 
+/**
+ * Codes a cash/walk-in order can carry BEFORE a staff member accepts it. The
+ * literal PLACED was the only one recognised for the KOT queue stamp and the
+ * accept transition, so a legacy PENDING/ORDER_PLACED cash order was accepted
+ * with the kitchen blind.
+ */
+export const PRE_ACCEPTANCE_STATUS_CODES: ReadonlySet<string> = Object.freeze(
+  new Set<string>(["PLACED", "ORDER_PLACED", "PENDING"])
+);
+
 export function isCancelledOrderStatusCode(code: unknown): boolean {
   return CANCELLED_STATUS_CODES.has(String(code ?? "").trim().toUpperCase());
 }
@@ -542,8 +552,12 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // inline trigger push still dedupes on its claim/acceptance markers, so
     // stamping here can never print a second ticket. A walk-in therefore
     // queues ONLY at staff acceptance — never at creation.
+    // PRE-ACCEPTANCE family, not the literal PLACED: `customerCancel` and the
+    // unpaid-order expiry both treat PENDING/ORDER_PLACED as the same pre-
+    // acceptance state, and a legacy cash order stored that way was accepted
+    // with the kitchen blind (no queue stamp, no retry row).
     if (
-      currentCode === "PLACED" &&
+      PRE_ACCEPTANCE_STATUS_CODES.has(currentCode) &&
       canonical !== "pending" &&
       canonical !== "cancelled" &&
       finalMeta.terminal !== true &&

@@ -184,6 +184,19 @@ describe("planCancelRefundObligation (pure gate)", () => {
     expect(plan.paymentId).toBe("pay_live_1");
   });
 
+  it("queues the remaining captured amount for a legacy CANCELED cancellation", () => {
+    // The US spelling is the SAME cancelled state everywhere else (the trigger's
+    // isCancelled, lateCaptureRefund, CANCELLED_STATUS_CODES). Matching only
+    // CANCELLED here left captured money attached to a cancelled order with no
+    // refund row at all - only the late-capture lane could ever see it.
+    const plan = planCancelRefundObligation(
+      cancelled({ status: { code: "CANCELED", terminal: true } }),
+    );
+    expect(plan.eligible).toBe(true);
+    expect(plan.amountPaise).toBe(45000);
+    expect(plan.paymentId).toBe("pay_live_1");
+  });
+
   it("uses only the server capture truth: payment.method alone never authorizes", () => {
     const plan = planCancelRefundObligation(
       cancelled({ paymentChannel: undefined, payment: { method: "razorpay", status: "completed" } })

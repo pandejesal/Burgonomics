@@ -59,6 +59,14 @@ function getCallbackUrl(): string {
  */
 const DUMMY_PHONES = new Set(["1234567890", "9876543210", "0000000000", "1111111111"]);
 
+/**
+ * Codes a cash/walk-in order can carry BEFORE a staff member accepts it - the
+ * same pre-acceptance family `customerCancel`/`expireUnpaidOrders` use. Matching
+ * only the literal PLACED let a legacy PENDING/ORDER_PLACED cash order be
+ * accepted with no KOT queued and no retry row.
+ */
+const PRE_ACCEPTANCE_STATUS_CODES = new Set<string>(["PLACED", "ORDER_PLACED", "PENDING"]);
+
 /** Petpooja's save_order payload prices are strings with 2 decimals. */
 const money = (n: number): string => (Number.isFinite(n) ? Number(n).toFixed(2) : "0.00");
 
@@ -2665,11 +2673,15 @@ async function repairStrandedAcceptance(
  * CANCELLED) does nothing.
  */
 export function isCashKotAcceptTransition(before: any, after: any): boolean {
-  if (statusCodeOf(before) !== "PLACED") return false;
+  // PRE-ACCEPTANCE family, not the literal PLACED: a legacy cash order stored
+  // at PENDING/ORDER_PLACED is the same unaccepted state everywhere else
+  // (`customerCancel`, `expireUnpaidOrders`), so accepting it must still queue
+  // the KOT - otherwise the kitchen never sees the order.
+  if (!PRE_ACCEPTANCE_STATUS_CODES.has(statusCodeOf(before))) return false;
   const afterCode = statusCodeOf(after);
   // A non-departure (PLACED → PLACED, e.g. a totals/notes update) is not an
   // acceptance.
-  if (!afterCode || afterCode === "PLACED") return false;
+  if (!afterCode || PRE_ACCEPTANCE_STATUS_CODES.has(afterCode)) return false;
   if (isCancelledOrTerminal(after)) return false;
   return isCashOrPayAtStoreOrder(after) || isPaidCounterUpiWalkIn(after);
 }

@@ -171,10 +171,21 @@ export interface MintedDeliveryOtp {
   readonly deliveryOtpVersion: 2;
 }
 
-/** Preserve mint eligibility for paid legacy delivery docs without orderType. */
+/**
+ * Preserve mint eligibility for paid legacy delivery docs without orderType -
+ * but honour the RESOLVED fulfilment. The state machine treats
+ * `fulfillmentType || orderType || fulfillment` as the fulfilment, so a
+ * dine-in/takeaway document that only carries `fulfillmentType` used to be
+ * "delivery-eligible" and got a hand-over verifier minted onto it.
+ */
 export function isDeliveryOtpEligible(order: OrderRecord): boolean {
-  const orderType = typeof order.orderType === "string" ? order.orderType.trim() : order.orderType;
-  return orderType === "delivery" || !orderType;
+  const orderTypeRaw = (order as unknown as { orderType?: unknown }).orderType;
+  const orderType = typeof orderTypeRaw === "string" ? orderTypeRaw.trim().toLowerCase() : "";
+  if (orderType) return orderType === "delivery";
+  const fulfilmentRaw = (order as unknown as { fulfillmentType?: unknown }).fulfillmentType;
+  const fulfilment = typeof fulfilmentRaw === "string" ? fulfilmentRaw.trim().toLowerCase() : "";
+  if (fulfilment) return fulfilment === "delivery";
+  return true; // legacy doc with no fulfilment marker at all
 }
 
 export function hasDeliveryOtpHash(order: OrderRecord): boolean {

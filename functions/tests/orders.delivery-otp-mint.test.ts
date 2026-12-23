@@ -7,12 +7,26 @@ import {
   computeDeliveryOtpHash,
   DeliveryOtpError,
   deriveDeliveryOtp,
+  isDeliveryOtpEligible,
   mintDeliveryOtp,
 } from "../src/modules/orders/deliveryOtp";
 
 describe("version 2 delivery mint", () => {
   beforeEach(() => vi.stubEnv("OTP_HMAC_SECRET", "hermetic_delivery_mint_secret"));
   afterEach(() => vi.unstubAllEnvs());
+
+  it("mint eligibility honours the RESOLVED fulfilment, not only orderType", () => {
+    // The state machine resolves fulfilment as fulfillmentType || orderType ||
+    // fulfillment. A dine-in/takeaway doc that only carries fulfillmentType used
+    // to count as delivery-eligible and got a hand-over verifier minted onto it.
+    expect(isDeliveryOtpEligible({ orderType: "delivery" } as any)).toBe(true);
+    expect(isDeliveryOtpEligible({ orderType: "dinein" } as any)).toBe(false);
+    expect(isDeliveryOtpEligible({ fulfillmentType: "dinein" } as any)).toBe(false);
+    expect(isDeliveryOtpEligible({ fulfillmentType: "takeaway" } as any)).toBe(false);
+    expect(isDeliveryOtpEligible({ fulfillmentType: "delivery" } as any)).toBe(true);
+    // Legacy document with no fulfilment marker at all keeps mint eligibility.
+    expect(isDeliveryOtpEligible({} as any)).toBe(true);
+  });
 
   it("derives stable genuine four digits from the canonical ID, domain separated from the verifier", () => {
     const digest = createHmac("sha256", "hermetic_delivery_mint_secret")

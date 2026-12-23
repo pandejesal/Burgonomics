@@ -128,6 +128,16 @@ function statusCodeOf(order: any): string {
   return String(raw || "").toUpperCase();
 }
 
+/**
+ * The legacy US spelling is the SAME cancelled state everywhere else in the
+ * backend (`CANCELLED_STATUS_CODES`, the notification trigger's `isCancelled`,
+ * `isCancelledOrderStatusCode`). Matching only `CANCELLED` here left a captured
+ * payment attached to a cancelled legacy order with no refund row at all.
+ */
+function isCancelledStatusCode(code: string): boolean {
+  return code === "CANCELLED" || code === "CANCELED";
+}
+
 function num(value: any): number {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
@@ -285,7 +295,7 @@ export function planCancelRefundObligation(
   order: any,
   captureProof?: ServerCaptureProof | null
 ): CancelRefundPlan {
-  if (statusCodeOf(order) !== "CANCELLED") {
+  if (!isCancelledStatusCode(statusCodeOf(order))) {
     return { eligible: false, reason: "not_cancelled" };
   }
   // A server-proven capture is proof of MONEY, independent of whether its
@@ -415,7 +425,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
 
   // Cheap pre-check on the event payload: never open a transaction for an
   // unrelated transition (this also runs as the retry hook on every update).
-  if (statusCodeOf(after) !== "CANCELLED") {
+  if (!isCancelledStatusCode(statusCodeOf(after))) {
     return { created: false, reason: "not_cancelled" };
   }
   // A later capture carries its own order-update event. An unverified/cash
