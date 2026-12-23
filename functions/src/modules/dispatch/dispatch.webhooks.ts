@@ -1049,6 +1049,11 @@ async function parkDispatchEvent(
   // operator alert (normal delivery flow, not an error — finding 16).
   options: { snapshot?: boolean } = {}
 ): Promise<void> {
+  // A failed durable park is RETRYABLE, never a silent 200: without the row the
+  // event is lost (no review trail, no dedup state) and the provider has been
+  // told it was handled. The snapshot below stays best-effort - once the row
+  // exists, an alert failure must not make the provider re-send the event.
+  let alreadyParked = false;
   try {
     // A redelivery of an already-parked event re-parks it — that re-attempt is
     // the point of finding 3 — but it must NOT re-alert. The operator already
@@ -1059,7 +1064,7 @@ async function parkDispatchEvent(
       .doc(parkId)
       .get()
       .catch(() => null);
-    const alreadyParked = preState?.data?.()?.status === "parked";
+    alreadyParked = preState?.data?.()?.status === "parked";
 
     await db
       .collection("unmatched_dispatch_events")
@@ -1073,6 +1078,17 @@ async function parkDispatchEvent(
         },
         { merge: true }
       );
+  } catch (err: any) {
+    console.warn(`[Dispatch Webhook/${provider}] failed to park event:`, err?.message || err);
+    const retryErr: any = new Error(
+      `Could not durably park ${provider} webhook event; retry the delivery`
+    );
+    retryErr.statusCode = 503;
+    retryErr.code = "DISPATCH_PARK_WRITE_FAILED";
+    throw retryErr;
+  }
+
+  try {
     if (options.snapshot !== false && !alreadyParked) {
       await captureErrorSnapshot({
         source: "dispatch",
@@ -1082,7 +1098,7 @@ async function parkDispatchEvent(
       });
     }
   } catch (err: any) {
-    console.warn(`[Dispatch Webhook/${provider}] failed to park event:`, err?.message || err);
+    console.warn(`[Dispatch Webhook/${provider}] park snapshot failed:`, err?.message || err);
   }
 }
 

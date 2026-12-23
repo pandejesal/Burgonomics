@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
 
-const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
+const { mockDb, savedDocs, defaultOrder, control } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
+  const control = { failUnmatchedSet: false };
   const defaultOrder = () => ({
     branchId: "branch_ahmedabad_1",
     branchName: "Burgonomics CG Road",
@@ -44,7 +45,12 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
     collection: (colName: string) => ({
       doc: (docId: string) => ({
         id: docId,
-        set: vi.fn(async (data: any) => mergeSet(colName, docId, data)),
+        set: vi.fn(async (data: any) => {
+          if (colName === "unmatched_dispatch_events" && control.failUnmatchedSet) {
+            throw new Error("unmatched_dispatch_events write refused");
+          }
+          return mergeSet(colName, docId, data);
+        }),
         get: vi.fn(async () => readDoc(colName, docId)),
       }),
       where: (field: string, op: string, val: any) => ({
@@ -60,7 +66,7 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
       })
     ),
   };
-  return { mockDb, savedDocs, defaultOrder };
+  return { mockDb, savedDocs, defaultOrder, control };
 });
 
 vi.mock("firebase-admin", () => {
@@ -198,6 +204,7 @@ beforeEach(() => {
   config.dispatch.quoteTimeoutMs = 6000;
 
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
+  control.failUnmatchedSet = false;
   // Canonical branch record: the pickup contact is resolved ONLY from
   // `branches/{branchId}` (client-writable `order.store` is not an authority).
   savedDocs["branches/branch_ahmedabad_1"] = {
@@ -1274,6 +1281,27 @@ describe("dispatch webhooks (DR10)", () => {
       reason: "unknown_event",
       status: "needs_review",
     });
+  });
+
+  it("answers a RETRYABLE error when the durable park write fails (never a silent 200)", async () => {
+    seedOrder("ord_park_fail", { deliveryStatus: "in_transit" });
+    control.failUnmatchedSet = true;
+    const payload = {
+      event: "RIDER_CANCELLED",
+      order_id: "BZ-DEL-1",
+      reason: "Rider too busy",
+      timestamp: Date.now() - 20 * 60 * 1000,
+    };
+    const raw = JSON.stringify(payload);
+
+    await expect(handleDispatchWebhook("borzo", raw, borzoSig(raw), payload)).rejects.toMatchObject({
+      statusCode: 503,
+      code: "DISPATCH_PARK_WRITE_FAILED",
+    });
+    // No park row was written, so the provider MUST be told to retry - a 200
+    // here would end its retries with the event applied nowhere.
+    control.failUnmatchedSet = false;
+    expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(0);
   });
 
   it("parks stale non-terminal events (>15min old) instead of rewinding newer order state", async () => {
