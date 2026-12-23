@@ -340,6 +340,73 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     expect(savedDocs["orders/order_b2s1_1"].status).toBeUndefined();
   });
 
+  it("a capture that confirmed the order before the parked-marker write is never overwritten", async () => {
+    // The gateway fetch can see `authorized` while a payment.captured webhook
+    // confirms the order in between. Writing awaiting_capture on top of that
+    // left a CONFIRMED, paid order permanently contradictory.
+    seedPricedOrder();
+    savedDocs["orders/order_b2s1_1"] = {
+      ...savedDocs["orders/order_b2s1_1"],
+      status: { code: "CONFIRMED", label: "Confirmed", terminal: false, kind: "in_progress" },
+      paymentStatus: "completed",
+    };
+    __setPaymentsFetchForTests(async () => ({
+      id: "pay_live_race",
+      order_id: "order_rzp_1",
+      amount: 10000,
+      currency: "INR",
+      status: "authorized",
+    }));
+    const err: any = await verifyPayment({
+      orderId: "order_b2s1_1",
+      razorpayOrderId: "order_rzp_1",
+      razorpayPaymentId: "pay_live_race",
+      razorpaySignature: liveSig("order_rzp_1", "pay_live_race"),
+    }).then(
+      () => null,
+      (e) => e
+    );
+    expect(err?.code).toBe("PAYMENT_NOT_CAPTURED");
+    expect(savedDocs["orders/order_b2s1_1"].paymentStatus).toBe("completed");
+    expect(savedDocs["orders/order_b2s1_1"].awaitingCapturePaymentId).toBeUndefined();
+    expect(savedDocs["orders/order_b2s1_1"].awaitingCaptureSince).toBeUndefined();
+  });
+
+  it("repairs a stale awaiting_capture marker on an already-confirmed order", async () => {
+    // A losing verify wrote awaiting_capture; the webhook then confirmed the
+    // order. Its redelivery is suppressed, and every later verify took the
+    // replay branch, so nothing restored the paid markers - the sweep paged
+    // "gateway reports captured" forever.
+    seedPricedOrder();
+    savedDocs["orders/order_b2s1_1"] = {
+      ...savedDocs["orders/order_b2s1_1"],
+      status: { code: "CONFIRMED", label: "Confirmed", terminal: false, kind: "in_progress" },
+      paymentStatus: "awaiting_capture",
+      "payment.status": "awaiting_capture",
+      awaitingCapturePaymentId: "pay_live_repair",
+      awaitingCaptureSince: 123,
+    };
+    __setPaymentsFetchForTests(async () => ({
+      id: "pay_live_repair",
+      order_id: "order_rzp_1",
+      amount: 10000,
+      currency: "INR",
+      status: "captured",
+    }));
+    const res = await verifyPayment({
+      orderId: "order_b2s1_1",
+      razorpayOrderId: "order_rzp_1",
+      razorpayPaymentId: "pay_live_repair",
+      razorpaySignature: liveSig("order_rzp_1", "pay_live_repair"),
+    });
+    expect(res.success).toBe(true);
+    expect(savedDocs["orders/order_b2s1_1"].paymentStatus).toBe("completed");
+    expect(savedDocs["orders/order_b2s1_1"]["payment.status"]).toBe("completed");
+    // The mock stores the delete sentinel rather than removing keys.
+    expect(savedDocs["orders/order_b2s1_1"].awaitingCapturePaymentId).toBe("MOCK_DELETE");
+    expect(savedDocs["orders/order_b2s1_1"].awaitingCaptureSince).toBe("MOCK_DELETE");
+  });
+
   it("rejects a payment bound to a different gateway order", async () => {
     seedPricedOrder();
     __setPaymentsFetchForTests(async () => ({

@@ -3318,6 +3318,41 @@ export async function probeGatewayRefund(
 }
 
 /**
+ * Does the FRESHLY-read order already prove a capture?
+ *
+ * A `payment.captured` webhook can confirm the order between this verify's
+ * gateway fetch (which saw `authorized`) and the parked-marker write below.
+ * Overwriting that proven capture with `awaiting_capture` left a CONFIRMED,
+ * paid order permanently contradictory: a later verify takes the
+ * `alreadyCompleted` branch (which never restored the status), the webhook
+ * redelivery is suppressed as `suppressed_later_state`, and the awaiting
+ * sweep only escalates the contradiction every six hours.
+ */
+function orderProvesCaptureFresh(data: Record<string, any> | undefined): boolean {
+  if (!data) return false;
+  const paymentStatus = String(data.paymentStatus ?? "").trim().toLowerCase();
+  const nestedStatus = String(data.payment?.status ?? "").trim().toLowerCase();
+  const lifecycle = String(
+    (typeof data.status === "string" ? data.status : data.status?.code) ?? ""
+  )
+    .trim()
+    .toUpperCase();
+  if (["captured", "paid", "completed"].includes(paymentStatus)) return true;
+  if (["captured", "paid"].includes(nestedStatus)) return true;
+  // An admitted online order can only be CONFIRMED after a proven capture.
+  return [
+    "CONFIRMED",
+    "PREPARING",
+    "READY",
+    "READY_TO_SERVE",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+    "COMPLETED",
+    "PICKED_UP",
+  ].includes(lifecycle);
+}
+
+/**
  * Fetches the live Razorpay payment and binds it to the server-priced order.
  * Fail-closed: order binding, paise amount, captured status, and currency must
  * ALL match. Any mismatch writes a payment_discrepancies doc for ops review
@@ -3461,25 +3496,59 @@ async function assertLivePaymentMatchesOrder(args: {
     // The nested `payment` map is carried through so a shallow-merge harness
     // (and real Firestore's recursive merge) land the same document: dropping
     // `payment.method` here would hide the order from the expiry predicates.
-    await orderRef.set(
-      {
-        paymentStatus: "awaiting_capture",
-        "payment.status": "awaiting_capture",
-        payment: {
-          ...(args.orderData?.payment &&
-          typeof args.orderData.payment === "object" &&
-          !Array.isArray(args.orderData.payment)
-            ? args.orderData.payment
-            : {}),
-          status: "awaiting_capture",
-          awaitingCapturePaymentId: razorpayPaymentId,
-        },
+    //
+    // MONOTONIC: the marker is written inside a transaction that re-reads the
+    // order first. A capture that landed between the gateway fetch above and
+    // this write must never be overwritten with `awaiting_capture` (that state
+    // was sticky and paged ops forever); in that case the write is skipped.
+    const awaitingMarkerPatch = {
+      paymentStatus: "awaiting_capture",
+      "payment.status": "awaiting_capture",
+      payment: {
+        ...(args.orderData?.payment &&
+        typeof args.orderData.payment === "object" &&
+        !Array.isArray(args.orderData.payment)
+          ? args.orderData.payment
+          : {}),
+        status: "awaiting_capture",
         awaitingCapturePaymentId: razorpayPaymentId,
-        awaitingCaptureSince: Date.now(),
-        updatedAt: FieldValue.serverTimestamp(),
       },
-      { merge: true }
-    );
+      awaitingCapturePaymentId: razorpayPaymentId,
+      awaitingCaptureSince: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    try {
+      await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh =
+          snap && snap.exists !== false && typeof snap.data === "function"
+            ? snap.data()
+            : undefined;
+        if (orderProvesCaptureFresh(fresh)) {
+          console.log(
+            `[Payments] verify saw an uncaptured gateway payment for ${orderId}, but the order already proves capture - parked marker NOT written`
+          );
+          return;
+        }
+        tx.set(orderRef, awaitingMarkerPatch, { merge: true });
+      });
+    } catch (err: any) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Awaiting-capture marker could not be written for order ${orderId} - client must retry verify`,
+        orderId,
+        razorpayPaymentId,
+        errorStack: err?.stack,
+      });
+      const unknown: any = new Error(
+        "Payment status is temporarily unavailable - please retry verification (you will not be charged twice)."
+      );
+      unknown.statusCode = 503;
+      unknown.code = "PAYMENT_STATUS_UNKNOWN";
+      unknown.retryAfterMs = 2000;
+      throw unknown;
+    }
     await parkDiscrepancy("PAYMENT_NOT_CAPTURED", {});
     const err: any = new Error(
       "Your payment has not been captured yet — verification refused and nothing was charged beyond authorization. Please retry; contact support if the hold does not release."
@@ -3798,6 +3867,32 @@ async function finishVerifiedPayment(args: {
         },
         { merge: true }
       );
+    }
+
+    // Repair a stale parked marker left by a losing verify race: the order is
+    // PROVEN captured here, but still carries `awaiting_capture` fields written
+    // by a verify whose gateway fetch predated the capture. Nothing else
+    // repaired it (a later verify took this same replay branch and the webhook
+    // redelivery is suppressed as `suppressed_later_state`).
+    const staleAwaitingMarker =
+      fresh?.paymentStatus === "awaiting_capture" ||
+      fresh?.["payment.status"] === "awaiting_capture" ||
+      fresh?.payment?.status === "awaiting_capture" ||
+      fresh?.awaitingCapturePaymentId != null ||
+      fresh?.awaitingCaptureSince != null;
+    const awaitingRepairFields: Record<string, any> =
+      alreadyCompleted && staleAwaitingMarker && !terminalCanceledOrRefunded
+        ? {
+            paymentStatus: "completed",
+            "payment.status": "completed",
+            awaitingCapturePaymentId: FieldValue.delete(),
+            awaitingCaptureSince: FieldValue.delete(),
+            "payment.awaitingCapturePaymentId": FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          }
+        : {};
+    if (Object.keys(awaitingRepairFields).length > 0) {
+      tx.set(orderRef, awaitingRepairFields, { merge: true });
     }
 
     return {
