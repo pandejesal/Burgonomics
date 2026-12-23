@@ -697,6 +697,34 @@ describe("release-expired gateway slot keeps the binding in lockstep", () => {
     ).resolves.toBeTruthy();
   });
 
+  it("refuses to re-commit a slot returned by the COMMITTED-refund path", async () => {
+    // `releaseCommittedCouponAfterRefund` writes `refunded_sale_returned`. The
+    // terminal-release guard used to recognise only `capture_refunded_terminal`,
+    // so this returned slot could be re-committed by a late capture and fund a
+    // second sale.
+    seedCoupon("SAVE50", { totalCap: 5 });
+    await reserveOpen("ord_committed_return", "uid_a");
+    seedBinding("ord_committed_return", 1);
+    expect(
+      await releaseExpiredGatewaySlot({
+        orderId: "ord_committed_return",
+        gatewayOrderId: GATEWAY,
+        slotId: "ord_committed_return",
+        version: 1,
+        nowMs: NOW + 1_000,
+        releaseReason: "refunded_sale_returned",
+      })
+    ).toBe("released");
+
+    expect(await commitCouponRedemption("ord_committed_return", GATEWAY, NOW + 2_000)).toBe("flagged");
+    expect(store.get("coupon_redemptions/ord_committed_return").status).toBe("released");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    expect(store.get("coupon_conflicts/ord_committed_return")).toMatchObject({
+      reason: "commit_after_terminal_refund",
+      state: "review",
+    });
+  });
+
   it("a terminal-refund settlement of an UNBOUND slot also refuses a later commit", async () => {
     seedCoupon("SAVE50", { totalCap: 5 });
     await reserve("ord_unbound", "uid_a");

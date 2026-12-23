@@ -118,6 +118,12 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
+const couponSettle = vi.hoisted(() => ({ settleCouponOnTerminalRefund: vi.fn(async () => "released") }));
+vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/modules/coupons/couponAuthority")>()),
+  settleCouponOnTerminalRefund: couponSettle.settleCouponOnTerminalRefund,
+}));
+
 import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
 import { autoRefund } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
@@ -555,5 +561,67 @@ describe("partial refund state (webhook + claim guard)", () => {
     expect(res.status).toBe("processed");
     expect(savedDocs["orders/ord_pr_unknown_fullonly"].refundStatus).toBe("refunded");
     expect(savedDocs["orders/ord_pr_unknown_fullonly"].payment.refundStatus).toBe("refunded");
+  });
+});
+
+/**
+ * The ORDINARY refund lane must return a COMMITTED coupon on a FULL refund.
+ * Previously only the capture-compensation lanes did, so a paid order with a
+ * committed coupon, cancelled and fully refunded through the refunds queue,
+ * kept the coupon burned (cap + per-customer quota) with no automatic repair.
+ */
+describe("refund.processed coupon settlement wiring", () => {
+  let prevPg = false;
+  let prevPp = false;
+  beforeEach(() => {
+    couponSettle.settleCouponOnTerminalRefund.mockClear();
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    prevPg = config.mock.paymentGateway;
+    prevPp = config.mock.petpoojaPos;
+    config.mock.paymentGateway = true;
+    config.mock.petpoojaPos = true;
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevPg;
+    config.mock.petpoojaPos = prevPp;
+  });
+
+  it("settles the coupon ONLY when the refund reaches the KNOWN capture", async () => {
+    savedDocs["orders/order_cp_full"] = {
+      id: "order_cp_full",
+      paymentStatus: "completed",
+      couponIntentId: "pi_cp_full",
+      payment: { razorpayPaymentId: "pay_cp_full", status: "completed", capturedAmountPaise: 30000 },
+    };
+
+    // Partial (₹50 of ₹300): the sale has not fully unwound, so the coupon stays.
+    let call = mockReqRes(refundPayload("evt_cp_1", "rfnd_cp_1", "pay_cp_full", 5000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(couponSettle.settleCouponOnTerminalRefund).not.toHaveBeenCalled();
+
+    // To the capture boundary: the committed coupon must be returned.
+    call = mockReqRes(refundPayload("evt_cp_2", "rfnd_cp_2", "pay_cp_full", 25000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(couponSettle.settleCouponOnTerminalRefund).toHaveBeenCalledTimes(1);
+    expect(couponSettle.settleCouponOnTerminalRefund).toHaveBeenCalledWith(
+      "order_cp_full",
+      "pi_cp_full",
+      expect.any(Number),
+      { refundProven: true }
+    );
+  });
+
+  it("never settles a coupon when the capture amount is UNKNOWN", async () => {
+    savedDocs["orders/order_cp_unknown"] = {
+      id: "order_cp_unknown",
+      paymentStatus: "completed",
+      payment: { razorpayPaymentId: "pay_cp_unknown", status: "completed" },
+    };
+    const call = mockReqRes(refundPayload("evt_cp_u1", "rfnd_cp_u1", "pay_cp_unknown", 5000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(couponSettle.settleCouponOnTerminalRefund).not.toHaveBeenCalled();
   });
 });

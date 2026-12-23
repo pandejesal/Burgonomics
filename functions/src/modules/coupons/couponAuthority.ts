@@ -77,6 +77,10 @@ export const COUPON_GATEWAY_BINDINGS = "coupon_gateway_bindings";
  */
 export const COUPON_TERMINAL_REFUND_RELEASE_REASONS: ReadonlySet<string> = new Set([
   "capture_refunded_terminal",
+  // The committed-refund path writes this reason when a full refund returns a
+  // COMMITTED coupon. Without it here the guard missed the newest release path,
+  // so a later capture could re-commit an already-returned coupon.
+  "refunded_sale_returned",
 ]);
 
 export { COUPON_RESERVATION_TTL_MS };

@@ -2580,6 +2580,8 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               isNewRefund: false,
               overCapturedPaise: 0,
               refundWithoutCapture: false,
+              fullyRefunded: false,
+              couponIntentId: null,
               missingOrder: true,
             };
           }
@@ -2942,7 +2944,19 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               );
             }
           }
-          return { isNewRefund, overCapturedPaise, refundWithoutCapture };
+          return {
+            isNewRefund,
+            overCapturedPaise,
+            refundWithoutCapture,
+            // A refund that reaches the KNOWN capture is the full unwind: the
+            // coupon lane must return a committed slot exactly then (and never
+            // on a partial refund or an unknown capture).
+            fullyRefunded: hasCapture && nextTotal >= capturedPaise,
+            couponIntentId:
+              typeof data?.couponIntentId === "string" && data.couponIntentId
+                ? data.couponIntentId
+                : null,
+          };
         });
         if ((refundOutcome as any).missingOrder) {
           await captureErrorSnapshot({
@@ -2982,6 +2996,28 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             severity: "high",
             message: `Refund recorded for order ${orderDoc.id} with no recorded capture (payment ${paymentId}) — the capture is missing on our side; reconcile before treating the order as unpaid`,
           });
+        }
+        if (refundOutcome.fullyRefunded) {
+          // The ordinary refund lane (this webhook) now returns a COMMITTED
+          // coupon exactly like the capture-compensation lanes. Without it a
+          // cancelled+fully-refunded online order kept the coupon burned (cap +
+          // per-customer quota), and the obligation worker could not repair a
+          // gateway-bound slot.
+          try {
+            const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
+            await settleCouponOnTerminalRefund(
+              orderDoc.id,
+              refundOutcome.couponIntentId || undefined,
+              Date.now(),
+              { refundProven: true }
+            );
+          } catch (err: any) {
+            await captureErrorSnapshot({
+              source: "payments",
+              severity: "medium",
+              message: `Coupon settlement failed after a FULL refund on order ${orderDoc.id} — usage may stay consumed (${err?.message || err})`,
+            }).catch(() => undefined);
+          }
         }
         // Customer notice only for a refund we had not recorded yet — a
         // duplicate delivery must not re-announce the same money.
