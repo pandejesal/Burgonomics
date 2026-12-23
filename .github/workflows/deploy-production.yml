@@ -596,4 +596,25 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| \`${DEPLOY_SCOPE}\` | \`firebase deploy --only ${DEPLOY_SCOPE}\` (step above) | No \`/api/health\` probe: a rules-only release does not touch functions. Evidence is the ruleset release name in this job's deploy log. |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # A `firestore`-scope deploy ships the index manifest too, but the
+      # composite preflight above only runs for functions/both. Prove the
+      # deployed set answers the required shapes AFTERWARDS: a freshly created
+      # index needs a moment to build, so retry briefly instead of failing on
+      # the first query. Without this, a firestore-only dispatch could remove or
+      # misdeclare a required composite and nothing would turn red.
+      - name: Post-deploy composite-index check (firestore/both scope)
+        if: ${{ inputs.deploy_scope == 'firestore' || inputs.deploy_scope == 'both' }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if node scripts/verify-firestore-indexes.mjs --project burgonomics-prod; then
+              echo "composite indexes verified after the firestore deploy"
+              exit 0
+            fi
+            echo "::warning::required composite index shapes are not all ready (attempt ${attempt}/10) - waiting 60s"
+            sleep 60
+          done
+          echo "::error::composite indexes are not READY 10 minutes after the firestore deploy"
+          exit 1
           echo "rules-scope deploy recorded; /api/health is deliberately not probed"

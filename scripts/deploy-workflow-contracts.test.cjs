@@ -344,6 +344,23 @@ test("typed-target and service-account gates stay unconditional for every scope"
   );
 });
 
+test("a firestore-scope deploy proves the composite shapes AFTER the manifest ships", () => {
+  // `--only firestore` deploys rules AND indexes, but the preflight above runs
+  // only for functions/both. A firestore-only dispatch therefore changed the
+  // index set with no shape check at all - a removed/misdeclared composite only
+  // surfaced as a FAILED_PRECONDITION in production later.
+  const post = stepNamed(CODE.deployProduction, "Post-deploy composite-index check (firestore/both scope)");
+  assert.ok(post, "post-deploy index check missing");
+  assert.match(
+    post,
+    /if:\s*\$\{\{\s*inputs\.deploy_scope\s*==\s*'firestore'\s*\|\|\s*inputs\.deploy_scope\s*==\s*'both'\s*\}\}/,
+    "the post-deploy index check must cover firestore and both scopes",
+  );
+  assert.match(post, /verify-firestore-indexes\.mjs --project burgonomics-prod/, "the check must run the real preflight");
+  assert.match(post, /for attempt in 1 2 3 4 5 6 7 8 9 10; do/, "a freshly built index needs a bounded retry loop");
+  assert.match(post, /sleep 60/, "the retry loop must wait between attempts");
+});
+
 test("the firestore-only deploy path never needs a Razorpay key", () => {
   const deploy = stepNamed(CODE.deployProduction, "Deploy (explicit production project + config)");
   assert.ok(deploy, "deploy step missing");
