@@ -150,6 +150,20 @@ export const INDEX_SHAPES = [
     source: "src/modules/tickets/ticketReminder.scheduler.ts",
   },
   {
+    // The reminder worker ALSO scans the NEWEST slice with the DESCENDING
+    // composite (pending escalation notices). The preflight used to probe only
+    // the ASCENDING variant, so a missing DESC index would have surfaced in
+    // production exactly like the 2026-12-04 POS alert outage.
+    id: "support_tickets_status_in_created_at_desc",
+    collection: "support_tickets",
+    filters: [
+      { field: "status", op: "in", value: ["open", "escalated", "in_progress"] },
+    ],
+    orderBy: { field: "createdAt", direction: "desc" },
+    purpose: "ticket reminder newest-page scan (pending escalation notices)",
+    source: "src/modules/tickets/ticketReminder.scheduler.ts",
+  },
+  {
     id: "account_pii_anonymisation_evidence_retry_pending_last_run_at_asc",
     collection: "account_pii_anonymisation",
     filters: [{ field: "evidenceRetryPending", op: "==", value: true }],
