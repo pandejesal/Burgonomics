@@ -644,6 +644,26 @@ describe("statement CSV", () => {
     expect(settlementCsvRow(legacy)).not.toContain("NaN");
   });
 
+  it("marks an INCOMPLETE statement's money as a floor in the CSV", () => {
+    // A blocked statement's stored net is a floor. Without these columns a
+    // spreadsheet reader treated it as final money.
+    const blocked = {
+      ...statement,
+      complete: false,
+      current: false,
+      ordersTruncated: true,
+      unresolvedCaptures: 3,
+    } as typeof statement;
+    const row = settlementCsvRow(blocked).split(",");
+    expect(row).toHaveLength(SETTLEMENT_CSV_HEADERS.length);
+    const at = (header: string) => row[SETTLEMENT_CSV_HEADERS.indexOf(header as any)];
+    expect(at("Complete")).toBe('"no"');
+    expect(at("Current")).toBe('"no"');
+    expect(at("Orders Scan Truncated")).toBe('"yes"');
+    expect(at("Unresolved Captures")).toBe('"3"');
+    expect(at("Ledger Schema")).toBe(`"${statement.ledgerSchema}"`);
+  });
+
   it("marks 'Branch Owes Brand' from the signed outstanding, including an overpayment collect-back", () => {
     // A regenerated statement can have a negative outstanding even when the
     // month's net payable is positive: prior payments exceeded the revised net.

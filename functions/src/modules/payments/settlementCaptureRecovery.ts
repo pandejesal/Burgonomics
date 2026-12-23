@@ -485,10 +485,25 @@ export async function reconcileCaptureMonth(input: { orderId: string; keepMonth:
   return lock.result ?? refusal("lock_busy", 409);
 }
 
-export async function listCaptureIssues() {
+export async function listCaptureIssues(): Promise<{
+  issues: Array<Record<string, any>>;
+  /** True when a lane hit its page bound: more open issues exist than shown. */
+  truncated: boolean;
+  truncatedCount: number;
+}> {
   const col = db.collection(CAPTURE_ISSUES);
-  const pages = await Promise.all([col.where("status", "==", "open"), col.where("status", "==", "conflict"), col.where("regenerationPending", "==", true)].map(q => q.limit(200).get()));
-  return pages.flatMap(s => s.docs.map(d => ({ id: d.id, ...d.data() })));
+  const pages = await Promise.all(
+    [col.where("status", "==", "open"), col.where("status", "==", "conflict"), col.where("regenerationPending", "==", true)]
+      .map((q) => q.limit(200).get())
+  );
+  // One document can satisfy more than one lane (open AND regeneration
+  // pending), so dedupe by id before flattening (duplicate React keys too).
+  const byId = new Map<string, Record<string, any>>();
+  for (const page of pages) {
+    for (const doc of page.docs) byId.set(doc.id, { id: doc.id, ...doc.data() });
+  }
+  const truncated = pages.some((page) => page.docs.length >= 200);
+  return { issues: [...byId.values()], truncated, truncatedCount: byId.size };
 }
 
 export async function runCaptureRecoverySweep(now = Date.now()): Promise<void> {

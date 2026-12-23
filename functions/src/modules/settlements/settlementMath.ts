@@ -1602,6 +1602,13 @@ export const SETTLEMENT_CSV_HEADERS = [
   "Paid Status",
   "Generated At",
   "Note",
+  // Completeness markers: a blocked/incomplete statement's stored net is a
+  // FLOOR. Without these columns a spreadsheet reader treated it as final.
+  "Complete",
+  "Current",
+  "Ledger Schema",
+  "Orders Scan Truncated",
+  "Unresolved Captures",
 ] as const;
 
 function rupees(paise: number): string {
@@ -1666,6 +1673,13 @@ export function settlementCsvRow(statement: SettlementStatement): string {
       ? new Date(statement.generatedAtMs).toISOString()
       : "",
     Array.isArray(statement.notes) ? statement.notes.join(" ") : "",
+    statement.complete === true ? "yes" : "no",
+    statement.current === true ? "yes" : "no",
+    statement.ledgerSchema,
+    statement.ordersTruncated === true ? "yes" : "no",
+    Number.isFinite(Number(statement.unresolvedCaptures))
+      ? Math.max(0, Math.round(Number(statement.unresolvedCaptures)))
+      : 0,
   ]
     .map(csvCell)
     .join(",");

@@ -3195,7 +3195,7 @@ app.get(
     const { listCaptureIssues } = await loadCaptureRecovery();
     try {
       assertBrand(await settlementCaller(req.user), "list capture issues");
-      res.status(200).json({ issues: await listCaptureIssues() });
+      res.status(200).json(await listCaptureIssues());
     } catch (err: any) { const { status, body } = settlementErrorResponse(err); res.status(status).json(body); }
   }
 );
