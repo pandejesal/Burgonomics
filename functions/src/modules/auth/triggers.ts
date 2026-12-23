@@ -835,6 +835,23 @@ export async function retryPendingEvidenceErasuresWorker(
         console.warn(
           `[Evidence Erasure Retry] ledger ${uid} carries a divergent uid field; refusing to erase any Storage prefix`
         );
+        // Hand the row to the manual-reconciliation path and rotate it behind
+        // newer work. Leaving `evidenceRetryPending` set kept it at the head of
+        // the oldest-first window FOREVER, so a handful of divergent rows
+        // starved every retry behind them while the scheduler reported success.
+        try {
+          await doc.ref.set(
+            {
+              evidenceRetryPending: false,
+              requiresManualReconciliation: true,
+              evidenceRetryLastErrorCode: "divergent_uid",
+              lastRunAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch {
+          // Best effort: the row stays pending and is retried on the next tick.
+        }
         continue;
       }
 

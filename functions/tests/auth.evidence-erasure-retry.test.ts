@@ -579,8 +579,14 @@ describe("retryPendingEvidenceErasuresWorker", () => {
     expect([...objects.keys()].sort()).toEqual(
       [evidenceObject(FOREIGN_UID, "victim.jpg"), evidenceObject(DOC_ID, "own.jpg")].sort()
     );
-    // Flags untouched: a human has to reconcile the row.
-    expect(store.get(`${ANONYMISATION_LEDGER}/${DOC_ID}`)).toEqual(seeded);
+    // Flags: the row is handed to manual reconciliation and rotated behind
+    // newer work. Leaving `evidenceRetryPending` set pinned it at the head of
+    // the oldest-first window forever, starving every retry behind it.
+    const after = store.get(`${ANONYMISATION_LEDGER}/${DOC_ID}`);
+    expect(after.evidenceRetryPending).toBe(false);
+    expect(after.requiresManualReconciliation).toBe(true);
+    expect(after.evidenceRetryLastErrorCode).toBe("divergent_uid");
+    expect(after.evidenceErased).toBe(false);
     expect(snapshotCalls).toHaveLength(0);
   });
 

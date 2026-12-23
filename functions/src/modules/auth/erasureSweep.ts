@@ -238,6 +238,15 @@ export async function resweepIncompleteErasuresWorker(
           }
         }
         stats.skipped += 1;
+        // Rotate the row behind newer work ONCE its alert has been recorded
+        // (or the row is already flagged for manual reconciliation). Without
+        // this, a divergent row stayed at the head of the oldest-first window
+        // forever and starved every pending row behind it, while the scheduler
+        // logged success. A row whose alert has NOT been delivered stays at the
+        // head so the alert itself is retried.
+        if (row.resweepSnapshotId || row.requiresManualReconciliation === true) {
+          await doc.ref.set({ lastRunAt: FieldValue.serverTimestamp() }, { merge: true });
+        }
         continue;
       }
 
