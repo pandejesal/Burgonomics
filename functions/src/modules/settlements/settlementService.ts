@@ -369,14 +369,16 @@ async function readBranchMonthOrders(
  * whose monthly volume already overflows the probe bound is a branch the
  * canonical scan truncates too: its statement is incomplete either way.
  *
- * Two encodings per window: `createdAt` is a Firestore Timestamp on
- * server-written rows, but older/migrated rows can carry an ISO string. A single
- * range query can only match one of those types, so both are scanned. The same
- * applies to the `placedAt` FALLBACK for rows that have no `createdAt` at all
- * (a range query on a missing field matches nothing), so `placedAt` is probed
- * with both encodings as well and every hit is de-duplicated by doc id. The same
- * page bound as the unresolved-capture scan applies; hitting it means the count
- * is a floor and the statement stays incomplete.
+ * Two passes per window: `createdAt` is a Firestore Timestamp on server-written
+ * rows, but older/migrated rows can carry an ISO string. A single range query
+ * can only match one of those types, so both are scanned and de-duplicated by
+ * doc id. The same page bound as the unresolved-capture scan applies; hitting it
+ * means the count is a floor and the statement stays incomplete.
+ *
+ * RESIDUAL: a legacy row with NO `createdAt` is skipped by both passes. A
+ * `placedAt` fallback needs a NEW composite index (`branchId` + `placedAt`),
+ * which only an owner-approved index deploy can add - until then the reviewed
+ * settlement backfill is the documented remedy.
  */
 export async function readLegacyUnstampedOrderCount(
   branchId: string,
@@ -385,11 +387,7 @@ export async function readLegacyUnstampedOrderCount(
 ): Promise<{ count: number; truncated: boolean }> {
   const ids = new Set<string>();
 
-  const probe = async (
-    field: "createdAt" | "placedAt",
-    lower: string | Date | null,
-    upper: string | Date
-  ): Promise<boolean> =>
+  const probe = async (lower: string | Date | null, upper: string | Date): Promise<boolean> =>
     forEachSettlementPage(
       (limit) => {
         // `lower === null` is the open-ended "created before" bound (Firestore
@@ -397,12 +395,12 @@ export async function readLegacyUnstampedOrderCount(
         let query: any = db
           .collection("orders")
           .where("branchId", "==", branchId)
-          .where(field, "<", upper);
-        if (lower !== null) query = query.where(field, ">=", lower);
+          .where("createdAt", "<", upper);
+        if (lower !== null) query = query.where("createdAt", ">=", lower);
         // Firestore requires the FIRST orderBy to be the range field; the
         // implicit document-id tiebreaker keeps the keyset cursor exact across
         // rows that share a millisecond.
-        return query.orderBy(field, "asc").limit(limit);
+        return query.orderBy("createdAt", "asc").limit(limit);
       },
       limits.pageSize,
       limits.maxUnresolvedPages,
@@ -418,20 +416,11 @@ export async function readLegacyUnstampedOrderCount(
   const monthLower = new Date(month.startMs);
   const monthUpper = new Date(month.endMs);
   const priorLower = new Date(previousSettlementMonthBounds(month).startMs);
-  // `placedAt` is probed as well: a range query on `createdAt` silently skips a
-  // legacy row that has NO `createdAt` (the canonical unresolved-capture scan
-  // already carries exactly this fallback). Rows with neither field are still
-  // unprovable - Firestore cannot query "field is missing" - and stay covered
-  // by the reviewed settlement backfill.
   const settlements = await Promise.all([
-    probe("createdAt", monthLower, monthUpper),
-    probe("createdAt", monthLower.toISOString(), monthUpper.toISOString()),
-    probe("createdAt", priorLower, monthLower),
-    probe("createdAt", priorLower.toISOString(), monthLower.toISOString()),
-    probe("placedAt", monthLower, monthUpper),
-    probe("placedAt", monthLower.toISOString(), monthUpper.toISOString()),
-    probe("placedAt", priorLower, monthLower),
-    probe("placedAt", priorLower.toISOString(), monthLower.toISOString()),
+    probe(monthLower, monthUpper),
+    probe(monthLower.toISOString(), monthUpper.toISOString()),
+    probe(priorLower, monthLower),
+    probe(priorLower.toISOString(), monthLower.toISOString()),
   ]);
   return { count: ids.size, truncated: settlements.some((exhausted) => !exhausted) };
 }
