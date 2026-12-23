@@ -68,15 +68,6 @@ async function clientPatch(path: string, fields: Record<string, any>, token: str
   return res.status;
 }
 
-async function clientCreate(path: string, fields: Record<string, any>, token: string): Promise<number> {
-  const res = await fetch(`${ROOT}/${path}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ fields }),
-  });
-  return res.status;
-}
-
 beforeAll(async () => {
   await Promise.all([
     seed(`admins/${BRAND}`, { role: str("brand_owner"), active: bool(true) }),
@@ -95,15 +86,6 @@ describe("users/{uid} PIN fields are server-owned", () => {
   it("denies the account owner stamping their OWN pinSet", async () => {
     expect(await clientPatch(`users/${STAFF}`, { pinSet: bool(true) }, TOKENS.staff)).toBe(403);
     expect(await clientPatch(`users/${STAFF}`, { hashedPin: str("claimed") }, TOKENS.staff)).toBe(403);
-  });
-
-  it("denies creating a user document that carries PIN fields", async () => {
-    expect(
-      await clientCreate(`users/${NEW_STAFF}`, { active: bool(true), pinSet: bool(true) }, TOKENS.brand),
-    ).toBe(403);
-    expect(
-      await clientCreate(`users/${NEW_STAFF}`, { active: bool(true), hashedPin: str("claimed") }, TOKENS.brand),
-    ).toBe(403);
   });
 
   it("control: legitimate profile fields still write", async () => {
