@@ -164,6 +164,25 @@ export const INDEX_SHAPES = [
     source: "src/modules/tickets/ticketReminder.scheduler.ts",
   },
   {
+    // The notice-retry lanes query the two marker fields newest-first. Their
+    // composites are declared but were never PROBED, so a missing/dropped
+    // index would only surface as the worker's unordered fallback in prod.
+    id: "support_tickets_pending_customer_escalation_notice_open_updated_at_desc",
+    collection: "support_tickets",
+    filters: [{ field: "pendingCustomerEscalationNoticeOpen", op: "==", value: true }],
+    orderBy: { field: "updatedAt", direction: "desc" },
+    purpose: "pending customer-escalation notice retry queue (newest first)",
+    source: "src/modules/tickets/ticketReminder.scheduler.ts",
+  },
+  {
+    id: "support_tickets_pending_resolution_notice_open_updated_at_desc",
+    collection: "support_tickets",
+    filters: [{ field: "pendingResolutionNoticeOpen", op: "==", value: true }],
+    orderBy: { field: "updatedAt", direction: "desc" },
+    purpose: "pending resolution notice retry queue (newest first)",
+    source: "src/modules/tickets/ticketReminder.scheduler.ts",
+  },
+  {
     id: "account_pii_anonymisation_evidence_retry_pending_last_run_at_asc",
     collection: "account_pii_anonymisation",
     filters: [{ field: "evidenceRetryPending", op: "==", value: true }],

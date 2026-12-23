@@ -289,6 +289,17 @@ function positiveIntOrNull(value: unknown): number | null {
 }
 
 /**
+ * A rupee MONEY ceiling kept to the paise: flooring `maxDiscount` to a whole
+ * rupee silently shrank a percent coupon's cap (₹99.50 became ₹99).
+ */
+function decimalOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = finiteNumber(value);
+  if (n === null || n < 0) return null;
+  return Math.round(n * 100) / 100;
+}
+
+/**
  * Reads a coupon document into the canonical shape.
  *
  * Legacy shapes are ACCEPTED, not silently reinterpreted: the pre-2026-11-20
@@ -343,7 +354,7 @@ export function normalizeCoupon(code: string, raw: any): Coupon | null {
     active: raw.active === true,
     discountType,
     value,
-    maxDiscount: positiveIntOrNull(raw.maxDiscount),
+    maxDiscount: decimalOrNull(raw.maxDiscount),
     minOrder: Math.max(0, finiteNumber(raw.minOrder ?? raw.min_order) ?? 0),
     validFromMs,
     validToMs,
@@ -453,13 +464,16 @@ export function evaluateCoupon(
     return fail("COUPON_PER_CUSTOMER_LIMIT");
   }
 
+  // PAISE-exact: a percent discount on a fractional bill must not be rounded
+  // to a whole rupee (₹194 × 10% is ₹19.40, not ₹19.00). Compute in paise, then
+  // divide once; a flat coupon keeps its exact two-decimal value.
   const raw =
     coupon.discountType === "percent"
-      ? Math.round((subtotal * Math.min(100, Math.max(0, coupon.value))) / 100)
-      : Math.round(coupon.value);
+      ? Math.round(subtotal * Math.min(100, Math.max(0, coupon.value))) / 100
+      : Math.round(coupon.value * 100) / 100;
   const capped =
     coupon.maxDiscount !== null ? Math.min(raw, coupon.maxDiscount) : raw;
-  const discount = Math.max(0, Math.min(capped, subtotal));
+  const discount = Math.round(Math.max(0, Math.min(capped, subtotal)) * 100) / 100;
 
   // F1 (staging 2026-11-21): "Coupon applied." may only be said when money
   // actually comes off. A coupon that would take ₹0 (a corrupt document, a

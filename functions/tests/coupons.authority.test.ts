@@ -169,6 +169,34 @@ describe("evaluateCoupon — the one formula", () => {
     expect(result.discount).toBe(50);
   });
 
+  it("computes a percentage discount to the PAISE, not a whole rupee", () => {
+    // ₹194 × 10% = ₹19.40. The old rupee-rounded form gave ₹19.00 and kept
+    // 40 paise the customer was promised.
+    expect(
+      evaluateCoupon(coupon(), { foodSubtotal: 194, branchId: BRANCH, nowMs: NOW }).discount
+    ).toBe(19.4);
+    expect(
+      evaluateCoupon(coupon(), { foodSubtotal: 199.5, branchId: BRANCH, nowMs: NOW }).discount
+    ).toBe(19.95);
+  });
+
+  it("keeps a fractional flat value and a fractional maxDiscount ceiling", () => {
+    const flat = evaluateCoupon(coupon({ discountType: "flat", value: 10.5 }), {
+      foodSubtotal: 100,
+      branchId: BRANCH,
+      nowMs: NOW,
+    });
+    expect(flat.discount).toBe(10.5);
+
+    // A ₹99.50 ceiling used to be floored to ₹99 before it was applied.
+    const capped = evaluateCoupon(coupon({ maxDiscount: 99.5 }), {
+      foodSubtotal: 1995,
+      branchId: BRANCH,
+      nowMs: NOW,
+    });
+    expect(capped.discount).toBe(99.5);
+  });
+
   it("honours maxDiscount on a percentage coupon", () => {
     const result = evaluateCoupon(coupon({ maxDiscount: 40 }), {
       foodSubtotal: 500,

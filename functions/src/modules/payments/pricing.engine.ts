@@ -1352,7 +1352,10 @@ export async function repriceOrderForVerification(
     customerId: (orderData as any)?.customerId ?? (orderData as any)?.userId ?? null,
     loyaltyPointsToRedeem: (orderData as any)?.loyaltyPointsToRedeem,
     freeDeliveryThresholdPaise:
-      Number.isFinite(storedThreshold) && storedThreshold >= 0
+      // Only a POSITIVE stamp is a real sold threshold. A legacy 0/null stamp
+      // made `>= 0` pass, the engine then applied its ₹300 default and a
+      // legitimately paid-delivery order re-priced as free (a false refusal).
+      Number.isFinite(storedThreshold) && storedThreshold > 0
         ? storedThreshold
         : Number.MAX_SAFE_INTEGER,
   });

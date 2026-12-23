@@ -631,6 +631,26 @@ describe("repriceOrderForVerification (B2-S1 server truth)", () => {
     expect(res.expectedPaise).toBe(43575);
   });
 
+  it("keeps a legacy paid-delivery order matching when its threshold stamp is 0/null", async () => {
+    // A pre-rule order stamped `freeDeliveryThresholdPaise: 0` was treated as
+    // a real threshold: `>= 0` passed, the engine applied its ₹300 default and
+    // waived the fee the customer actually paid - a false refusal.
+    const res = await repriceOrderForVerification({
+      ...storedCart,
+      pricing: {
+        taxModel: "exclusive",
+        taxInclusive: false,
+        // 400 + 20 food GST + 15 packaging + 0.75 packaging GST + 40 delivery.
+        grandTotal: 475.75,
+        deliveryFee: 40,
+        packagingFee: 15,
+        freeDeliveryThresholdPaise: 0,
+      },
+    });
+    expect(res.expectedGrandTotal).toBe(475.75);
+    expect(res.matches).toBe(true);
+  });
+
   it("does not let a legacy total pass as exclusive (or vice versa)", async () => {
     // The legacy agreed total (415) recomputed under the new exclusive engine
     // would be 435.75; stamped exclusive it must NOT match.

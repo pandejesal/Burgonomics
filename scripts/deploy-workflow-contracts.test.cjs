@@ -72,6 +72,21 @@ test("deploy writers reject dotenv-deforming secret values (newline/CR, '#', quo
   }
 });
 
+test("the per-outlet Petpooja token MAP is deployable: quotes allowed only for valid JSON, injection still refused", () => {
+  for (const [name, writer] of [
+    ["deploy-production.yml", stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets")],
+    ["deploy-staging.yml", stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env")],
+  ]) {
+    assert.ok(writer, `${name}: functions/.env writer missing`);
+    // The generic guard rejects quotes, but PETPOOJA_WEBHOOK_TOKENS is a JSON
+    // map (quotes required). It gets its own branch that still refuses
+    // newline/CR/# and requires a flat string->string object.
+    assert.match(writer, /if \[ "\$v" = "PETPOOJA_WEBHOOK_TOKENS" \]; then/, `${name}: token-map branch missing`);
+    assert.match(writer, /must be one line of JSON without '#/, `${name}: token-map line guard missing`);
+    assert.match(writer, /PETPOOJA_TOKENS_JSON=/, `${name}: token-map JSON validation missing`);
+  }
+});
+
 test("hosting lane prefers per-app mobile env/secrets and falls back to the shared names", () => {
   const yml = readWorkflow("deploy-hosting.yml");
   const customerAt = yml.indexOf("Build customer publish dir");

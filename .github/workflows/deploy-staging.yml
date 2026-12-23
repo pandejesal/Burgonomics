@@ -216,6 +216,21 @@ jobs:
             BORZO_ENABLED BORZO_API_KEY BORZO_CUSTOMER_ID BORZO_WEBHOOK_SECRET BORZO_BASE_URL \
             SHADOWFAX_ENABLED SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET \
             SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED SHADOWFAX_HMAC_CONFIRMED; do
+            if [ "$v" = "PETPOOJA_WEBHOOK_TOKENS" ]; then
+              # JSON map: quotes are REQUIRED. Reject only line-deforming
+              # characters, and require a flat string->string object.
+              case "${!v:-}" in
+                *$'\n'*|*$'\r'*|*'#'*)
+                  echo "::error::$v must be one line of JSON without '#'"
+                  exit 1 ;;
+              esac
+              if [ -n "${!v:-}" ] && ! PETPOOJA_TOKENS_JSON="${!v}" node -e 'const raw=process.env.PETPOOJA_TOKENS_JSON; try { const map=JSON.parse(raw); if (!map || Array.isArray(map) || typeof map !== "object" || Object.values(map).some((t) => typeof t !== "string" || !t)) process.exit(1); } catch { process.exit(1); }'
+              then
+                echo "::error::$v must be a JSON object mapping restID to a non-empty string token"
+                exit 1
+              fi
+              continue
+            fi
             case "${!v:-}" in
               *$'\n'*|*$'\r'*|*'#'*|*'"'*|*"'"*)
                 echo "::error::$v contains a newline, CR, '#' or a quote - refusing to write functions/.env (dotenv would deform the value)"

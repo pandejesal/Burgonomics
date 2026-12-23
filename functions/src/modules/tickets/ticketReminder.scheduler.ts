@@ -912,9 +912,11 @@ export async function checkTicketInactivityReminders(): Promise<{
   // Durable retry of manual-escalation / manual-resolution customer notices.
   // These tickets may be resolved/closed or at the final tier, so they cannot
   // rely on the open-ticket scan above; their own marker query finds them.
-  const queryPendingNoticeDocs = async (field: string): Promise<any[]> => {
+  // The WHERE is spelled at each call site (a literal field name) so the index
+  // preflight can see the exact shape it must probe.
+  const queryPendingNoticeDocs = async (base: any): Promise<any[]> => {
     const read = async (ordered: boolean): Promise<any[]> => {
-      let query: any = db.collection("support_tickets").where(field, "==", true);
+      let query: any = base;
       // Newest first: a permanently unresolved (unknown/pending ledger) row
       // must not sit at the head of an unordered query forever and starve
       // every newer notice.
@@ -929,14 +931,14 @@ export async function checkTicketInactivityReminders(): Promise<{
       return await read(true);
     } catch (err: any) {
       logger.warn(
-        `[Ticket Escalator] ordered pending-notice query (${field}) failed:`,
+        `[Ticket Escalator] ordered pending-notice query failed:`,
         err?.message || err
       );
       try {
         return await read(false);
       } catch (err2: any) {
         logger.warn(
-          `[Ticket Escalator] pending-notice query (${field}) failed:`,
+          `[Ticket Escalator] pending-notice query failed:`,
           err2?.message || err2
         );
         return [];
@@ -944,7 +946,11 @@ export async function checkTicketInactivityReminders(): Promise<{
     }
   };
 
-  const escalationNoticeDocs = await queryPendingNoticeDocs("pendingCustomerEscalationNoticeOpen");
+  const escalationNoticeDocs = await queryPendingNoticeDocs(
+    db
+      .collection("support_tickets")
+      .where("pendingCustomerEscalationNoticeOpen", "==", true)
+  );
   for (const doc of escalationNoticeDocs) {
     const data = typeof doc?.data === "function" ? doc.data() || {} : {};
     const eventId = pendingCustomerEscalationNotice(data);
@@ -985,7 +991,11 @@ export async function checkTicketInactivityReminders(): Promise<{
     remindedCount++;
   }
 
-  const resolutionNoticeDocs = await queryPendingNoticeDocs("pendingResolutionNoticeOpen");
+  const resolutionNoticeDocs = await queryPendingNoticeDocs(
+    db
+      .collection("support_tickets")
+      .where("pendingResolutionNoticeOpen", "==", true)
+  );
   for (const doc of resolutionNoticeDocs) {
     const data = typeof doc?.data === "function" ? doc.data() || {} : {};
     const marker = pendingResolutionNotice(data);

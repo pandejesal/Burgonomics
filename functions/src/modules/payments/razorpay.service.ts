@@ -4253,13 +4253,24 @@ export async function autoRefund(
   }
 
   const storedGrandTotal = Number(order.pricing?.grandTotal);
+  // The capture is the authority the transaction below caps on. Bounding
+  // against the PRICED total alone refused a legitimate full-capture refund
+  // whenever the priced total sat below the capture (and left no local bound
+  // at all when the priced total was missing).
+  const capturedPaiseForCeiling = Number(order.payment?.capturedAmountPaise);
+  const capturedRupeesForCeiling =
+    Number.isFinite(capturedPaiseForCeiling) && capturedPaiseForCeiling > 0
+      ? capturedPaiseForCeiling / 100
+      : 0;
+  const refundCeilingRupees = Math.max(
+    Number.isFinite(storedGrandTotal) && storedGrandTotal > 0 ? storedGrandTotal : 0,
+    capturedRupeesForCeiling
+  );
   if (
     amountRupees !== undefined &&
     (!Number.isFinite(amountRupees) ||
       amountRupees <= 0 ||
-      (Number.isFinite(storedGrandTotal) &&
-        storedGrandTotal > 0 &&
-        amountRupees > storedGrandTotal))
+      (refundCeilingRupees > 0 && amountRupees > refundCeilingRupees))
   ) {
     const over: any = new Error(
       "Refund amount is invalid or exceeds the order total — refused."

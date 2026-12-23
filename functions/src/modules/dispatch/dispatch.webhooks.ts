@@ -13,6 +13,7 @@ import {
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 import { sanitizeTrackingUrl } from "./providers/shared";
+import { readDispatchOrderMap } from "./dispatchOrderMap";
 
 /**
  * Borzo / Shadowfax webhook intake (DR10).
@@ -1201,8 +1202,8 @@ export async function handleDispatchWebhook(
     const providerLookup = String(payload?.sfx_order_id ?? payload?.order_id ?? "").trim();
     if (/^[A-Za-z0-9_-]{1,80}$/.test(providerLookup)) {
       try {
-        const mapSnap = await db.collection("dispatch_order_map").doc(providerLookup).get();
-        const mapData = mapSnap.exists ? mapSnap.data() : undefined;
+        const resolved = await readDispatchOrderMap("shadowfax", providerLookup);
+        const mapData = resolved.data;
         if (
           mapData &&
           typeof mapData.orderId === "string" &&
@@ -1433,6 +1434,9 @@ export async function handleDispatchWebhook(
   // ---- Order resolution: server map first, hint only when confirmed. ----
   let orderRef: DocumentReference | null = null;
   let mappedOrderId: string | null = null;
+  // The map document the resolution came from (qualified or legacy); the
+  // correlated transaction fences on THIS ref.
+  let mappedRef: any = null;
 
   // A webhook-derived provider id is a Firestore document id here. A "/" would
   // throw (500 → provider retry storm) or address a different path namespace.
@@ -1449,8 +1453,10 @@ export async function handleDispatchWebhook(
 
   if (providerOrderId) {
     try {
-      const mapSnap = await db.collection("dispatch_order_map").doc(String(providerOrderId)).get();
-      const mapped = mapSnap.data?.();
+      // Prefer the provider-qualified binding, then the legacy id-only row.
+      const resolved = await readDispatchOrderMap(provider, String(providerOrderId));
+      const mapped = resolved.data;
+      mappedRef = resolved.ref;
       if (mapped && typeof mapped.orderId === "string" && mapped.orderId) {
         // Fail-closed provider binding (F7): the map row names a DIFFERENT
         // provider than the callback — e.g. two couriers minted the same
@@ -1608,7 +1614,8 @@ export async function handleDispatchWebhook(
         }
         const targetOrderId = correlationInfo.orderId;
         const targetOrderRef = db.collection("orders").doc(targetOrderId);
-        const mapDocRef = db.collection("dispatch_order_map").doc(String(providerOrderId));
+        const mapDocRef =
+          mappedRef ?? db.collection("dispatch_order_map").doc(String(providerOrderId));
 
         if (db && typeof (db as any).runTransaction === "function") {
           const outcome: any = await (db as any).runTransaction(async (tx: any) => {

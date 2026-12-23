@@ -59,6 +59,7 @@ import {
 } from "./providers/cashCollection";
 import { borzoAdapter } from "./providers/borzo.adapter";
 import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
+import { writeDispatchOrderMap } from "./dispatchOrderMap";
 import { shadowfaxAdapter, cancelShadowfaxOrder } from "./providers/shadowfax.adapter";
 import { porterAdapter } from "./providers/porter.adapter";
 import {
@@ -1727,18 +1728,12 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   // webhook resolves through the map (hint stays a hint, DR10).
   try {
     if (isSafeDocId(booked.providerOrderId)) {
-      await db
-        .collection("dispatch_order_map")
-        .doc(booked.providerOrderId)
-        .set(
-          {
-            orderId,
-            provider: booked.provider,
-            branchId: order.branchId || null,
-            createdAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+      await writeDispatchOrderMap(booked.provider, String(booked.providerOrderId), {
+        orderId,
+        provider: booked.provider,
+        branchId: order.branchId || null,
+        createdAt: FieldValue.serverTimestamp(),
+      });
     } else {
       // F15 (stress sweep 2026-10-24): a provider id that is not a legal
       // Firestore doc id (slashes, control chars, >128 chars) used to skip the
@@ -2625,27 +2620,27 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
   }
 
   // Both bindings: dispatch webhook resolution + porter's own webhook/poller.
-  const mapTs = FieldValue.serverTimestamp();
-  for (const [col, id] of [
-    ["dispatch_order_map", pid],
-    ["porter_order_map", pid],
-  ] as const) {
-    try {
-      await db
-        .collection(col)
-        .doc(id)
-        .set(
-          {
-            orderId,
-            branchId: order.branchId || null,
-            createdAt: mapTs,
-            ...(col === "dispatch_order_map" ? { provider: "porter" } : {}),
-          },
-          { merge: true }
-        );
-    } catch (mapErr: any) {
-      console.warn(`[Dispatch] ${col} write failed (non-blocking):`, mapErr?.message || mapErr);
-    }
+  // The dispatch map is written provider-qualified too (a same-string id from
+  // another carrier must not rebind it).
+  try {
+    await writeDispatchOrderMap("porter", pid, {
+      orderId,
+      provider: "porter",
+      branchId: order.branchId || null,
+    });
+    await db
+      .collection("porter_order_map")
+      .doc(pid)
+      .set(
+        {
+          orderId,
+          branchId: order.branchId || null,
+          createdAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+  } catch (mapErr: any) {
+    console.warn(`[Dispatch] order map write failed (non-blocking):`, mapErr?.message || mapErr);
   }
 
   return {
