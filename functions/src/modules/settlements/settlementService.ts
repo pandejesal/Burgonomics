@@ -1167,9 +1167,12 @@ export interface MarkSettlementPaidInput {
  * payment. Two rows that normalise to the same key are the same money.
  */
 export function normalisePaymentReference(value: unknown): string {
+  // Remove ALL whitespace, not just collapse it: "UTR 1234 5678" (pasted from
+  // a bank statement) and "UTR12345678" are the same money. Collapsing kept
+  // one inner space, so the same UTR normalised to two keys and could be
+  // claimed/credited twice (per-branch ledger AND the estate-wide claim).
   return String(value ?? "")
-    .trim()
-    .replace(/\s+/g, " ")
+    .replace(/\s+/g, "")
     .toUpperCase();
 }
 

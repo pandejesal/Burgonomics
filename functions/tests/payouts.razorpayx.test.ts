@@ -757,6 +757,35 @@ describe("RazorpayX franchise payouts", () => {
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/payout_by_id_1`].status).toBe("processed");
   });
 
+  it("does not treat a month with EXACTLY the legacy scan cap of stamped orders as truncated", async () => {
+    // The probe read `limit(500)` and treated a FULL page as truncation, so a
+    // month with >=500 orders (a very ordinary month) blocked every payout
+    // forever - even with zero refunds. limit+1 fixes the exact-cap false
+    // positive.
+    enablePayoutsConfig();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const statementId = seedStatement({ version: 21, latestVersion: 21, complete: true });
+    for (let i = 0; i < 500; i += 1) {
+      savedDocs[`orders/ord_cap_${i}`] = {
+        id: `ord_cap_${i}`,
+        branchId: BRANCH,
+        createdAt: new Date(NOV.startMs + 60_000),
+        settlementEffectiveAtMs: NOV.startMs + 60_000,
+        status: { code: "COMPLETED" },
+        paymentChannel: "razorpay",
+        payment: { capturedAmountPaise: 1000 },
+      };
+    }
+    const { transport } = createFakeTransport();
+    let caught: any = null;
+    try {
+      await initiateSettlementPayout({ statementId, caller: OWNER, transport });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught?.code).not.toBe("PAYOUT_REFUND_NON_TERMINAL");
+  });
+
   it("refuses stale or incomplete statements and non-terminal refund requests", async () => {
     enablePayoutsConfig();
     seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });

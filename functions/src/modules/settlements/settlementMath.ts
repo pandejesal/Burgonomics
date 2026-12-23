@@ -437,6 +437,14 @@ export function isUnstampedSettlementOrder(order: any): boolean {
   }
   if (!isCashCompleted(order)) return false;
   const resolved = resolveBranchUpiAmount(order);
+  // An AMBIGUOUS total (evidence that cannot prove rupees-vs-paise) is still
+  // money: treating it as zero let an un-stamped cash sale pass the legacy
+  // probe, so the statement could be marked complete while its cash
+  // commission/GST and courier recovery were never deducted. The stamped path
+  // already excludes-and-flags these; the probe must block on them too.
+  if ((resolved as { ambiguous?: boolean } | null | undefined)?.ambiguous === true) {
+    return true;
+  }
   return Math.round(Number(resolved?.paise) || 0) > 0;
 }
 

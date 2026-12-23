@@ -356,6 +356,37 @@ describe("W8-R5-F2: one UTR is one payment regardless of the date typed", () => 
     expect(normalisePaymentReference("  utr-9x ")).toBe("UTR-9X");
   });
 
+  it("removes INNER whitespace too: a spaced bank UTR is the same money", async () => {
+    // "UTR 1234 5678" pasted from a statement and "UTR12345678" typed by hand
+    // used to normalise to two different keys (whitespace was collapsed, not
+    // removed), so the same transfer could be credited twice and the
+    // estate-wide one-UTR-one-branch claim was defeated.
+    expect(normalisePaymentReference("UTR 1234 5678")).toBe("UTR12345678");
+    expect(normalisePaymentReference(" utr\u00a012345678 ")).toBe("UTR12345678");
+
+    const statement = await makeStatement();
+    const half = Math.floor(statement.netPayablePaise / 2);
+    await markSettlementPaid({
+      statementId: statement.id,
+      reference: "UTR 1234 5678",
+      paidOn: "2026-12-03",
+      settledNetPaise: half,
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    await expect(
+      markSettlementPaid({
+        statementId: statement.id,
+        reference: "UTR12345678",
+        paidOn: "2026-12-05",
+        settledNetPaise: half,
+        caller: OWNER,
+        now: DEC_10TH,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
+    expect(savedDocs[ledgerPath(statement)].payments).toHaveLength(1);
+  });
+
   it("still treats an exact (reference, date) retry as a replay", async () => {
     const statement = await makeStatement();
     const half = Math.floor(statement.netPayablePaise / 2);

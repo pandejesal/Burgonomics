@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { assertPayoutsConfigured, config } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { db as defaultDb } from "../../core/firebase";
@@ -644,10 +644,13 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
         .where("branchId", "==", branchId)
         .where("createdAt", ">=", lower)
         .where("createdAt", "<", upper)
-        .limit(LEGACY_ORDER_SCAN_LIMIT)
+        // limit+1: a page of EXACTLY the cap is not truncation. Reading only
+        // `limit` rows and treating a full page as truncated blocked payouts
+        // forever for any month with >=500 orders, even with zero refunds.
+        .limit(LEGACY_ORDER_SCAN_LIMIT + 1)
     );
     const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
-    if (docs.length >= LEGACY_ORDER_SCAN_LIMIT) legacyScanTruncated = true;
+    if (docs.length > LEGACY_ORDER_SCAN_LIMIT) legacyScanTruncated = true;
     for (const doc of docs) {
       if (seenLegacyOrderIds.has(doc.id)) continue;
       const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
@@ -2890,26 +2893,44 @@ export async function probeSettlementPayout(params: {
       // Preserve every field of an existing marker (e.g. a negative-outstanding
       // marker) while guaranteeing a complete ManualRecoveryMarker shape;
       // the stale-claim fields themselves always reflect this probe.
-      const marker: ManualRecoveryMarker = {
-        ...completeMarker,
-        ...existingMarker,
-        payoutId: record.id,
-        detectedAtMs: now,
-        note: staleNote,
-      };
-      await ledgerRef.set(
-        {
-          manualRecoveryRequired: marker,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-      await captureErrorSnapshot({
-        source: "payments",
-        severity: "high",
-        message: `Stale payout claim ${record.id} (${record.branchId} ${record.monthKey}) has no gateway payout id or reference match — locked for MANUAL release; do not retry until confirmed in RazorpayX`,
-        branchId: record.branchId,
-      }).catch(() => undefined);
+      const existingReason =
+        typeof (existingMarker as any).reason === "string"
+          ? ((existingMarker as any).reason as string)
+          : "";
+      if (existingReason === "duplicate_payment_reference") {
+        // A settle/late-UTR hold names the payout that OWNS this reference.
+        // Overwriting its payoutId with this stale claim while its referenceKey
+        // still belongs to the other payout makes the hold unresolvable (both
+        // `resolveSettlementReferenceConflict(A)` and `(B)` refuse) - only a
+        // hand edit could clear it. Leave that hold exactly as written.
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Stale payout claim ${record.id} found, but the ledger's duplicate-payment reference hold belongs to another payout - leaving it intact`,
+          branchId: record.branchId,
+        }).catch(() => undefined);
+      } else {
+        const marker: ManualRecoveryMarker = {
+          ...completeMarker,
+          ...existingMarker,
+          payoutId: record.id,
+          detectedAtMs: now,
+          note: staleNote,
+        };
+        await ledgerRef.set(
+          {
+            manualRecoveryRequired: marker,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Stale payout claim ${record.id} (${record.branchId} ${record.monthKey}) has no gateway payout id or reference match - locked for MANUAL release; do not retry until confirmed in RazorpayX`,
+          branchId: record.branchId,
+        }).catch(() => undefined);
+      }
     }
 
     await payoutRef.set(
@@ -3176,15 +3197,45 @@ export async function reconcileUncertainPayouts(params: {
   // read every historical payout record (terminal included) on every tick and
   // discard them in memory — an unbounded, ever-growing read.
   const nonTerminalStatuses = Array.from(NON_TERMINAL_PAYOUT_STATUSES);
-  let reconcileQuery: any = firestore
-    .collection(SETTLEMENT_PAYMENTS)
-    .where("recordType", "==", "payout");
-  if (nonTerminalStatuses.length > 0 && nonTerminalStatuses.length <= 10) {
-    reconcileQuery = reconcileQuery.where("status", "in", nonTerminalStatuses);
+  // Page the reconciliation window by document id. A single fixed `limit(500)`
+  // re-probed the FIRST 500 non-terminal rows on every tick: with >=500 stuck
+  // records, anything later was never probed and its branch-month stayed
+  // blocked forever. A bounded cursor pass reaches later records while keeping
+  // each run's read cost predictable.
+  const RECONCILE_PAGE_SIZE = 500;
+  const RECONCILE_MAX_TOTAL = 2000;
+  const docs: any[] = [];
+  let reconcileCursor: any = null;
+  while (docs.length < RECONCILE_MAX_TOTAL) {
+    let pageQuery: any = firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .where("recordType", "==", "payout");
+    if (nonTerminalStatuses.length > 0 && nonTerminalStatuses.length <= 10) {
+      pageQuery = pageQuery.where("status", "in", nonTerminalStatuses);
+    }
+    if (typeof pageQuery?.orderBy === "function") {
+      // Document-id ordering is what makes startAfter progress. The admin SDK's
+      // sentinel is FieldPath.documentId(); a shim that does not project it
+      // still accepts the equivalent "__name__" magic field.
+      const fieldPathApi: any = FieldPath as any;
+      pageQuery = pageQuery.orderBy(
+        fieldPathApi && typeof fieldPathApi.documentId === "function"
+          ? fieldPathApi.documentId()
+          : "__name__"
+      );
+    }
+    if (reconcileCursor && typeof pageQuery?.startAfter === "function") {
+      pageQuery = pageQuery.startAfter(reconcileCursor);
+    }
+    if (typeof pageQuery?.limit === "function") pageQuery = pageQuery.limit(RECONCILE_PAGE_SIZE);
+    const pageSnap = await pageQuery.get();
+    const pageDocs: any[] = Array.isArray(pageSnap?.docs) ? pageSnap.docs : [];
+    docs.push(...pageDocs);
+    if (pageDocs.length < RECONCILE_PAGE_SIZE) break;
+    const lastDoc = pageDocs[pageDocs.length - 1];
+    if (!lastDoc || typeof pageQuery?.startAfter !== "function") break;
+    reconcileCursor = lastDoc;
   }
-  if (typeof reconcileQuery?.limit === "function") reconcileQuery = reconcileQuery.limit(500);
-  const snap = await reconcileQuery.get();
-  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
   const candidates = docs
     .map((d) => (typeof d.data === "function" ? d.data() : null) as PayoutRecord | null)
     .filter((r): r is PayoutRecord => !!r && NON_TERMINAL_PAYOUT_STATUSES.has(r.status));
