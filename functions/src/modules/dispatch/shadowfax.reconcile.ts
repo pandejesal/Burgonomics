@@ -17,7 +17,20 @@ import {
   type PendingDispatchCancel,
 } from "./dispatch.cancelPending";
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
-import { ACTIVE_SCAN_PAGE, scanActiveDocuments, staleEnough } from "./activeScan";
+import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
+
+/**
+ * Staleness for the Shadowfax poll: the LATER of the order's own touch and our
+ * last poll. `staleEnough` reads only `updatedAt`, and a no-patch poll writes
+ * `shadowfaxPolledAt` without touching `updatedAt` - those rows stayed
+ * permanently eligible and consumed the per-tick budget.
+ */
+function shadowfaxPollStaleEnough(order: any, nowMs: number, stalenessMs: number): boolean {
+  const toMs = (value: any): number =>
+    value?.toMillis ? value.toMillis() : Number(value) || 0;
+  const lastTouch = Math.max(toMs(order?.updatedAt), toMs(order?.shadowfaxPolledAt));
+  return nowMs - lastTouch >= stalenessMs;
+}
 
 /**
  * Shadowfax status-poll reconciliation (Hyperlocal Marketplace).
@@ -350,7 +363,12 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
         if (order.dispatchProvider !== "shadowfax") return false;
         const providerOrderId = String(order.dispatchOrderId ?? order.shadowfaxOrderId ?? "");
         if (!/^\d+$/.test(providerOrderId)) return false;
-        return staleEnough(order, now, SHADOWFAX_POLL_MIN_STALENESS_MS);
+        // Staleness must count OUR last poll too: a no-patch poll (an
+        // unmapped/older pull status) writes `shadowfaxPolledAt` but no
+        // `updatedAt`, so keying only on updatedAt left those rows permanently
+        // eligible - they consumed the whole 25-call budget every tick and
+        // starved genuinely stale rows behind them.
+        return shadowfaxPollStaleEnough(order, now, SHADOWFAX_POLL_MIN_STALENESS_MS);
       },
       SHADOWFAX_POLL_QUERY_LIMIT
     );
