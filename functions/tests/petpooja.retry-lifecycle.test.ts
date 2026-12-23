@@ -261,6 +261,47 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("dead-letters a permanent 4xx in-band refusal instead of burning the retry budget", async () => {
+    // A 4xx (other than 408/425/429) is the POS refusing the payload itself -
+    // an item/token/mapping fix, not a transient fault. Re-POSTing it 5 times
+    // over ~75 minutes only delays the operator's fix and ends in the same
+    // manual KOT.
+    const baseTime = 1700000000000;
+    vi.useFakeTimers();
+    vi.setSystemTime(baseTime);
+
+    savedDocs["orders/ord_perm_refusal"] = {
+      id: "ord_perm_refusal",
+      paymentChannel: "cash",
+      fulfillment: "takeaway", payment: { method: "cod" },
+      branchId: "branch_ahmedabad_1",
+      customerName: "Permanent Refusal Test",
+      customerPhone: "+919825000009",
+      items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Burger", price: 200, quantity: 1 }],
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 212.5, gst: 12.5 },
+      status: "pending",
+      petpoojaStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+      createdAt: baseTime - 60000,
+    };
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({ success: "0", message: "Item not found" }),
+    });
+
+    const tick = await retryPendingPetpoojaOrdersWorker();
+    const doc = savedDocs["orders/ord_perm_refusal"];
+    expect(doc.petpoojaStatus).toBe("failed");
+    expect(doc.petpoojaSyncStatus).toBe("failed");
+    expect(doc.kotSyncFailed).toBe(true);
+    // No retry schedule and no budget burn: the only useful action is manual.
+    expect(doc.petpoojaNextRetryAtMs ?? null).toBeNull();
+    expect(doc.petpoojaRetryCount ?? 0).toBe(0);
+    expect(tick.retriedCount).toBe(0);
+  });
+
   it("handles busy competitor during scheduler retry without clobbering active push or claiming success", async () => {
     const baseTime = 1700000000000;
     vi.useFakeTimers();

@@ -4339,9 +4339,14 @@ export async function pushOrderToPetpooja(
           // PROVEN REJECTION: the POS ANSWERED and refused IN-BAND. This is the
           // only POST outcome that may be retried automatically.
           const rejected: any = new Error(
-            `Petpooja KOT push HTTP ${statusLabel} — ${vendorMessage}`.slice(0, 200)
+            `Petpooja KOT push HTTP ${statusLabel} - ${vendorMessage}`.slice(0, 200)
           );
           rejected.petpoojaKotProvenRejection = true;
+          // Carried so the park policy can tell a PERMANENT 4xx refusal (a
+          // mapping/token fix, never a retry) from a transient one.
+          if (typeof response.status === "number") {
+            rejected.petpoojaHttpStatus = response.status;
+          }
           throw rejected;
         }
       }
@@ -4583,11 +4588,30 @@ export async function pushOrderToPetpooja(
                 },
               ])
             : null;
-    const parkedStatus = structural ? "blocked_configuration" : "pending_retry";
+    const kotFailureClass = classifyKotFailure(err);
+    const rejectionHttpStatus = Number((err as any)?.petpoojaHttpStatus);
+    // A 4xx in-band refusal (other than the genuinely retryable 408/425/429) is
+    // PERMANENT: re-POSTing the identical payload can never succeed, so burning
+    // the full budget (5 attempts over ~75 min) only delays the fix the operator
+    // must make (token/mapping) and ends in the same manual KOT. Dead-letter it
+    // immediately instead of retrying a refusal that will never change.
+    const permanentRejection =
+      structural !== true &&
+      kotFailureClass !== "ambiguous" &&
+      Number.isFinite(rejectionHttpStatus) &&
+      rejectionHttpStatus >= 400 &&
+      rejectionHttpStatus < 500 &&
+      ![408, 425, 429].includes(rejectionHttpStatus);
+    const definitiveFailure = structural || permanentRejection;
+    const parkedStatus = definitiveFailure
+      ? structural
+        ? "blocked_configuration"
+        : "failed"
+      : "pending_retry";
     // Attempt number for the snapshot only. The retry count itself is written
     // ONLY inside the guarded transaction, from its fresh read (W2-R6-F2: there
     // is no unguarded fallback write any more).
-    let retryForSnapshot = structural
+    let retryForSnapshot = definitiveFailure
       ? Number(order.petpoojaRetryCount) || 0
       : (Number(order.petpoojaRetryCount) || 0) + 1;
 
@@ -4601,7 +4625,6 @@ export async function pushOrderToPetpooja(
     // own pre-POST checks) may be retried. The crash lane
     // (petpooja.scheduler) already parks ambiguous shapes
     // `reconciliation_required` with NO new POST; the in-process path agrees.
-    const kotFailureClass = classifyKotFailure(err);
     const kotTransportAmbiguous = !structural && kotFailureClass === "ambiguous";
 
     // F3: the ack landed but we could not persist it. This write is the
@@ -4677,7 +4700,7 @@ export async function pushOrderToPetpooja(
             tx.set(orderDoc.ref, parkTransportAmbiguous(), { merge: true });
             return "parked_ambiguous";
           }
-          const freshRetry = structural
+          const freshRetry = definitiveFailure
             ? Number(data?.petpoojaRetryCount) || 0
             : (Number(data?.petpoojaRetryCount) || 0) + 1;
           retryForSnapshot = freshRetry;
@@ -4692,11 +4715,11 @@ export async function pushOrderToPetpooja(
               // can never disagree. A structural refusal
               // (blocked_configuration) is not retried at all, so it carries no
               // schedule.
-              petpoojaNextRetryAtMs: structural
+              petpoojaNextRetryAtMs: definitiveFailure
                 ? null
                 : petpoojaRetryScheduledAtMs(freshRetry),
               lastPetpoojaError: err.message,
-              ...(structural ? { kotSyncFailed: true } : {}),
+              ...(definitiveFailure ? { kotSyncFailed: true } : {}),
               petpoojaPushClaimedAt: null,
               petpoojaClaimedAt: null,
               updatedAt: FieldValue.serverTimestamp(),
