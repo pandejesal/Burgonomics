@@ -527,6 +527,24 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
     expect(h.unsubscribeFromTopic).toHaveBeenCalledTimes(3);
   });
 
+  it("a rejected subscribe call is one failed topic, never a 500 nor a fake ledger entry", async () => {
+    // One rejected FCM call used to reject the whole Promise.all: the route
+    // answered 500 and the topics that DID subscribe were never recorded.
+    h.subscribeToTopic.mockImplementationOnce(async () => {
+      throw new Error("FCM subscribe failed");
+    });
+    const res = await post(
+      "/notifications/subscribe",
+      { token: "device_staff", topics },
+      "staffStaleA"
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: false, failures: 1, subscribed: [] });
+    // The ledger must not claim a topic that never landed.
+    const ledger = h.docs.get("device_tokens/device_staff") ?? {};
+    expect(ledger.topics ?? []).not.toContain("branch_branch_b_orders");
+  });
+
   it("a demoted brand token cannot subscribe to the stale brand branch", async () => {
     const res = await post(
       "/notifications/subscribe",

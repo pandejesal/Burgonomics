@@ -4056,11 +4056,17 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
       res.status(403).json({ error: "token belongs to a different user" });
       return;
     }
-    const results = await Promise.all(
+    // allSettled, not all: one rejected topic call used to 500 the whole route
+    // and skip the ledger write for the topics that DID subscribe. Report the
+    // per-topic truth instead (`subscribed` = landed only).
+    const settled = await Promise.allSettled(
       clean.map((topic) => messaging.subscribeToTopic(token, topic))
     );
-    const failures = results.filter((r) => r.failureCount > 0).length;
-    const subscribed = clean.filter((_, index) => !results[index]?.failureCount);
+    const subscribed = clean.filter((_, index) => {
+      const result: any = settled[index];
+      return result?.status === "fulfilled" && !(result.value?.failureCount > 0);
+    });
+    const failures = clean.length - subscribed.length;
     if (subscribed.length > 0) {
       // Track the credential's topic membership server-side: FCM exposes no
       // reverse lookup, so an account deletion/demotion can release only what
@@ -4078,7 +4084,7 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
         /* best effort: the subscription itself already landed */
       }
     }
-    res.status(200).json({ success: failures === 0, subscribed: clean, failures });
+    res.status(200).json({ success: failures === 0, subscribed, failures });
   } catch (err: any) {
     respondInternalError(res, err, {
       scope: "notifications/subscribe",
@@ -4123,11 +4129,16 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
       res.status(403).json({ error: "token belongs to a different user" });
       return;
     }
-    const results = await Promise.all(
+    // Same allSettled rule as subscribe: a rejected call is one failed topic,
+    // not a 500 that leaves the ledger stale for the topics that did release.
+    const settled = await Promise.allSettled(
       clean.map((topic) => messaging.unsubscribeFromTopic(token, topic))
     );
-    const failures = results.filter((r) => r.failureCount > 0).length;
-    const unsubscribed = clean.filter((_, index) => !results[index]?.failureCount);
+    const unsubscribed = clean.filter((_, index) => {
+      const result: any = settled[index];
+      return result?.status === "fulfilled" && !(result.value?.failureCount > 0);
+    });
+    const failures = clean.length - unsubscribed.length;
     if (unsubscribed.length > 0) {
       // Prune the ledger too. Non-fatal: a surviving entry only widens a later
       // cleanup's release set (a superset is safe), while a 500 here would
@@ -4144,7 +4155,7 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
         /* best effort */
       }
     }
-    res.status(200).json({ success: failures === 0, unsubscribed: clean, failures });
+    res.status(200).json({ success: failures === 0, unsubscribed, failures });
   } catch (err: any) {
     respondInternalError(res, err, {
       scope: "notifications/unsubscribe",
