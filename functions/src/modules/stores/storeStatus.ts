@@ -505,6 +505,31 @@ export async function setStaffStoreStatus(
     throw new Error("Store status could not be updated atomically — nothing was saved.");
   }
 
+  // The customer-facing ordering gate is a config mutation like every audited
+  // sibling (claims/roles, suspension, bank details, settlements), but this path
+  // recorded no actor identity anywhere except mutable fields on the store doc.
+  // Best-effort: an audit failure never fails the (already committed) gate change.
+  try {
+    const { writeAuditLog } = await import("../audit/auditLog");
+    await writeAuditLog({
+      actorUid: (caller as any)?.uid ?? null,
+      actorEmail: (caller as any)?.email ?? null,
+      action: "store_status_changed",
+      targetType: "store",
+      targetId: storefront.storeId,
+      metadata: {
+        branchId,
+        status,
+        isOpen: desiredOpen,
+        storeStatusOverride: override,
+        reason: boundedReason,
+        source: override ? "staff_close" : "staff_open",
+      },
+    });
+  } catch (err: any) {
+    console.warn("[Stores] status audit write failed (non-blocking):", err?.message || err);
+  }
+
   return {
     success: true,
     branchId,

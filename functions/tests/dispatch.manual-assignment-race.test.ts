@@ -565,6 +565,24 @@ describe("no provider path may book after an in-house rider wins", () => {
     expect(Object.keys(savedDocs).filter((key) => key.startsWith("dispatch_order_map/"))).toHaveLength(0);
   });
 
+  it("refuses to paste a Porter id that is already bound to a different order", async () => {
+    seedOrder("ord_paste_victim");
+    seedOrder("ord_paste_attacker");
+    // The victim outlet's live booking id, bound in the shared map.
+    savedDocs["porter_order_map/PRTR-FOREIGN-9"] = { orderId: "ord_paste_victim", branchId: "b1" };
+
+    await expect(
+      savePorterManualBooking({ orderId: "ord_paste_attacker", porterOrderId: "PRTR-FOREIGN-9" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "PORTER_ORDER_ALREADY_BOUND" });
+
+    // Nothing was rebound: the map is the resolution authority for every Porter
+    // callback, so an unconditional merge let staff redirect another outlet's
+    // rider events onto their own order.
+    expect(savedDocs["porter_order_map/PRTR-FOREIGN-9"].orderId).toBe("ord_paste_victim");
+    expect(docOf("ord_paste_attacker").porterOrderId).toBeUndefined();
+    expect(docOf("ord_paste_attacker").deliveryStatus).toBeUndefined();
+  });
+
   it("generic claimDispatch re-checks terminal state inside the transaction (stale pre-read)", async () => {
     seedOrder("ord_terminal_race"); // pre-read: ready
     control.txReadSnapshot = { deliveryStatus: "delivered" };

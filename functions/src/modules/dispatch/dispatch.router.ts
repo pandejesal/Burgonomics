@@ -59,7 +59,12 @@ import {
 } from "./providers/cashCollection";
 import { borzoAdapter } from "./providers/borzo.adapter";
 import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
-import { writeDispatchOrderMap } from "./dispatchOrderMap";
+import {
+  DISPATCH_MAP,
+  DISPATCH_MAP_PROVIDER,
+  providerQualifiedDispatchId,
+  writeDispatchOrderMap,
+} from "./dispatchOrderMap";
 import { shadowfaxAdapter, cancelShadowfaxOrder } from "./providers/shadowfax.adapter";
 import { porterAdapter } from "./providers/porter.adapter";
 import {
@@ -2522,6 +2527,48 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     err.code = "ORDER_NOT_FOUND";
     return err;
   };
+  /**
+   * A pasted Porter id must be UNCLAIMED or already THIS order. The order map
+   * is the RESOLUTION AUTHORITY for every Porter callback, so an unconditional
+   * `merge` write let staff at one outlet re-point another outlet's live booking
+   * id at their own order: that outlet's rider events would then resolve here
+   * (showing a foreign rider to this customer while the real order goes silent).
+   * An unreadable map cannot prove the id is free, so it fails closed.
+   */
+  const porterIdClaimedBy = async (tx?: any): Promise<string | null> => {
+    const targets = [
+      [DISPATCH_MAP_PROVIDER, providerQualifiedDispatchId("porter", pid)],
+      [DISPATCH_MAP, pid],
+      ["porter_order_map", pid],
+    ] as const;
+    for (const [collection, id] of targets) {
+      const ref = db.collection(collection).doc(id);
+      let snap: any;
+      try {
+        snap = tx ? await tx.get(ref) : await ref.get();
+      } catch {
+        const err: any = new Error(
+          "This Porter order could not be checked - nothing was changed. Try again."
+        );
+        err.statusCode = 503;
+        err.code = "PORTER_ORDER_MAP_UNREADABLE";
+        throw err;
+      }
+      const data = snap?.exists ? snap.data() : undefined;
+      const boundId = typeof data?.orderId === "string" ? data.orderId : "";
+      if (boundId && boundId !== orderId) return boundId;
+    }
+    return null;
+  };
+  const porterIdBoundElsewhereError = (boundOrderId: string) => {
+    const err: any = new Error(
+      "This Porter order is already bound to a different order - it cannot be pasted here. Open that order or book a new Porter order."
+    );
+    err.statusCode = 409;
+    err.code = "PORTER_ORDER_ALREADY_BOUND";
+    err.boundOrderId = boundOrderId;
+    return err;
+  };
 
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
@@ -2569,7 +2616,11 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       // Both claim classes block (generic book claim AND Porter's own
       // direct-tap claim — the identical pair claimDispatch checks).
       if (isFreshGenericPending(d) || isFreshPorterPending(d)) return { busy: true as const };
-      // The mirror base is the FRESH delivery snapshot — never the pre-read.
+      // The pasted id must be free (or already this order): the map is the
+      // resolution authority for every Porter callback.
+      const claimedBy = await porterIdClaimedBy(tx);
+      if (claimedBy) return { boundElsewhere: claimedBy };
+      // The mirror base is the FRESH delivery snapshot - never the pre-read.
       tx.set(orderDoc.ref, buildPasteWrite(d.delivery), { merge: true });
       return { ok: true as const };
     });
@@ -2579,6 +2630,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     if (outcome?.inHouse) throw inHouseAssignmentError();
     if (outcome?.needsReconciliation) throw dispatchReconciliationRequiredError();
     if (outcome?.foreignDispatch) throw foreignDispatchError(outcome.foreignDispatch);
+    if (outcome?.boundElsewhere) throw porterIdBoundElsewhereError(outcome.boundElsewhere);
     if (outcome?.busy) throw dispatchInProgressError();
     // Fail closed on an unrecognised outcome: a future return shape must not
     // silently degrade to "maps written, success reported, order unflipped".
@@ -2616,6 +2668,8 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       throw foreignDispatchError(pasteOrder);
     }
     if (isFreshGenericPending(pasteOrder) || isFreshPorterPending(pasteOrder)) throw dispatchInProgressError();
+    const claimedBy = await porterIdClaimedBy();
+    if (claimedBy) throw porterIdBoundElsewhereError(claimedBy);
     await orderDoc.ref.set(buildPasteWrite(pasteOrder.delivery), { merge: true });
   }
 
