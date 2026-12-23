@@ -1304,8 +1304,20 @@ describe("dispatch webhooks (DR10)", () => {
     expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(0);
   });
 
-  it("parks stale non-terminal events (>15min old) instead of rewinding newer order state", async () => {
-    seedOrder("ord_stale", { deliveryStatus: "in_transit" });
+  it("lets the provider clock decide for a stale RETRY so an unapplied event can still apply", async () => {
+    // The old wall-clock gate parked this retry and answered 200, ending the
+    // provider's retries for an event we had never applied (Borzo has no poller).
+    // With a scoped clock 40 min old and this event 20 min old, the event is
+    // NEWER than what was applied: it must apply.
+    seedOrder("ord_stale", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-DEL-1",
+      lastProviderEventAtMs: Date.now() - 40 * 60 * 1000,
+      lastProviderEventDispatchOrderId: "BZ-DEL-1",
+      branchId: "branch_ahmedabad_1",
+    });
+    savedDocs["dispatch_order_map/BZ-DEL-1"] = { orderId: "ord_stale", provider: "borzo" };
     const payload = {
       event: "RIDER_CANCELLED",
       order_id: "BZ-DEL-1",
@@ -1315,7 +1327,79 @@ describe("dispatch webhooks (DR10)", () => {
     const raw = JSON.stringify(payload);
     await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
 
-    expect(docOf("ord_stale").deliveryStatus).toBe("in_transit"); // no rewind
+    expect(docOf("ord_stale").deliveryStatus).toBe("rider_cancelled");
+    expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(0);
+  });
+
+  it("still parks an ancient state-changing event when NO scoped clock exists", async () => {
+    seedOrder("ord_stale_empty_clock", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-DEL-2",
+      branchId: "branch_ahmedabad_1",
+    });
+    savedDocs["dispatch_order_map/BZ-DEL-2"] = {
+      orderId: "ord_stale_empty_clock",
+      provider: "borzo",
+    };
+    const payload = {
+      event: "RIDER_CANCELLED",
+      order_id: "BZ-DEL-2",
+      reason: "Rider too busy",
+      timestamp: Date.now() - 20 * 60 * 1000,
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(docOf("ord_stale_empty_clock").deliveryStatus).toBe("in_transit");
+    const parkKeys = keysWithPrefix("unmatched_dispatch_events/");
+    expect(parkKeys).toHaveLength(1);
+    expect(savedDocs[parkKeys[0]]).toMatchObject({ reason: "stale_provider_event" });
+  });
+
+  it("still refuses an event OLDER than the applied one", async () => {
+    seedOrder("ord_clock_older", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-DEL-3",
+      lastProviderEventAtMs: Date.now() - 10 * 60 * 1000,
+      lastProviderEventDispatchOrderId: "BZ-DEL-3",
+      branchId: "branch_ahmedabad_1",
+    });
+    savedDocs["dispatch_order_map/BZ-DEL-3"] = { orderId: "ord_clock_older", provider: "borzo" };
+    const payload = {
+      event: "RIDER_CANCELLED",
+      order_id: "BZ-DEL-3",
+      reason: "old news",
+      timestamp: Date.now() - 20 * 60 * 1000,
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(docOf("ord_clock_older").deliveryStatus).toBe("in_transit");
+    const parkKeys = keysWithPrefix("unmatched_dispatch_events/");
+    expect(parkKeys).toHaveLength(1);
+    expect(savedDocs[parkKeys[0]]).toMatchObject({ reason: "stale_provider_event" });
+  });
+
+  it("still parks a FUTURE-skewed state-changing event (clock poisoning)", async () => {
+    seedOrder("ord_future", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-DEL-4",
+      branchId: "branch_ahmedabad_1",
+    });
+    savedDocs["dispatch_order_map/BZ-DEL-4"] = { orderId: "ord_future", provider: "borzo" };
+    const payload = {
+      event: "RIDER_CANCELLED",
+      order_id: "BZ-DEL-4",
+      reason: "clock skew",
+      timestamp: Date.now() + 10 * 60 * 1000,
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    expect(docOf("ord_future").deliveryStatus).toBe("in_transit");
     const parkKeys = keysWithPrefix("unmatched_dispatch_events/");
     expect(parkKeys).toHaveLength(1);
     expect(savedDocs[parkKeys[0]]).toMatchObject({ reason: "stale_event" });

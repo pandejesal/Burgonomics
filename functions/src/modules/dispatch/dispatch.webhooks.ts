@@ -1340,14 +1340,23 @@ export async function handleDispatchWebhook(
     }
   };
 
-  // Freshness: a stale retry must not rewind newer order state. DELIVERED is
-  // the exception: it is forward-only, and the terminal guard below still
-  // refuses it on a cancelled booking. Borzo has no status poller, so parking
-  // a late completion left the order in transit forever and COD unsettled.
+  // Freshness: a stale event must not rewind newer order state. Past-stale is
+  // fenced here only for LOCATION-ONLY noise; a state-changing event lets the
+  // in-transaction provider clock decide (a vendor RETRY carries the ORIGINAL
+  // timestamp, so re-parking it on our wall clock answered 200 and ended the
+  // retries of an event we never applied - Borzo has no poller). DELIVERED stays
+  // exempt: it is forward-only and the terminal guard still refuses it on a
+  // cancelled booking. FUTURE skew stays fenced for every event because the
+  // transaction stamps `lastProviderEventAtMs` from this timestamp, and a future
+  // stamp would park every later genuine event as stale.
   const eventTs = eventTimestampMs(payload);
+  const locationOnly = event === "RIDER_LOCATION_UPDATE";
   if (eventTs !== null && event !== "DELIVERED") {
     const skew = Date.now() - eventTs;
-    if (skew > DISPATCH_WEBHOOK_FRESHNESS_MS || skew < -DISPATCH_WEBHOOK_FUTURE_SKEW_MS) {
+    if (
+      (skew > DISPATCH_WEBHOOK_FRESHNESS_MS && locationOnly) ||
+      skew < -DISPATCH_WEBHOOK_FUTURE_SKEW_MS
+    ) {
       log(`Stale event ${rawEvent} parked (skew ${Math.round(skew / 1000)}s)`);
       await parkDispatchEvent(
         provider,
@@ -2271,14 +2280,19 @@ export async function handleDispatchWebhook(
       // hash, so a distinct event at the same instant may legitimately advance
       // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
       // stale; terminal/containment are re-checked BEFORE this clock guard.
-      if (
+      const clockDecides =
         Number.isFinite(stored) &&
-        storedScope &&
-        clockDispatchOrderId &&
-        storedScope === clockDispatchOrderId &&
-        eventTs < stored
-      )
+        Boolean(storedScope) &&
+        Boolean(clockDispatchOrderId) &&
+        storedScope === clockDispatchOrderId;
+      if (clockDecides && eventTs < stored) return { kind: "stale_event" };
+      // No scoped clock to compare with (first event, legacy row, or a
+      // rebooked/superseded booking): fall back to the wall clock so an ancient
+      // first event can never apply blind. A RETRY still carries the original
+      // timestamp; this is deliberately not a retryable class.
+      if (!clockDecides && Date.now() - eventTs > DISPATCH_WEBHOOK_FRESHNESS_MS) {
         return { kind: "stale_event" };
+      }
     }
 
     const eventPatch = computeWebhookEventPatch(
