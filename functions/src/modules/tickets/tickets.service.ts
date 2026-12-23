@@ -548,10 +548,15 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
 }
 
 /**
- * Generates human-friendly ticket numbers like TICK-2026-8942
+ * Generates human-friendly ticket numbers like TICK-2026-8942.
+ *
+ * The year is the IST year, not the runtime's: Cloud Run runs UTC, so a ticket
+ * created between 00:00 and 05:30 IST on 1 January was stamped with the
+ * PREVIOUS year. Uniqueness comes from the random suffix; the year is display.
  */
 function generateTicketNumber(): string {
-  const year = new Date().getFullYear();
+  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const year = ist.getUTCFullYear();
   const rand = Math.floor(1000 + Math.random() * 9000);
   return `TICK-${year}-${rand}`;
 }

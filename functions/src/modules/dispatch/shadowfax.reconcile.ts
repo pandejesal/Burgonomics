@@ -883,7 +883,7 @@ async function clearPendingShadowfaxReadySignal(
 export async function signalShadowfaxDispatchReady(
   orderId: string,
   order: Record<string, any>
-): Promise<{ sent: boolean; reason?: string }> {
+): Promise<{ sent: boolean; reason?: string; retryable?: boolean }> {
   if (!isShadowfaxBookingLive(order)) {
     try {
       await clearPendingShadowfaxReadySignal(orderId, order, "not_live");
@@ -955,6 +955,21 @@ export async function signalShadowfaxDispatchReady(
     return { sent: true };
   } catch (err: any) {
     const message = String(err?.message || err).slice(0, 300);
+    // The provider adapter classifies HTTP status: `kind: "not_serviced"` means
+    // a 4xx that will fail identically on every retry, `"transient"` a 5xx/401/
+    // 403/429/network fault. Only the PERMANENT kind is dead-lettered; an
+    // outage must never strand live orders.
+    const kind = (err as any)?.kind;
+    const statusCode = Number((err as any)?.statusCode ?? (err as any)?.status);
+    const retryable = kind
+      ? kind === "transient"
+      : !(
+          Number.isFinite(statusCode) &&
+          statusCode >= 400 &&
+          statusCode < 500 &&
+          statusCode !== 408 &&
+          statusCode !== 429
+        );
     console.warn(
       `[Shadowfax Ready] dispatch-ready failed for order ${orderId} (kitchen bump already committed, signal left retryable):`,
       message
@@ -984,7 +999,7 @@ export async function signalShadowfaxDispatchReady(
         writeErr?.message || writeErr
       );
     }
-    return { sent: false, reason: "provider_error" };
+    return { sent: false, reason: "provider_error", retryable };
   }
 }
 
@@ -994,16 +1009,25 @@ export interface ShadowfaxReadyRetryResult {
   failedCount: number;
 }
 
-/** Safety stop for dead-marker cleanup pages in one scheduler tick. */
+/** Attempts after which a PERMANENT (4xx) ready-signal rejection is
+ * dead-lettered. Transient 5xx/network failures never dead-letter (an outage
+ * must not strand live orders); they simply retry on the next tick.
+ */
+export const SHADOWFAX_MAX_READY_ATTEMPTS = 3;
+
+/** Safety stop for dead-marker cleanup passes in one scheduler tick. */
 const SHADOWFAX_READY_RETRY_MAX_PAGES = 10;
 
 /**
  * Resends dispatch-ready for signals that never landed. Same 5-minute schedule
  * as the status poll; bounded per tick; each retry reuses the ORIGINAL
- * timestamp so the rider learns the real ready time. Dead pending markers are
- * cleared by `signalShadowfaxDispatchReady` and the query is re-run (up to a
- * bounded number of pages) so healthy signals behind them are not starved by
- * the 25-row limit; transient provider errors stay pending for the next tick.
+ * timestamp so the rider learns the real ready time.
+ *
+ * The pending set is walked with the shared document cursor so a full page of
+ * permanently failing rows cannot hide the tail, and every pass is re-run after
+ * dead markers are cleared so healthy signals behind them are still reached in
+ * this tick. A row that keeps getting a PERMANENT 4xx is dead-lettered with a
+ * HIGH snapshot instead of occupying the head for ever.
  */
 export async function retryPendingShadowfaxReadySignals(): Promise<ShadowfaxReadyRetryResult> {
   const result: ShadowfaxReadyRetryResult = { scanned: 0, retriedCount: 0, failedCount: 0 };
@@ -1011,29 +1035,28 @@ export async function retryPendingShadowfaxReadySignals(): Promise<ShadowfaxRead
 
   const seen = new Set<string>();
   let providerAttempts = 0;
-  for (let page = 0; page < SHADOWFAX_READY_RETRY_MAX_PAGES; page++) {
+  for (let pass = 0; pass < SHADOWFAX_READY_RETRY_MAX_PAGES; pass += 1) {
     if (providerAttempts >= SHADOWFAX_POLL_QUERY_LIMIT) break;
-    let snap: any;
-    try {
-      snap = await db
-        .collection("orders")
-        .where("shadowfaxDispatchReady.pending", "==", true)
-        .limit(SHADOWFAX_POLL_QUERY_LIMIT)
-        .get();
-    } catch (err: any) {
-      console.error("[Shadowfax Ready] query failed:", err?.message || err);
-      return result;
-    }
-    const docs = snap?.docs || [];
-    if (docs.length === 0) break;
+    const pendingDocs = await scanActiveDocuments(
+      (startAfterDoc?: any) => {
+        const base = db
+          .collection("orders")
+          .where("shadowfaxDispatchReady.pending", "==", true)
+          .limit(ACTIVE_SCAN_PAGE);
+        return startAfterDoc ? (base as any).startAfter(startAfterDoc) : base;
+      },
+      (order: any) => order?.shadowfaxDispatchReady?.pending === true,
+      SHADOWFAX_POLL_QUERY_LIMIT
+    );
     let sawUnseen = false;
-    for (const doc of docs) {
+    for (const doc of pendingDocs) {
       if (seen.has(doc.id)) continue;
       seen.add(doc.id);
       sawUnseen = true;
       result.scanned++;
       const order = doc.data ? doc.data() : undefined;
       if (!order) continue;
+      const attempts = Number(order.shadowfaxDispatchReady?.attempts || 0);
       const outcome = await signalShadowfaxDispatchReady(doc.id, order);
       if (outcome.sent) {
         result.retriedCount++;
@@ -1041,14 +1064,68 @@ export async function retryPendingShadowfaxReadySignals(): Promise<ShadowfaxRead
       } else if (outcome.reason === "provider_error") {
         result.failedCount++;
         providerAttempts++;
+        if (!outcome.retryable && attempts + 1 >= SHADOWFAX_MAX_READY_ATTEMPTS) {
+          await parkDeadShadowfaxReadySignal(doc.id, order, attempts + 1, "provider_error_permanent");
+        }
       }
     }
-    // A full page that was entirely already-seen pending rows means no dead
-    // row was cleared this pass (e.g. all transient failures): stop paging.
+    // A full pass of already-seen pending rows means nothing was cleared and no
+    // new row can appear behind them: stop paging.
     if (!sawUnseen) break;
-    if (docs.length < SHADOWFAX_POLL_QUERY_LIMIT) break;
+    if (pendingDocs.length < SHADOWFAX_POLL_QUERY_LIMIT) break;
   }
   return result;
+}
+
+/**
+ * Dead-letter a ready signal that cannot reach the provider. Staying `pending`
+ * for ever both hid the failure and starved healthy rows behind it; staff get a
+ * HIGH snapshot naming the order.
+ */
+async function parkDeadShadowfaxReadySignal(
+  orderId: string,
+  order: Record<string, any>,
+  attempts: number,
+  reason: string
+): Promise<void> {
+  try {
+    const previous = order.shadowfaxDispatchReady ?? {};
+    await db
+      .collection("orders")
+      .doc(orderId)
+      .set(
+        {
+          shadowfaxDispatchReady: {
+            pending: false,
+            clientOrderId: previous.clientOrderId ?? null,
+            timestamp: previous.timestamp ?? null,
+            sentAtBookingId: null,
+            attempts,
+            lastError: previous.lastError ?? null,
+            deadLetteredAt: FieldValue.serverTimestamp(),
+            deadLetterReason: reason,
+          },
+        },
+        { merge: true }
+      );
+    try {
+      const { captureErrorSnapshot } = await import("../../core/errors");
+      await captureErrorSnapshot({
+        source: "dispatch",
+        severity: "high",
+        message: `Shadowfax dispatch-ready dead-lettered for order ${orderId} after ${attempts} provider errors - the rider never received the ready signal; resend manually or rebook`,
+        orderId,
+        branchId: order.branchId,
+      });
+    } catch {
+      // Alert is best-effort; the durable marker is the record.
+    }
+  } catch (err: any) {
+    console.warn(
+      `[Shadowfax Ready] could not dead-letter order ${orderId}:`,
+      err?.message || err
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

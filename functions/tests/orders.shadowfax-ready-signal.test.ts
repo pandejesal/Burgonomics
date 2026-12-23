@@ -289,6 +289,41 @@ describe("Shadowfax dispatch-ready on the KDS ready bump", () => {
     });
   });
 
+  it("dead-letters a PERMANENT rejection so the next tick can reach rows behind the head", async () => {
+    // 26 pending rows with a permanent 4xx (bad client_order_id): the old lane
+    // re-queried the same first 25 every tick forever, so row 26 never even got
+    // an attempt. Permanent rejections now dead-letter at 3 attempts.
+    for (let i = 0; i < 26; i += 1) {
+      const id = `ord_sfx_ready_dead_${String(i).padStart(2, "0")}`;
+      seedPreparing(id, {
+        shadowfaxDispatchReady: {
+          pending: true,
+          clientOrderId: "cr_0123456789abcdef_3",
+          timestamp: "2026-11-02T05:10:00.000Z",
+          attempts: 2,
+          lastError: "shadowfax HTTP 400 (client_order_id unknown)",
+        },
+      });
+    }
+    fetchHandler = () => okJson({ detail: "client_order_id unknown" }, 400);
+
+    const tick1 = await retryPendingShadowfaxReadySignals();
+    expect(tick1.failedCount).toBe(25);
+    const head = Array.from({ length: 25 }, (_, i) =>
+      docOf(`ord_sfx_ready_dead_${String(i).padStart(2, "0")}`),
+    );
+    expect(head.every((row) => row.shadowfaxDispatchReady.pending === false)).toBe(true);
+    expect(docOf("ord_sfx_ready_dead_25").shadowfaxDispatchReady.pending).toBe(true);
+
+    // The dead letters are gone from the query, so the tail row is attempted.
+    const tick2 = await retryPendingShadowfaxReadySignals();
+    expect(tick2.scanned).toBe(1);
+    expect(docOf("ord_sfx_ready_dead_25").shadowfaxDispatchReady).toMatchObject({
+      pending: false,
+      deadLetterReason: "provider_error_permanent",
+    });
+  });
+
   it("makes no provider call for a Borzo order", async () => {
     seedPreparing("ord_borzo_ready", {
       dispatchProvider: "borzo",

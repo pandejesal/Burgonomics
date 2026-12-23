@@ -3432,6 +3432,8 @@ export interface ScheduledPayoutsWorkerResult {
   skipped: boolean;
   reason?: string;
   monthKey?: string;
+  /** Months this tick examined (primary first). Older months are catch-up. */
+  monthsAttempted?: string[];
   paid: string[];
   inFlight: string[];
   manualRecovery: ManualRecoveryMarker[];
@@ -3494,60 +3496,81 @@ export async function runScheduledPayoutsWorker(
   const wantedBranches =
     input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;
 
-  const snap = await firestore
-    .collection(SETTLEMENT_STATEMENTS)
-    .where("monthKey", "==", monthKey)
-    .get();
-  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
-  const latestByBranch = new Map<string, SettlementStatement>();
-  for (const doc of docs) {
-    const stmt = asStatement(typeof doc.data === "function" ? doc.data() : null);
-    if (!stmt) continue;
-    if (wantedBranches && !wantedBranches.has(stmt.branchId)) continue;
-    const prev = latestByBranch.get(stmt.branchId);
-    if (!prev || Number(stmt.version) > Number(prev.version)) {
-      latestByBranch.set(stmt.branchId, stmt);
-    }
-  }
-
   const paid: string[] = [];
   const inFlight: string[] = [];
   const manualRecovery: ManualRecoveryMarker[] = [];
   const skippedStatements: Array<{ statementId: string; reason: string }> = [];
   const failed: Array<{ statementId: string; error: string }> = [];
 
-  for (const statement of latestByBranch.values()) {
-    try {
-      const outcome = await initiateSettlementPayout({
-        statementId: statement.id,
-        caller: { uid: "payout-scheduler", role: "brand_owner" },
-        transport: input.transport,
-        db: firestore,
-        now,
-      });
-      if (outcome.payout.status === "processed") paid.push(statement.id);
-      else inFlight.push(statement.id);
-    } catch (err: any) {
-      if (err instanceof PayoutError) {
-        if (err.code === "PAYOUT_NEGATIVE_OUTSTANDING" && err.details?.manualRecoveryRequired) {
-          manualRecovery.push(err.details.manualRecoveryRequired as ManualRecoveryMarker);
-          continue;
-        }
-        if (
-          err.code === "PAYOUT_NOTHING_OUTSTANDING" ||
-          err.code === "PAYOUT_IN_PROGRESS" ||
-          err.code === "PAYOUT_RECONCILIATION_REQUIRED" ||
-          err.code === "PAYOUT_STATEMENT_INCOMPLETE" ||
-          err.code === "PAYOUT_STATEMENT_STALE" ||
-          err.code === "PAYOUT_REGENERATION_PENDING" ||
-          err.code === "PAYOUT_REFUND_NON_TERMINAL" ||
-          err.code === "PAYOUT_CORRECTION_PENDING"
-        ) {
-          skippedStatements.push({ statementId: statement.id, reason: err.code });
-          continue;
-        }
+  // CATCH-UP. The cron fires once a month with no retry configured, so a
+  // skipped/late tick used to strand a month's payable statements forever: the
+  // next tick only ever looked at "the month before now". An explicit monthKey
+  // still means exactly that month; the scheduled path also revisits the two
+  // months before it. A month whose statements do not exist yet is simply
+  // empty, and an already-paid branch-month is refused by its ledger - so this
+  // can never double-pay.
+  const monthsToAttempt: string[] = [];
+  monthsToAttempt.push(monthKey);
+  if (!input.monthKey) {
+    let older = monthKey;
+    for (let i = 0; i < 2; i += 1) {
+      const prev = previousSettlementMonthKey(older);
+      if (!prev || monthsToAttempt.includes(prev)) break;
+      monthsToAttempt.push(prev);
+      older = prev;
+    }
+  }
+
+  for (const attemptMonth of monthsToAttempt) {
+    const snap = await firestore
+      .collection(SETTLEMENT_STATEMENTS)
+      .where("monthKey", "==", attemptMonth)
+      .get();
+    const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+    const latestByBranch = new Map<string, SettlementStatement>();
+    for (const doc of docs) {
+      const stmt = asStatement(typeof doc.data === "function" ? doc.data() : null);
+      if (!stmt) continue;
+      if (wantedBranches && !wantedBranches.has(stmt.branchId)) continue;
+      const prev = latestByBranch.get(stmt.branchId);
+      if (!prev || Number(stmt.version) > Number(prev.version)) {
+        latestByBranch.set(stmt.branchId, stmt);
       }
-      failed.push({ statementId: statement.id, error: String(err?.message || err) });
+    }
+
+    for (const statement of latestByBranch.values()) {
+      try {
+        const outcome = await initiateSettlementPayout({
+          statementId: statement.id,
+          caller: { uid: "payout-scheduler", role: "brand_owner" },
+          transport: input.transport,
+          db: firestore,
+          now,
+        });
+        if (outcome.payout.status === "processed") paid.push(statement.id);
+        else inFlight.push(statement.id);
+      } catch (err: any) {
+        if (err instanceof PayoutError) {
+          if (err.code === "PAYOUT_NEGATIVE_OUTSTANDING" && err.details?.manualRecoveryRequired) {
+            manualRecovery.push(err.details.manualRecoveryRequired as ManualRecoveryMarker);
+            continue;
+          }
+          if (
+            err.code === "PAYOUT_NOTHING_OUTSTANDING" ||
+            err.code === "PAYOUT_IN_PROGRESS" ||
+            err.code === "PAYOUT_RECONCILIATION_REQUIRED" ||
+            err.code === "PAYOUT_STATEMENT_INCOMPLETE" ||
+            err.code === "PAYOUT_STATEMENT_STALE" ||
+            err.code === "PAYOUT_REGENERATION_PENDING" ||
+            err.code === "PAYOUT_REFUND_NON_TERMINAL" ||
+            err.code === "PAYOUT_CORRECTION_PENDING"
+          ) {
+            skippedStatements.push({ statementId: statement.id, reason: err.code });
+            continue;
+          }
+        }
+        failed.push({ statementId: statement.id, error: String(err?.message || err) });
+      }
     }
   }
 
@@ -3555,6 +3578,7 @@ export async function runScheduledPayoutsWorker(
     enabled: true,
     skipped: false,
     monthKey,
+    monthsAttempted: monthsToAttempt,
     paid,
     inFlight,
     manualRecovery,

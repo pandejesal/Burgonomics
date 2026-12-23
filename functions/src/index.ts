@@ -4656,6 +4656,12 @@ export const ticketInactivityReminder = onSchedule(
     region: REGION,
     schedule: "*/15 * * * *", // Every 15 minutes
     timeZone: "Asia/Kolkata",
+    // Up to 100 candidate tickets, each with a transaction, and every FCM
+    // alert is flushed only AFTER the scan loop. On the 60s default a backlog
+    // could be killed before the flush, so alerts were repeatedly deferred
+    // (markers survived, but customers waited). 540s matches the other
+    // fan-out workers and stays below the 10-minute lock TTL.
+    timeoutSeconds: 540,
   },
   async () => {
     assertScheduledRuntime();

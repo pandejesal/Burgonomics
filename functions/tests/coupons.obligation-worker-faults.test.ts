@@ -414,6 +414,54 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 
+  it("cursor stops BEFORE the first unsettled row instead of parking it behind the page", async () => {
+    // A full page used to advance the cursor to its last id no matter what.
+    // A row that failed to settle therefore stayed `pending` BEHIND the cursor
+    // while the lane kept filling - it could never be retried. The cursor now
+    // stops at its predecessor (null when it is the head of the page).
+    const seed = (orderId: string) => {
+      h.docs.set(`coupon_obligations/${orderId}`, {
+        orderId,
+        code: "SAVE20",
+        customerId: "cust_cursor",
+        status: "pending",
+        createdAtMs: NOW - 60_000,
+      });
+      h.docs.set(`coupon_redemptions/${orderId}`, {
+        code: "SAVE20",
+        orderId,
+        customerId: "cust_cursor",
+        status: "reserved",
+        reservedAtMs: NOW - 120_000,
+        expiresAtMs: NOW + 60_000,
+      });
+      h.docs.set(`orders/${orderId}`, {
+        paymentStatus: "cancelled",
+        status: { code: "CANCELLED" },
+      });
+    };
+    seed("ord_a_ok");
+    seed("ord_b_fail");
+    seed("ord_c_ok");
+    h.failReads.set(
+      "coupon_redemptions/ord_b_fail",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+
+    const tick1 = await drainCouponObligations(3, { nowMs: NOW });
+    expect(tick1.released).toBe(2);
+    expect(tick1.left).toBe(1);
+    expect(h.docs.get("scheduler_cursors/coupon_obligations_v1")).toEqual({
+      after: "ord_a_ok",
+    });
+
+    // Next tick resumes AT the failed row (the predecessor is the cursor).
+    h.failReads.delete("coupon_redemptions/ord_b_fail");
+    const tick2 = await drainCouponObligations(3, { nowMs: NOW });
+    expect(tick2.released + tick2.flagged).toBeGreaterThanOrEqual(1);
+    expect(h.docs.get("coupon_obligations/ord_b_fail").status).not.toBe("pending");
+  });
+
   it("FIX 5: correlated read (code 7) + obligation-write fault reports stranded without re-reading failed doc and skips re-alerting on tick 2", async () => {
     const gateway = "rzp_corr_7";
     h.docs.set("coupon_obligations/ord_corr_7", {

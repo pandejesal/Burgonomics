@@ -140,6 +140,10 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
   if (cursor) query = query.startAfter(cursor);
   const snap = await query.limit(limit).get();
   const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+  // A row this pass could NOT settle (release failed, gateway still bound, drain
+  // exception) must not be left BEHIND the advanced cursor: it stays `pending`
+  // for ever while the lane keeps queuing newer rows ahead of the wrap.
+  let firstUnsettledId: string | null = null;
   for (const doc of docs) {
     const obligation = doc.data() as any;
     if (!obligation?.orderId) continue;
@@ -420,8 +424,10 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
             },
             true
           );
+          firstUnsettledId ??= doc.id;
           result.left++;
         } else if (release.reason === "gateway_still_bound") {
+          firstUnsettledId ??= doc.id;
           result.left++;
         } else {
           permanentFaultAlertAtMs.delete(releaseAlertKey);
@@ -430,12 +436,29 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         continue;
       }
       result.left += 1;
+      firstUnsettledId ??= doc.id;
     } catch (err: any) {
       console.warn(`[Coupons] obligation drain failed for ${obligation.orderId}:`, err?.message || err);
+      firstUnsettledId ??= doc.id;
       result.left += 1;
     }
   }
-  await cursorRef.set({after: docs.length === limit ? docs[docs.length-1].id : null});
+  // Cursor discipline: advance past the page only when every row was settled.
+  // Otherwise stop BEFORE the first unsettled row (null when it is the first),
+  // so a transient failure is retried instead of being parked behind the
+  // cursor while the lane keeps filling.
+  const unsettledIndex = firstUnsettledId
+    ? docs.findIndex((d: any) => d.id === firstUnsettledId)
+    : -1;
+  const nextCursor =
+    unsettledIndex >= 0
+      ? unsettledIndex > 0
+        ? docs[unsettledIndex - 1].id
+        : null
+      : docs.length === limit
+        ? docs[docs.length - 1].id
+        : null;
+  await cursorRef.set({ after: nextCursor });
   return result;
 }
 

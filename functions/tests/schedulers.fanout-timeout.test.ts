@@ -49,6 +49,12 @@ describe("long fan-out schedulers declare their own timeout", () => {
     expect(block).toMatch(/timeoutSeconds:\s*540/);
   });
 
+  it("ticketInactivityReminder sets timeoutSeconds: 540 (collect-then-flush alerts)", () => {
+    const block = optionsBlockOf("ticketInactivityReminder");
+    expect(block).toContain('schedule: "*/15 * * * *"');
+    expect(block).toMatch(/timeoutSeconds:\s*540/);
+  });
+
   it("pollActiveShadowfaxDeliveries keeps timeoutSeconds: 540 (sibling parity)", () => {
     const block = optionsBlockOf("pollActiveShadowfaxDeliveries");
     expect(block).toMatch(/timeoutSeconds:\s*540/);

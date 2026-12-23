@@ -223,11 +223,45 @@ function finiteMillis(value: unknown): number | null {
   return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
 }
 
-/** Calendar-year cutoff: `years` before `nowMs` (leap years handled). */
+/**
+ * Calendar-year cutoff: `years` before `nowMs` (leap years handled).
+ *
+ * Computed in UTC (the runtime zone must not shift the instant) and 29 February
+ * is CLAMPED to 28 February in a non-leap target year: JS normalizes 29 Feb to
+ * 1 Mar, which put the cutoff one day AFTER the anniversary.
+ */
 export function yearsAgoCutoff(nowMs: number, years: number): Date {
-  const cutoff = new Date(nowMs);
-  cutoff.setFullYear(cutoff.getFullYear() - years);
-  return cutoff;
+  const source = new Date(nowMs);
+  const targetYear = source.getUTCFullYear() - years;
+  const month = source.getUTCMonth();
+  const day = source.getUTCDate();
+  const candidate = new Date(
+    Date.UTC(
+      targetYear,
+      month,
+      day,
+      source.getUTCHours(),
+      source.getUTCMinutes(),
+      source.getUTCSeconds(),
+      source.getUTCMilliseconds()
+    )
+  );
+  if (candidate.getUTCMonth() !== month) {
+    // Leap-day overflow: clamp to the last real day of the source month.
+    const lastDay = new Date(Date.UTC(targetYear, month + 1, 0)).getUTCDate();
+    return new Date(
+      Date.UTC(
+        targetYear,
+        month,
+        lastDay,
+        source.getUTCHours(),
+        source.getUTCMinutes(),
+        source.getUTCSeconds(),
+        source.getUTCMilliseconds()
+      )
+    );
+  }
+  return candidate;
 }
 
 /**

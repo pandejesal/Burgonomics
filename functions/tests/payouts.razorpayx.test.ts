@@ -1564,6 +1564,38 @@ describe("RazorpayX franchise payouts", () => {
     expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(1);
   });
 
+  it("catch-up pays a LATE month whose tick was skipped (cron has no retry)", async () => {
+    // The 2nd-of-month tick only looked at "the month before now". A settlement
+    // that generated late, or a tick that failed, left that month's payable
+    // statement stranded until a human passed an explicit monthKey. The
+    // scheduled path now also revisits the two earlier months.
+    enablePayoutsConfig();
+    // The scheduled worker is DISABLED by default; this test exercises the
+    // scheduled month-selection path.
+    config.razorpayX.schedulerEnabled = true;
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    seedStatement({
+      id: `${BRANCH}_2026-07_v001`,
+      monthKey: "2026-07",
+      monthStartMs: Date.parse("2026-06-30T18:30:00.000Z"),
+      monthEndMs: Date.parse("2026-07-31T18:30:00.000Z"),
+      netPayablePaise: 50000,
+      outstandingPaise: 50000,
+    });
+    const { transport, calls } = createFakeTransport();
+
+    // 5 Sep 2026: the scheduled target is 2026-08, which has NO statement;
+    // 2026-07 must still be paid by the catch-up window.
+    const result = await runScheduledPayoutsWorker({
+      now: Date.parse("2026-09-05T00:00:00+05:30"),
+      transport,
+    });
+    expect(result.monthKey).toBe("2026-08");
+    expect(result.monthsAttempted).toEqual(["2026-08", "2026-07", "2026-06"]);
+    expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(1);
+    expect([...result.inFlight, ...result.paid]).toContain(`${BRANCH}_2026-07_v001`);
+  });
+
   it("keeps markSettlementPaid manual rail working and enforces brand-only route/service guards", async () => {
     const stmtId = seedStatement({ netPayablePaise: 75000, outstandingPaise: 75000 });
 
