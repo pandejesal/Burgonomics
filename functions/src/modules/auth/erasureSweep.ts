@@ -252,7 +252,10 @@ export async function resweepIncompleteErasuresWorker(
             { identifiersCapturedAt: FieldValue.serverTimestamp() },
             { merge: true }
           );
-        } else if (now() - capturedAt > retentionMs) {
+        } else if (now() - capturedAt > retentionMs || capturedAt > now()) {
+          // A FUTURE stamp (clock skew / bad write) makes `now() - capturedAt`
+          // negative, so the retention window never expires and the captured
+          // email/phone would be kept indefinitely. Treat it as expired.
           await doc.ref.set(
             {
               identifiers: FieldValue.delete(),

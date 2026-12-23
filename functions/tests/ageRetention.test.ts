@@ -335,6 +335,27 @@ describe("anonymiseAgedRecordsWorker", () => {
     expect(fake.commitSizes).toEqual([1]);
   });
 
+  it("scanned counts only documents the run examined, not the whole fetched page", async () => {
+    const base = yearsAgo(4).getTime();
+    const tickets = Array.from({ length: 3 }, (_, i) => ({
+      id: `s${i}`,
+      data: { createdAt: new Date(base + i * 1000), customerName: `Person ${i}` },
+    }));
+    const fake = createFakeFirestore({ support_tickets: tickets, orders: [] });
+    const summary = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      batchLimit: 3,
+      maxUpdatesPerRun: 1,
+      logger: () => {},
+    });
+    expect(summary.anonymised).toBe(1);
+    const ticketResult = summary.collections.find((c) => c.collection === "support_tickets");
+    // The budget break stops after the 2nd document; the 3rd was fetched but
+    // never examined, so it must not be reported as scanned.
+    expect(ticketResult?.scanned).toBe(2);
+  });
+
   it("resumes from the persisted cursor after a truncated run instead of rescanning the head", async () => {
     const base = yearsAgo(4).getTime();
     const tickets = Array.from({ length: 6 }, (_, i) => ({

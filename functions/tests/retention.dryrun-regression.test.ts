@@ -348,6 +348,9 @@ describe("age retention dry-run + poison row", () => {
     expect(fake.store.get("support_tickets/old_ticket").customerName).toBe("Ada Lovelace");
     expect(fake.store.get("support_tickets/old_ticket").piiAnonymisedAt).toBeUndefined();
     expect([...fake.store.keys()].some((k) => k.startsWith("ops_age_retention_runs/"))).toBe(false);
+    // A dry run must not own the production cursor: rows it never anonymised
+    // must still be reached by the next REAL run.
+    expect(fake.store.has("scheduler_locks/age-retention-cursors")).toBe(false);
   });
 
   it("a throwing data() row is skipped and does not discard the staged batch", async () => {

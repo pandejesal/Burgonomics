@@ -130,6 +130,74 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * A `pending` ledger row older than this is treated as a CRASHED attempt: the
+ * process died between the claim and `recordNotificationOutcome`, so no send
+ * result was ever recorded. Without a re-claim that notice is suppressed
+ * forever (the retry paths see the row and stop).
+ */
+export const NOTIFICATION_ATTEMPT_STALE_MS = 30 * 60 * 1000;
+
+function attemptMillis(value: any): number | null {
+  if (!value) return null;
+  try {
+    if (typeof value.toMillis === "function") return value.toMillis();
+    if (typeof value.seconds === "number") return value.seconds * 1000;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string") {
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Re-claims a CRASHED attempt: only when the stored outcome is still `pending`
+ * AND it is older than the stale threshold. A resolved row (sent/failed/
+ * suppressed/unknown, or a fresh pending that is genuinely in flight) stays a
+ * duplicate.
+ */
+async function reclaimStaleAttempt(
+  ref: any,
+  nowMs: number
+): Promise<boolean> {
+  const canDecide = (data: Record<string, any> | undefined): boolean => {
+    if (!data || String(data.outcome ?? "") !== "pending") return false;
+    const attemptedMs = attemptMillis(data.attemptedAt);
+    // An unreadable stamp cannot be proven stale: keep the duplicate refusal.
+    if (attemptedMs === null) return false;
+    return nowMs - attemptedMs >= NOTIFICATION_ATTEMPT_STALE_MS;
+  };
+  const apply = async (tx: any): Promise<boolean> => {
+    const snapshot = await tx.get(ref);
+    const data = snapshot?.exists ? snapshot.data() : undefined;
+    if (!canDecide(data)) return false;
+    await tx.set(
+      ref,
+      { outcome: "pending", attemptedAt: FieldValue.serverTimestamp(), reclaimedAtMs: nowMs },
+      { merge: true }
+    );
+    return true;
+  };
+  try {
+    if (typeof (db as any).runTransaction === "function") {
+      return await (db as any).runTransaction(apply);
+    }
+    return await apply({
+      get: (target: any) => target.get(),
+      set: (target: any, data: any, opts?: any) => target.set(data, opts),
+    });
+  } catch (err) {
+    logger.warn("[Support Notifications] Stale claim re-claim failed - send withheld", {
+      detail: errorMessage(err),
+    });
+    return false;
+  }
+}
+
 function isAlreadyExistsError(err: unknown): boolean {
   const code = (err as { code?: unknown })?.code;
   if (code === 6 || code === "6" || code === "already-exists") return true;
@@ -231,18 +299,27 @@ export async function claimNotificationAttempt(
   };
   try {
     const ref = db.collection(NOTIFICATION_DISPATCH_COLLECTION).doc(attemptId);
+    const nowMs = Date.now();
     const create = (ref as unknown as { create?: (data: unknown) => Promise<unknown> }).create;
     if (typeof create === "function") {
-      await create.call(ref, record);
-      return "claimed";
+      try {
+        await create.call(ref, record);
+        return "claimed";
+      } catch (err) {
+        if (!isAlreadyExistsError(err)) throw err;
+        // Existing row: a CRASHED attempt may be re-claimed once it is stale.
+        return (await reclaimStaleAttempt(ref, nowMs)) ? "claimed" : "duplicate";
+      }
     }
     const snapshot = await ref.get();
-    if (snapshot?.exists) return "duplicate";
+    if (snapshot?.exists) {
+      return (await reclaimStaleAttempt(ref, nowMs)) ? "claimed" : "duplicate";
+    }
     await ref.set(record);
     return "claimed";
   } catch (err) {
     if (isAlreadyExistsError(err)) return "duplicate";
-    logger.warn("[Support Notifications] Dispatch ledger unavailable — send withheld", {
+    logger.warn("[Support Notifications] Dispatch ledger unavailable - send withheld", {
       purpose: input.purpose,
       detail: errorMessage(err),
     });

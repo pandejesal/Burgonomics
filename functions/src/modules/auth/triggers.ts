@@ -738,6 +738,9 @@ function buildSuccessPatch(
           // incomplete list (and join the completed list) once proven.
           identifiers: FieldValue.delete(),
           identifiersCapturedAt: FieldValue.delete(),
+          // Mirrors the main path: leaving `identityChecked` behind makes a
+          // later cleanup retry treat the identity as "checked and empty".
+          identityChecked: FieldValue.delete(),
           incompleteScopes: prevIncompleteScopes.filter((s) => s !== "evidence"),
           completedScopes: prevCompletedScopes.includes("evidence")
             ? prevCompletedScopes

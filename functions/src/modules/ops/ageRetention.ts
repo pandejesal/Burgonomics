@@ -406,9 +406,15 @@ export async function anonymiseAgedRecordsWorker(
       const savedCursorId = await readAgeCursor(firestore, spec.collection);
       let cursor = await resumeAnchor(firestore, spec.collection, savedCursorId);
       result.resumedFrom = cursor !== undefined ? savedCursorId : null;
+      // A DRY RUN never owns the production cursor. Advancing it for rows it
+      // did not anonymise made the next REAL run resume past them, and a
+      // repeatedly truncated run may never wrap around to revisit them, so the
+      // erasure falls permanently behind.
+      const saveCursor = async (id: string): Promise<boolean> =>
+        dryRun ? true : writeAgeCursor(firestore, spec.collection, id, now());
       // Stale cursor (anchor row gone): clear it instead of re-reading it forever.
       if (savedCursorId && cursor === undefined) {
-        await writeAgeCursor(firestore, spec.collection, "", now());
+        await saveCursor("");
       }
 
       while (true) {
@@ -424,18 +430,22 @@ export async function anonymiseAgedRecordsWorker(
         if (cursor !== undefined) query = query.startAfter(cursor);
         const snap = await query.get();
         const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-        result.scanned += docs.length;
         if (docs.length === 0) {
           // End of the range reached: wrap the cursor so the next run starts
           // fresh and can retry rows that were skipped behind it.
-          if (savedCursorId) await writeAgeCursor(firestore, spec.collection, "", now());
+          if (savedCursorId) await saveCursor("");
           break;
         }
 
         const room = maxUpdatesPerRun - totalPlanned;
         const batch = dryRun ? undefined : firestore.batch();
         let staged = 0;
+        // Count only documents this run actually EXAMINED: the budget break
+        // below can stop mid-page, and reporting the whole fetched page
+        // inflated the ops doc published to the owner.
+        let examined = 0;
         for (const doc of docs) {
+          examined += 1;
           try {
             const data = doc.data?.();
             const createdMs = data ? finiteMillis(data.createdAt) : null;
@@ -507,6 +517,7 @@ export async function anonymiseAgedRecordsWorker(
             totalPlanned += staged;
           }
         }
+        result.scanned += examined;
         // A mid-page truncation must NOT advance the cursor past docs this
         // run never examined.
         if (result.truncated) break;
@@ -515,12 +526,12 @@ export async function anonymiseAgedRecordsWorker(
         const lastDoc = docs[docs.length - 1];
         cursor = lastDoc;
         if (docs.length < batchLimit) {
-          await writeAgeCursor(firestore, spec.collection, "", now());
+          await saveCursor("");
           break;
         }
         const lastId = String((lastDoc as { id?: unknown }).id ?? "");
         if (lastId) {
-          const persisted = await writeAgeCursor(firestore, spec.collection, lastId, now());
+          const persisted = await saveCursor(lastId);
           if (!persisted) {
             logger(
               `[AgeRetention] ${spec.collection}: cursor could not be persisted; next run restarts at the range head`
