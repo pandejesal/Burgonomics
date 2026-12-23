@@ -130,6 +130,30 @@ export function assertCallerCanAssignRole(
   }
 }
 
+/**
+ * Role-hierarchy ceiling for BRAND-LEVEL grants.
+ *
+ * `assertCallerCanAssignRole` proves the caller is brand-level; it never compared
+ * the caller's role with the TARGET role, so a `developer` session could mint a
+ * `brand_owner` - the tier whose revoke the console itself protects. Both brand
+ * roles currently carry identical permissions, so this is least-privilege rather
+ * than a functional jump, but the top tier may only be granted by the top tier.
+ * Internal callers opt out explicitly (`options.internal`).
+ */
+export function assertBrandTierCeiling(
+  callerClaims: DecodedIdToken | { role?: string } | null | undefined,
+  targetRole: AppUserRole,
+  options?: CallerGuardOptions
+): void {
+  if (targetRole !== "brand_owner" && targetRole !== "developer") return;
+  if (options?.internal === true) return;
+  const callerRole = String(
+    (callerClaims as { role?: unknown } | null | undefined)?.role ?? ""
+  ).trim();
+  if (callerRole === "brand_owner") return;
+  throw new Error("Permission denied: only a Brand Owner can grant a brand-level role.");
+}
+
 export interface SetClaimsResult {
   success: boolean;
   targetUid: string;
@@ -522,6 +546,9 @@ export async function setUserCustomClaims(
   }
 
   const validatedRole = validateAndNormalizeRole(input.role);
+  // The CALLER's role must outrank the target for brand-level grants (a
+  // developer cannot mint a brand_owner).
+  assertBrandTierCeiling(caller, validatedRole, options);
   // SEC-03: omitted scope preserves what is stored; an explicit [] clears it
   // (revocation keeps working because it passes [] explicitly).
   const scope =

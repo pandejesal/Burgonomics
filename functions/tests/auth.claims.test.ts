@@ -143,6 +143,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import {
   validateAndNormalizeRole,
   assertCallerCanAssignRole,
+  assertBrandTierCeiling,
   setUserCustomClaims,
   assignUserRole,
   revokeUserRole,
@@ -214,6 +215,35 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       expect(() => assertCallerCanAssignRole({ role: "brand_owner" } as any, { internal: true })).not.toThrow();
     });
 
+    it("a DEVELOPER cannot grant a brand-level role (tier ceiling)", async () => {
+      expect(() =>
+        assertBrandTierCeiling({ role: "developer" } as any, "brand_owner")
+      ).toThrow(/only a Brand Owner/);
+      expect(() =>
+        assertBrandTierCeiling({ role: "developer" } as any, "developer")
+      ).toThrow(/only a Brand Owner/);
+      // The top tier may still grant either brand role, and operators are not
+      // gated at all.
+      expect(() =>
+        assertBrandTierCeiling({ role: "brand_owner" } as any, "developer")
+      ).not.toThrow();
+      expect(() =>
+        assertBrandTierCeiling({ role: "developer" } as any, "branch_staff")
+      ).not.toThrow();
+      expect(() =>
+        assertBrandTierCeiling({ role: "developer" } as any, "brand_owner", { internal: true })
+      ).not.toThrow();
+
+      // Enforced at the WRITE path too, not only by the helper: a developer
+      // caller minting a brand_owner is refused.
+      await expect(
+        setUserCustomClaims(
+          { targetUid: "usr_target", role: "brand_owner", branchIds: [], cityIds: [] },
+          { uid: "dev_caller", role: "developer" } as any
+        )
+      ).rejects.toThrow(/only a Brand Owner/);
+    });
+
     it("strictly blocks unauthorized callers (support, branch staff, customer, unauthenticated)", () => {
       expect(() => assertCallerCanAssignRole(null)).toThrow(/Missing authentication token/);
       expect(() => assertCallerCanAssignRole({ role: "customer" } as any)).toThrow(/Permission denied/);
@@ -259,12 +289,15 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
 
     it("provisions full brand administrator privileges for brand_owner and developer", async () => {
       const targetUid = "usr_founder_01";
+      // Contract update (staff/users audit): brand-level GRANTS are ceiling-gated,
+      // so the caller must itself be the top tier. A developer minting a
+      // brand_owner is now refused (covered by the tier-ceiling test above).
       await setUserCustomClaims(
         {
           targetUid,
           role: "brand_owner",
         },
-        { uid: "brand_caller", role: "developer", isBrandAdmin: true } as any
+        { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any
       );
 
       expect(customClaimsRecord[targetUid].isBrandAdmin).toBe(true);
