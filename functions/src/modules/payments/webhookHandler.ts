@@ -2402,7 +2402,14 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       const refundAmountPaise = Math.round(Number(refundEntity?.amount) || 0);
       const missingOrZeroAmount =
         !Number.isFinite(Number(refundEntity?.amount)) || refundAmountPaise <= 0;
-      const parkUnsettledProcessedRefund = isFailedRefundEntity || missingOrZeroAmount;
+      // The capture paths refuse a non-INR payment; the refund path used to
+      // divide the gateway minor unit by 100 and book it as PAISE regardless,
+      // inflating `refundedTotalPaise` and the settlement deduction. Park any
+      // non-INR refund entity instead of settling it.
+      const refundCurrency = String(refundEntity?.currency ?? "").trim().toUpperCase();
+      const nonInrRefund = refundCurrency.length > 0 && refundCurrency !== "INR";
+      const parkUnsettledProcessedRefund =
+        isFailedRefundEntity || missingOrZeroAmount || nonInrRefund;
 
       // Find order by paymentId across BOTH stored shapes (see
       // findOrdersByCapturedPaymentId — nested canonical plus the legacy

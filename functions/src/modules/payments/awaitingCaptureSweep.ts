@@ -606,6 +606,11 @@ export async function sweepAwaitingCaptureOrders(
             // `isAbandonedUnpaidOnlineOrder` treats as expirable.
             paymentStatus: "failed",
             "payment.status": "failed",
+            // The TOP-LEVEL parked markers were written by verify alongside the
+            // nested ones; leaving them behind made a later payment.failed for a
+            // genuinely NEW attempt look like a foreign attempt and get ignored.
+            awaitingCapturePaymentId: FieldValue.delete(),
+            awaitingCaptureSince: FieldValue.delete(),
             payment: {
               ...priorPayment,
               status: "failed",
