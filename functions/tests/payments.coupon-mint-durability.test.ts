@@ -204,6 +204,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import { createPaymentOrder, loadPaymentIntent } from "../src/modules/payments/razorpay.service";
 import { __setRazorpayClientForTests } from "../src/modules/payments/razorpayClient";
 import { couponRedemptionId } from "../src/modules/coupons/couponAuthority";
+import { PAYMENT_INTENT_TTL_MS } from "../src/modules/payments/lifetimes";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
 import { openStorefront } from "./helpers/storefronts";
@@ -365,6 +366,13 @@ describe("finding 1 — coupon checkout persists its gateway binding", () => {
     });
     expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.gatewayOrderId).toBe(
       second.razorpayOrderId
+    );
+    // The RE-MINTED intent gets a fresh full TTL, so the coupon slot it is
+    // priced by must not keep the first mint's expiry: otherwise the payable
+    // intent outlives its hold, the slot stops counting toward the cap and a
+    // later capture is only flagged after the discount was already granted.
+    expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.expiresAtMs).toBeGreaterThan(
+      Date.now() + PAYMENT_INTENT_TTL_MS - 60_000
     );
     expect(h.docs.get(`coupon_obligations/${SLOT}`)).toMatchObject({
       gatewayOrderId: second.razorpayOrderId,

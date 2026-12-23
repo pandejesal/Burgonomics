@@ -391,6 +391,22 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     );
   }
 
+  // Fulfilment applicability: an order explicitly fulfilled dine-in or
+  // takeaway can never legitimately be "out for delivery". The rider-proof
+  // helper returned early for every non-delivery fulfilment, so the bump used
+  // to accept it and write a delivery-shaped status onto a table order.
+  if (
+    canonical === "out_for_delivery" &&
+    fulfillment !== "delivery" &&
+    fulfillment !== "deliver"
+  ) {
+    throw serviceError(
+      "STATUS_NOT_APPLICABLE",
+      `An order fulfilled by ${fulfillment} cannot be marked out for delivery.`,
+      409,
+    );
+  }
+
   const payload: Record<string, any> = {
     status: finalMeta,
     updatedAt: FieldValue.serverTimestamp(),

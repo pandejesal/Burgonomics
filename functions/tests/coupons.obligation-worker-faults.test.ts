@@ -417,6 +417,40 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 
+  it("releases (never commits) a coupon on a captured-then-refunded gateway order", async () => {
+    // `paymentChannel: "razorpay"` is stamped at confirmation and never cleared
+    // on refund. `isCaptured` used to treat that marker alone as a sale, so the
+    // terminal/refund release branch was unreachable for every gateway order and
+    // the drainer BURNED a coupon on a refunded sale.
+    h.docs.set("coupon_obligations/ord_refund_coupon", {
+      orderId: "ord_refund_coupon",
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_refund_coupon", {
+      code: "SAVE20",
+      orderId: "ord_refund_coupon",
+      customerId: "cust_1",
+      status: "reserved",
+      reservedAtMs: NOW - 120_000,
+      expiresAtMs: NOW + 60_000,
+    });
+    h.docs.set("orders/ord_refund_coupon", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      status: { code: "REFUNDED", terminal: true },
+      refundStatus: "refunded",
+    });
+
+    const tick = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick.committed).toBe(0);
+    expect(tick.released).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord_refund_coupon").status).toBe("released");
+    expect(h.docs.get("coupon_redemptions/ord_refund_coupon").status).toBe("released");
+  });
+
   it("flags a release fault that repeats on every sweep instead of holding the lane head for ever", async () => {
     h.docs.set("coupon_obligations/ord_rel_streak_9", {
       orderId: "ord_rel_streak_9",

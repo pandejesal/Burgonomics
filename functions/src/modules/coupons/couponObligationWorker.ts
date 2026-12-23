@@ -120,6 +120,12 @@ export interface DrainResult {
 
 function isCaptured(order: any): boolean {
   if (!order) return false;
+  // A TERMINAL-WITHOUT-SALE order is not a sale even though it carries the
+  // `paymentChannel: "razorpay"` marker stamped at confirmation (that marker
+  // is never cleared on cancel/refund). Treating it as captured made the
+  // release branch unreachable for every gateway order, so the drainer
+  // COMMITTED (burned) a coupon on a refunded/cancelled sale.
+  if (isTerminalWithoutSale(order)) return false;
   if (order.paymentChannel === "razorpay") return true;
   const status = String(order.paymentStatus ?? order.payment?.status ?? "").toLowerCase();
   return status === "completed" || status === "captured" || status === "paid";
@@ -129,10 +135,22 @@ function isTerminalWithoutSale(order: any): boolean {
   if (!order) return false;
   const status = String(order.paymentStatus ?? order.payment?.status ?? "").toLowerCase();
   const code = String(order.status?.code ?? "").toUpperCase();
+  const refundStatus = String(order.refundStatus ?? order.payment?.refundStatus ?? "")
+    .trim()
+    .toLowerCase();
   // IMPORTANT (M2): a DECLINED ATTEMPT (`payment.status: "failed"`) is NOT
-  // terminal — the gateway order stays payable and the retry needs the slot.
+  // terminal - the gateway order stays payable and the retry needs the slot.
   // Only an order-level cancellation/refund, or an expired intent, frees it.
-  return status === "cancelled" || status === "refunded" || code === "CANCELLED";
+  // A FULL refund is also terminal-without-sale: the sale was reversed, so the
+  // coupon must be returned, never committed.
+  return (
+    status === "cancelled" ||
+    status === "refunded" ||
+    code === "CANCELLED" ||
+    code === "CANCELED" ||
+    code === "REFUNDED" ||
+    refundStatus === "refunded"
+  );
 }
 
 export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}): Promise<DrainResult> {
@@ -309,7 +327,10 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           await recordFlagOutcome("obligation_without_redemption", {});
         } else if (outcome === "pending") {
           // Transient fault: obligation stayed `pending` with a non-terminal
-          // `coupon_commit_unreadable` note; retry next tick.
+          // `coupon_commit_unreadable` note; retry next tick. PIN the cursor so
+          // a full page cannot advance past it: with a sustained backlog every
+          // later page is full and the cursor would never reset to the head.
+          firstUnsettledId ??= doc.id;
           result.left += 1;
         } else {
           // `flagged` — the commit itself recorded the contradiction and set the

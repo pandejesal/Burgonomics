@@ -336,12 +336,18 @@ export function normalizeCoupon(code: string, raw: any): Coupon | null {
   }
 
   // Canonical *Ms fields win: edits write them, so a stale legacy
-  // validFrom/expiresAt must not shadow the edited window forever.
+  // validFrom/expiresAt must not shadow the edited window forever. A
+  // CANONICAL KEY THAT IS PRESENT (even as an explicit null) is authoritative:
+  // `validToMs: null` is how an admin CLEARS an end date, and the `??`
+  // fall-through used to resurrect the legacy `expiresAt` instead.
   const validFromMs =
-    toEpochMs(raw.validFromMs) ?? toEpochMs(raw.validFrom ?? raw.startsAt);
+    "validFromMs" in raw && raw.validFromMs != null
+      ? toEpochMs(raw.validFromMs)
+      : toEpochMs(raw.validFrom ?? raw.startsAt);
   const validToMs =
-    toEpochMs(raw.validToMs) ??
-    toEpochMs(raw.validTo ?? raw.expiresAt ?? raw.validUntil);
+    "validToMs" in raw
+      ? toEpochMs(raw.validToMs)
+      : toEpochMs(raw.validTo ?? raw.expiresAt ?? raw.validUntil);
 
   return {
     code: normalizedCode,
@@ -354,7 +360,7 @@ export function normalizeCoupon(code: string, raw: any): Coupon | null {
     active: raw.active === true,
     discountType,
     value,
-    maxDiscount: decimalOrNull(raw.maxDiscount),
+    maxDiscount: decimalOrNull(raw.maxDiscount ?? raw.max_discount),
     minOrder: Math.max(0, finiteNumber(raw.minOrder ?? raw.min_order) ?? 0),
     validFromMs,
     validToMs,

@@ -225,7 +225,7 @@ describe("P1-G: OUT_FOR_DELIVERY needs a real rider on a delivery order", () => 
     }
   });
 
-  it("does not gate takeaway or dine-in, which have no courier at all", async () => {
+  it("refuses out-for-delivery on takeaway and dine-in (no courier, no delivery stage)", async () => {
     savedDocs["orders/ord_p1g_away"] = {
       branchId: "b1",
       orderType: "takeaway",
@@ -236,12 +236,19 @@ describe("P1-G: OUT_FOR_DELIVERY needs a real rider on a delivery order", () => 
       paymentStatus: "CASH_PENDING",
       payment: { method: "cod", status: "CASH_PENDING" },
     };
-    const away: any = await bumpOrderStatus({
+    // The rider gate does NOT fire for a takeaway (there is no courier), but the
+    // delivery-only stage must still be refused instead of being written onto
+    // the order.
+    const awayErr: any = await bumpOrderStatus({
       orderId: "ord_p1g_away",
       status: "out_for_delivery",
       caller: ownBranchCaller,
-    });
-    expect(away.status).toMatchObject({ code: "OUT_FOR_DELIVERY" });
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    expect(awayErr?.code).toBe("STATUS_NOT_APPLICABLE");
+    expect(savedDocs["orders/ord_p1g_away"].status).toMatchObject({ code: "READY_FOR_PICKUP" });
 
     savedDocs["orders/ord_p1g_dine"] = {
       branchId: "b1",
@@ -253,11 +260,15 @@ describe("P1-G: OUT_FOR_DELIVERY needs a real rider on a delivery order", () => 
       paymentStatus: "CASH_PENDING",
       payment: { method: "cod", status: "CASH_PENDING" },
     };
-    const dine: any = await bumpOrderStatus({
+    const dineErr: any = await bumpOrderStatus({
       orderId: "ord_p1g_dine",
       status: "out_for_delivery",
       caller: ownBranchCaller,
-    });
-    expect(dine.status).toMatchObject({ code: "OUT_FOR_DELIVERY" });
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    expect(dineErr?.code).toBe("STATUS_NOT_APPLICABLE");
+    expect(savedDocs["orders/ord_p1g_dine"].status).toMatchObject({ code: "READY_TO_SERVE" });
   });
 });

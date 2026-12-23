@@ -94,6 +94,24 @@ describe("P2 coupon regressions", () => {
     expect(c?.validToMs).toBe(Date.parse("2040-01-01T00:00:00.000Z"));
   });
 
+  it("an explicit canonical validToMs null CLEARS the end date instead of resurrecting the legacy one", () => {
+    // An admin clears an expiry by writing `validToMs: null`; the `??` fall-through
+    // used to read the stale legacy `expiresAt` and keep the coupon expiring,
+    // so the end date could never be cleared.
+    const c = normalizeCoupon("X10", {
+      discountType: "flat", value: 10, active: true,
+      validToMs: null, expiresAt: "2040-01-01T00:00:00.000Z",
+    });
+    expect(c?.validToMs).toBeNull();
+  });
+
+  it("reads a legacy snake_case max_discount as the cap (never as uncapped)", () => {
+    const c = normalizeCoupon("X10", {
+      discountType: "percent", value: 20, active: true, max_discount: 50,
+    });
+    expect(c?.maxDiscount).toBe(50);
+  });
+
   it("quote returns 503 (not 200) when usage counters are unreadable", async () => {
     store.set("coupons/X10", { code: "X10", discountType: "flat", value: 10, active: true });
     failingReads.add("coupon_stats/X10");

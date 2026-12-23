@@ -339,6 +339,28 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
     expect(savedDocs["orders/ord_dinein2"].status).toMatchObject({ code: "READY_TO_SERVE" });
   });
 
+  it("refuses out-for-delivery on a dine-in order", async () => {
+    savedDocs["orders/ord_dinein_ofd"] = {
+      branchId: "b1",
+      fulfillmentType: "dinein",
+      status: { code: "CONFIRMED" },
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "CASH_PENDING",
+      payment: { method: "cod", status: "CASH_PENDING" },
+    };
+    const err: any = await bumpOrderStatus({
+      orderId: "ord_dinein_ofd",
+      status: "out_for_delivery",
+      caller: ownBranchCaller,
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err?.code).toBe("STATUS_NOT_APPLICABLE");
+    expect(savedDocs["orders/ord_dinein_ofd"].status).toMatchObject({ code: "CONFIRMED" });
+  });
+
   it("responds with takeaway PICKED_UP on delivered", async () => {
     savedDocs["orders/ord_away"] = {
       branchId: "b1",

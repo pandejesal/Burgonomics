@@ -45,7 +45,7 @@ import {
   isTerminalOrderStatus,
   orderStatusCode,
 } from "./captureFulfillment";
-import { PAYMENT_INTENT_TTL_MS } from "./lifetimes";
+import { COUPON_RESERVATION_TTL_MS, PAYMENT_INTENT_TTL_MS } from "./lifetimes";
 import { resolveBranchId } from "./branchResolver";
 import { assertOutletOpenForOnlineOrders } from "./outletStatus";
 import { assertDeliveryMinimum } from "./deliveryMinimum";
@@ -1722,7 +1722,19 @@ export async function createPaymentOrder(params: CreateOrderParams) {
         if (priorBinding && (priorBinding.slotId !== slotId || priorBinding.gatewayOrderId !== gatewayOrderId || priorBinding.version !== slot.version)) throw refused();
         const supersededIntent = {...fresh,couponSlot:generation,supersedes: typeof existing.razorpayOrderId === 'string' ? existing.razorpayOrderId : null};
         tx.set(bindingRef,generation,{merge:true});
-        tx.set(slotRef,{gatewayOrderId},{merge:true});
+        // The replacement intent is minted with a FRESH full intent TTL, but the
+        // coupon slot keeps the expiry set at the FIRST mint (intent TTL + slack),
+        // so a payable intent could outlive its own hold: from that moment the
+        // slot stopped counting toward the cap, a competitor could take the last
+        // slot, and the eventual capture was only FLAGGED (`commit_after_expiry`)
+        // after the discount had already been granted. Extend the hold to the
+        // replacement intent's lifetime.
+        const slotExpiresMs = Number(slot.expiresAtMs);
+        const extendedExpiresMs = Math.max(
+          Number.isFinite(slotExpiresMs) ? slotExpiresMs : 0,
+          Date.now() + COUPON_RESERVATION_TTL_MS
+        );
+        tx.set(slotRef,{gatewayOrderId,expiresAtMs:extendedExpiresMs},{merge:true});
         tx.set(db.collection('coupon_obligations').doc(slotId),generation,{merge:true});
         tx.set(keyRef,supersededIntent);
         return supersededIntent;
