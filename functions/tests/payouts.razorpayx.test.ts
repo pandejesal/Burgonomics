@@ -757,6 +757,40 @@ describe("RazorpayX franchise payouts", () => {
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/payout_by_id_1`].status).toBe("processed");
   });
 
+  it("pages past the first 500 non-terminal records during reconciliation", async () => {
+    // A single fixed limit(500) re-probed the same first 500 rows forever, so a
+    // stuck payout beyond them could never resolve. The scan now pages by
+    // document id.
+    enablePayoutsConfig();
+    for (let i = 0; i < 501; i += 1) {
+      const id = `payout_page_${String(i).padStart(4, "0")}`;
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${id}`] = {
+        id,
+        recordType: "payout",
+        statementId: `stmt_${i}`,
+        branchId: BRANCH,
+        monthKey: NOV.key,
+        statementVersion: 1,
+        amountPaise: 1000,
+        currency: "INR",
+        mode: "IMPS",
+        purpose: "payout",
+        idempotencyKey: `pyx_page_${i}`,
+        attemptNumber: 1,
+        status: "uncertain",
+        razorpayPayoutId: `pout_page_${i}`,
+        beneficiary: {},
+        activePayoutId: id,
+      };
+    }
+    const { transport } = createFakeTransport(async () => ({
+      statusCode: 404,
+      bodyText: "{}",
+    }));
+    const summary = await reconcileUncertainPayouts({ transport });
+    expect(summary.scanned).toBe(501);
+  });
+
   it("does not treat a month with EXACTLY the legacy scan cap of stamped orders as truncated", async () => {
     // The probe read `limit(500)` and treated a FULL page as truncation, so a
     // month with >=500 orders (a very ordinary month) blocked every payout
