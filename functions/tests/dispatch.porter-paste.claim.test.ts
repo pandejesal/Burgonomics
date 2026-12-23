@@ -219,6 +219,55 @@ describe("savePorterManualBooking vs claims (porter-paste double-book guard)", (
     expect(docOf("ord_porterstale").porterDispatchClaimedAt).toBeNull();
   });
 
+  it("2b. clears the previous carrier's rider identity so the accept-overdue marker can fire", async () => {
+    seedOrder("ord_rider_reset", {
+      deliveryStatus: "confirmed",
+      dispatchStatus: null,
+      dispatchProvider: "borzo",
+      borzoOrderId: "BZ-OLD-1",
+      riderName: "Old Rider",
+      riderPhone: "+91 90000 00000",
+      riderVehicleNumber: "GJ01AB1234",
+      delivery: {
+        provider: "borzo",
+        riderName: "Old Rider",
+        riderPhone: "+91 90000 00000",
+      },
+    });
+
+    const res = await savePorterManualBooking({
+      orderId: "ord_rider_reset",
+      porterOrderId: "POR-RESET-1",
+      staffName: "Ops",
+    });
+    expect(res.success).toBe(true);
+    const doc = docOf("ord_rider_reset");
+    // The top-level identity is what `acceptOverdueProviderFor` reads as
+    // "rider accepted" - a stale one suppressed the 8-minute no-acceptance
+    // prompt for the new booking.
+    expect(doc.riderName).toBeNull();
+    expect(doc.riderPhone).toBeNull();
+    expect(doc.riderVehicleNumber).toBeNull();
+    expect(doc.delivery.riderName).toBeNull();
+  });
+
+  it("2c. a same-string id held by ANOTHER provider is a conflict, not a replay", async () => {
+    seedOrder("ord_same_id", {
+      deliveryStatus: "dispatched",
+      dispatchStatus: "dispatched",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "POR-SAME-1",
+      borzoOrderId: "POR-SAME-1",
+    });
+
+    await expect(
+      savePorterManualBooking({ orderId: "ord_same_id", porterOrderId: "POR-SAME-1" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_EXISTS" });
+    // No Porter map/binding may be written for the rejected paste.
+    expect(savedDocs["dispatch_order_map/POR-SAME-1"]).toBeUndefined();
+    expect(savedDocs["porter_order_map/POR-SAME-1"]).toBeUndefined();
+  });
+
   it("3. PARITY — fresh generic claim still refuses with 202 (unchanged)", async () => {
     seedOrder("ord_generic", {
       dispatchStatus: "dispatch_pending",

@@ -2429,6 +2429,13 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       borzoOrderId: null,
       shadowfaxOrderId: null,
       riderTrackingUrl: trackingUrl,
+      // The previous carrier's rider identity must not survive a new booking:
+      // `acceptOverdueProviderFor` reads these top-level fields as "rider
+      // accepted", so a stale name suppressed the 8-minute accept-overdue
+      // prompt (and the KDS kept showing the old rider).
+      riderName: null,
+      riderPhone: null,
+      riderVehicleNumber: null,
       dispatchStatus: "dispatched",
       dispatchClaimedAt: null,
       dispatchSource: "manual_paste",
@@ -2516,13 +2523,13 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       }
       const active = isActiveDispatch(d);
       const holder = d.dispatchOrderId || d.porterOrderId;
-      // Replay: already dispatched WITH this porter id → idempotent success.
-      if (active && holder === pid) return { reuse: d };
-      // Any active holder with a different id is a conflict — including a
-      // DIFFERENT Porter id. Previously this only blocked non-Porter providers,
-      // so pasting a second Porter booking silently rebound the order while the
-      // first rider stayed live (two riders, one orphaned). Cancel first.
-      if (active && holder && holder !== pid) {
+      const holderProvider = typeof d.dispatchProvider === "string" ? d.dispatchProvider : "";
+      // Replay: already dispatched WITH this porter id by PORTER - idempotent
+      // success. A same-string id held by a DIFFERENT provider is not a replay.
+      if (active && holder === pid && holderProvider === "porter") return { reuse: d };
+      // Any other active holder is a conflict - including a DIFFERENT Porter id
+      // and another provider that happens to use the same id string.
+      if (active && holder && (holder !== pid || holderProvider !== "porter")) {
         return { foreignDispatch: d };
       }
       // Both claim classes block (generic book claim AND Porter's own
@@ -2566,8 +2573,12 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     }
     const active = isActiveDispatch(pasteOrder);
     const holder = pasteOrder.dispatchOrderId || pasteOrder.porterOrderId;
-    if (active && holder === pid) return storedDispatchSummary(pasteOrder);
-    if (active && holder && holder !== pid) {
+    const holderProvider =
+      typeof pasteOrder.dispatchProvider === "string" ? pasteOrder.dispatchProvider : "";
+    if (active && holder === pid && holderProvider === "porter") {
+      return storedDispatchSummary(pasteOrder);
+    }
+    if (active && holder && (holder !== pid || holderProvider !== "porter")) {
       throw foreignDispatchError(pasteOrder);
     }
     if (isFreshGenericPending(pasteOrder) || isFreshPorterPending(pasteOrder)) throw dispatchInProgressError();

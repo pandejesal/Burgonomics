@@ -277,7 +277,13 @@ function providerBindingConflict(
 }
 
 function webhookSecretFor(provider: DispatchWebhookProvider): string {
-  return provider === "borzo" ? config.borzo.webhookSecret : config.shadowfax.webhookSecret;
+  // Trimmed: a whitespace-only "secret" is missing. Boot already refuses that
+  // (assertWebhookSecrets), but a config mutated after boot must still deny
+  // callbacks with a clean 401 instead of throwing inside the HMAC helper (a
+  // 500 turns a misconfiguration into a provider retry storm).
+  const raw =
+    provider === "borzo" ? config.borzo.webhookSecret : config.shadowfax.webhookSecret;
+  return typeof raw === "string" ? raw.trim() : "";
 }
 
 /**
@@ -681,8 +687,21 @@ function computeWebhookEventPatch(
       ...patch,
     });
 
-  const nonEmpty = (...candidates: any[]): string | undefined =>
-    candidates.find((c) => typeof c === "string" && c.trim()) as string | undefined;
+  const nonEmpty = (...candidates: any[]): string | undefined => {
+    // Provider-controlled text reaches the customer-visible rider mirror: trim,
+    // collapse whitespace, drop control characters and CAP the length so a
+    // hostile/malformed payload cannot write a multi-KB or control-laden
+    // rider identity onto the order (and into the customer app).
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const cleaned = candidate
+        .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleaned) return cleaned.slice(0, 80);
+    }
+    return undefined;
+  };
 
   const updateData: Record<string, any> = {
     updatedAt: FieldValue.serverTimestamp(),
@@ -1570,6 +1589,18 @@ export async function handleDispatchWebhook(
             // racing event. Apply its patch (RIDER_CANCELLED/DELIVERED incl.
             // COD settlement) to the now-bound booking instead of merely
             // marking the event processed.
+            //
+            // But only when the binding belongs to THIS provider: a signed
+            // callback from B naming an id that now belongs to A must never
+            // apply B's event (including DELIVERED/COD settlement) to A's
+            // booking.
+            const boundProvider =
+              typeof freshOrder.dispatchProvider === "string" && freshOrder.dispatchProvider
+                ? freshOrder.dispatchProvider
+                : "";
+            if (boundProvider && boundProvider !== provider) {
+              return { foreignProvider: boundProvider };
+            }
             const curProviderId = freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null;
             if (
               freshOrder.deliveryStatus === "dispatched" &&
@@ -1757,7 +1788,31 @@ export async function handleDispatchWebhook(
                 rawEvent: rawEvent || null,
                 reason: "order_id_conflict",
               },
-              `${provider} webhook providerOrderId already mapped to another order — no state flipped`,
+              `${provider} webhook providerOrderId already mapped to another order - no state flipped`,
+              "high"
+            );
+            await markParked("order_id_conflict");
+            return;
+          }
+
+          if (outcome?.foreignProvider) {
+            // The order is bound to a DIFFERENT provider: the signed callback
+            // names a booking another provider owns. Park it HIGH instead of
+            // applying B's state (or COD settlement) to A's booking.
+            log(
+              `foreign provider takeover rejected on the correlated path: binding is ${outcome.foreignProvider}, callback is ${provider}`
+            );
+            await parkDispatchEvent(
+              provider,
+              parkId,
+              {
+                orderId: targetOrderId,
+                providerOrderId,
+                boundProvider: outcome.foreignProvider,
+                rawEvent: rawEvent || null,
+                reason: "order_id_conflict",
+              },
+              `${provider} webhook names a booking held by ${outcome.foreignProvider} - no state flipped`,
               "high"
             );
             await markParked("order_id_conflict");
