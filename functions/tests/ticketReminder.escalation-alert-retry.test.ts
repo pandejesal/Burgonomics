@@ -170,6 +170,18 @@ vi.mock("../src/modules/notifications/sendGate", () => ({
 vi.mock("../src/modules/notifications/templates", () => ({
   truncatePushText: (s: string) => s,
   buildParityExtras: () => ({}),
+  // The urgent-page retry (tickets/urgentPage) uses the same builders as the
+  // triggers; the mock must project them or the retry throws on access.
+  buildTicketAlertMessage: (branchId: string, alert: any) => ({
+    topic: `branch_${branchId}_tickets`,
+    notification: { title: "Urgent ticket", body: `Ticket ${alert.id}` },
+    data: { type: "ticket_urgent", ticketId: String(alert.id) },
+  }),
+  buildTicketEscalationFanoutMessage: (alert: any) => ({
+    topic: "tickets_escalated",
+    notification: { title: "Urgent ticket", body: `Ticket ${alert.id}` },
+    data: { type: "ticket_urgent", ticketId: String(alert.id) },
+  }),
 }));
 
 import {
@@ -224,6 +236,39 @@ describe("escalation alert retry (pending marker split from timeline idempotency
         assignedTo: { tier: "developer_team" },
       })?.targetTier
     ).toBe("developer_team");
+  });
+
+  it("re-sends an urgent page left pending by the triggers and clears the marker", async () => {
+    // The triggers record `urgentAlertPending` when the FCM send fails; the
+    // scheduler retries the page after the ladder and clears it on delivery.
+    savedDocs["support_tickets/tk_urgent_pending"] = {
+      id: "tk_urgent_pending",
+      status: "open",
+      priority: "urgent",
+      branchId: "branch_a",
+      ticketNumber: "T-URG",
+      createdAt: Date.now(),
+      assignedTo: { tier: "branch" },
+      urgentAlertPending: true,
+    };
+    await checkTicketInactivityReminders();
+    expect(savedDocs["support_tickets/tk_urgent_pending"].urgentAlertPending).toBe(false);
+    expect(alertState.calls.some((c) => c.topic === "branch_branch_a_tickets")).toBe(true);
+  });
+
+  it("drops a pending urgent marker once the ticket is resolved without paging", async () => {
+    savedDocs["support_tickets/tk_urgent_resolved"] = {
+      id: "tk_urgent_resolved",
+      status: "resolved",
+      priority: "urgent",
+      branchId: "branch_a",
+      createdAt: Date.now(),
+      urgentAlertPending: true,
+    };
+    const callsBefore = alertState.calls.length;
+    await checkTicketInactivityReminders();
+    expect(savedDocs["support_tickets/tk_urgent_resolved"].urgentAlertPending).toBe(false);
+    expect(alertState.calls.length).toBe(callsBefore);
   });
 
   it("failed fresh-escalation alert keeps the pending marker and retries next tick without double-escalating", async () => {

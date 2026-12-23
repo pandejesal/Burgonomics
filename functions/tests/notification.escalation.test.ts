@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { handlers, configs, fcmMocks, errorMocks } = vi.hoisted(() => {
+const { handlers, configs, fcmMocks, errorMocks, ticketWrites } = vi.hoisted(() => {
   const handlers: { created: any[]; updated: any[] } = { created: [], updated: [] };
   const configs: { created: any[]; updated: any[] } = { created: [], updated: [] };
   const fcmMocks = {
@@ -11,7 +11,9 @@ const { handlers, configs, fcmMocks, errorMocks } = vi.hoisted(() => {
   const errorMocks = {
     captureErrorSnapshot: vi.fn(async () => "err_test_123"),
   };
-  return { handlers, configs, fcmMocks, errorMocks };
+  /** Every marker write the urgent triggers make on the ticket doc. */
+  const ticketWrites: Array<Record<string, unknown>> = [];
+  return { handlers, configs, fcmMocks, errorMocks, ticketWrites };
 });
 
 // Capture the raw handlers so the trigger logic can be unit-invoked without
@@ -92,11 +94,19 @@ import {
  * SLA clock kept running silently. It must snapshot loudly instead.
  */
 
+function ticketRefFor() {
+  return {
+    set: async (data: Record<string, unknown>) => {
+      ticketWrites.push(data);
+    },
+  };
+}
+
 function escalationEvent(before: any, after: any) {
   return {
     data: {
       before: { data: () => before },
-      after: { data: () => after },
+      after: { data: () => after, ref: ticketRefFor() },
     },
     params: { ticketId: "tkt_900" },
   } as any;
@@ -105,6 +115,7 @@ function escalationEvent(before: any, after: any) {
 beforeEach(() => {
   fcmMocks.sendFcmMessage.mockClear().mockResolvedValue(true as any);
   errorMocks.captureErrorSnapshot.mockClear();
+  ticketWrites.length = 0;
 });
 
 describe("onTicketEscalatedNotificationTrigger (P2 finding 14)", () => {
@@ -138,6 +149,9 @@ describe("onTicketEscalatedNotificationTrigger (P2 finding 14)", () => {
         message: expect.stringMatching(/escalation alert failed for ticket tkt_900/),
       })
     );
+    // The page was LOST: a durable marker lets the reminder scheduler re-send
+    // it instead of waiting for the 60-minute SLA ladder.
+    expect(ticketWrites.some((write) => write.urgentAlertPending === true)).toBe(true);
   });
 
   it("a healthy escalation sends the alert without snapshots", async () => {
@@ -150,6 +164,8 @@ describe("onTicketEscalatedNotificationTrigger (P2 finding 14)", () => {
 
     expect(fcmMocks.sendFcmMessage).toHaveBeenCalledTimes(1);
     expect(errorMocks.captureErrorSnapshot).not.toHaveBeenCalled();
+    // A landed page clears any retry marker left by an earlier tick.
+    expect(ticketWrites.some((write) => write.urgentAlertPending === false)).toBe(true);
   });
 
   it("non-escalation priority changes (or no change) never alert", async () => {
@@ -180,7 +196,7 @@ describe("branchless urgent ticket alerts (W9-R5-F3)", () => {
 
   function createdEvent(ticket: any) {
     return {
-      data: { data: () => ticket },
+      data: { data: () => ticket, ref: ticketRefFor() },
       params: { ticketId: "tkt_branchless" },
     } as any;
   }

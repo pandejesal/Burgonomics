@@ -5,6 +5,10 @@ import { truncatePushText, buildParityExtras } from "../notifications/templates"
 import { sendFcmMessage } from "../notifications/fcmClient";
 import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
 import {
+  clearUrgentPagePending,
+  dispatchUrgentTicketPage,
+} from "./urgentPage";
+import {
   dispatchTicketEscalationAlert,
   escalationLevelForTier,
 } from "./notificationDispatcher";
@@ -504,6 +508,54 @@ async function publishTicketAlert(params: {
  *   branch (60min) -> brand_support (120min) -> developer_team (240min, final).
  * Each hop publishes on the `tickets_escalated` FCM topic and updates the ticket.
  */
+/**
+ * Re-sends an urgent page the triggers could not deliver.
+ *
+ * The born-urgent and escalation triggers write `urgentAlertPending` on
+ * failure (the only durable evidence a page was lost); this pass retries it
+ * and clears the marker once every topic attempt lands. A ticket that is no
+ * longer urgent/resolved/closed drops the marker instead of paging anyone.
+ * Equality-only query: Firestore indexes it automatically.
+ */
+async function retryPendingUrgentPages(): Promise<void> {
+  let snap: any;
+  try {
+    snap = await db
+      .collection("support_tickets")
+      .where("urgentAlertPending", "==", true)
+      .limit(100)
+      .get();
+  } catch (err: any) {
+    logger.warn(
+      `[Ticket Escalator] pending urgent-page scan failed: ${err?.message || err}`
+    );
+    return;
+  }
+  for (const doc of snap?.docs ?? []) {
+    const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    const status = String(
+      data.status && typeof data.status === "object" ? data.status.code : data.status ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    const priority = String(data.priority ?? "").trim().toLowerCase();
+    if (priority !== "urgent" || status === "resolved" || status === "closed") {
+      await clearUrgentPagePending(doc.ref);
+      continue;
+    }
+    try {
+      await dispatchUrgentTicketPage("ticketUrgentPageRetry", doc.id, data);
+      await clearUrgentPagePending(doc.ref);
+    } catch (err: any) {
+      // Leave the marker for the next tick; the log names the failure class
+      // without any customer content.
+      logger.warn(
+        `[Ticket Escalator] urgent-page retry failed for ${doc.id}: ${err?.message || err}`
+      );
+    }
+  }
+}
+
 export async function checkTicketInactivityReminders(): Promise<{
   remindedCount: number;
 }> {
@@ -1099,6 +1151,16 @@ export async function checkTicketInactivityReminders(): Promise<{
       `[Ticket Escalator] ${failures.length} ticket write(s) failed and were skipped: ${failures
         .map((f) => f.ticketId)
         .join(", ")}`
+    );
+  }
+
+  // A page lost by the urgent triggers is retried here (marker-driven). Run
+  // AFTER the ladder so an older lost page cannot delay a live escalation.
+  try {
+    await retryPendingUrgentPages();
+  } catch (err: any) {
+    logger.warn(
+      `[Ticket Escalator] pending urgent-page retry pass failed: ${err?.message || err}`
     );
   }
 
