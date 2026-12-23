@@ -264,6 +264,28 @@ describe("admin audit archive and legal hold", () => {
     expect(archiveWrites).toEqual(["soon"]);
   });
 
+  it("pages a TRUNCATED run, not just a log line", async () => {
+    // The scan cap counts every row the walk touches (already-archived rows are
+    // re-scanned until they expire), so a backlog over the cap can let the TTL
+    // policy delete a row before its first copy. That used to be a green log.
+    const { db } = createFakeDb({
+      a: { action: "a", expiresAt: new Date(NOW - 3 * DAY) },
+      b: { action: "b", expiresAt: new Date(NOW - 2 * DAY) },
+      c: { action: "c", expiresAt: new Date(NOW - DAY) },
+    });
+    const summary = await archiveAdminAuditLogsWorker({
+      db,
+      now: () => NOW,
+      maxPerRun: 1,
+      logger: () => undefined,
+    });
+    expect(summary.truncated).toBe(true);
+    expect(captureSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/scan cap/i) }),
+      expect.objectContaining({ snapshotId: "ops_audit_archive_truncated" }),
+    );
+  });
+
   it("fails loudly when Firestore is unavailable", async () => {
     await expect(
       archiveAdminAuditLogsWorker({ db: {}, now: () => NOW })

@@ -58,6 +58,16 @@ export const AUDIT_ARCHIVE_HOLD_FAILED_SNAPSHOT_ID = opsFailureSnapshotId(
 export const AUDIT_ARCHIVE_DELETE_FAILED_SNAPSHOT_ID = opsFailureSnapshotId(
   "audit_archive_delete_failed"
 );
+/**
+ * Stable snapshot id for a TRUNCATED run. The scan cap counts every row the
+ * walk touches, including rows already archived earlier (they are re-scanned
+ * until their TTL expires), so a backlog larger than the cap means a row near
+ * its expiry can be deleted by the TTL policy before its first copy is made.
+ * A green "truncated true" log line was the only trace of that risk.
+ */
+export const AUDIT_ARCHIVE_TRUNCATED_SNAPSHOT_ID = opsFailureSnapshotId(
+  "audit_archive_truncated"
+);
 
 export interface AuditArchiveSummary {
   scanned: number;
@@ -393,6 +403,18 @@ export async function archiveAdminAuditLogsWorker(
       AUDIT_ARCHIVE_DELETE_FAILED_SNAPSHOT_ID,
       "Audit archive could not delete an already-archived hot row",
       { deleteFailures: summary.deleteFailures },
+    ],
+    [
+      // A dry run touches nothing, so it cannot lose a row to the TTL policy.
+      summary.truncated && !dryRun ? 1 : 0,
+      AUDIT_ARCHIVE_TRUNCATED_SNAPSHOT_ID,
+      "Audit archive hit its per-run scan cap; rows near expiry may be deleted before they are copied",
+      {
+        scanned: summary.scanned,
+        maxPerRun: AUDIT_ARCHIVE_MAX_PER_RUN,
+        preArchived: summary.preArchived,
+        archived: summary.archived,
+      },
     ],
   ];
   for (const [count, snapshotId, message, context] of failureSnapshots) {

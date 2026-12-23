@@ -552,6 +552,20 @@ export async function anonymiseAgedRecordsWorker(
         `${dryRun ? `, dry-run would-anonymise ${result.wouldAnonymise}` : ""}` +
         `${result.failed ? `, failed (${result.errorCode ?? "unknown"})` : ""}`
     );
+    if (result.failed) {
+      // A collection that threw used to be a log line only: Cloud Scheduler saw
+      // a successful run and no alert was paged for the broken query itself.
+      await captureOpsFailure({
+        snapshotId: opsFailureSnapshotId("age_retention_collection_failed", result.collection),
+        message: `Age retention failed while scanning ${result.collection}; those rows were not anonymised`,
+        context: {
+          collection: result.collection,
+          errorCode: result.errorCode ?? "unknown",
+          scanned: result.scanned,
+          skipped: result.skipped,
+        },
+      });
+    }
     if (result.evidenceFailed > 0) {
       await captureOpsFailure({
         snapshotId: opsFailureSnapshotId("age_retention_evidence_failed", result.collection),
