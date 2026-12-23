@@ -574,7 +574,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isUser(userId) || isAdmin();
       allow create: if isUser(userId)
-        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt'])
+        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
         // First token link is server-stamped by POST /notifications/registerToken.
         && !request.resource.data.keys().hasAny(['fcmTokens'])
         && profileNamesAreNotReserved(request.resource.data);
@@ -586,9 +586,11 @@ service cloud.firestore {
       // The previous brand arm admitted ANY non-fcmTokens key, which is how the
       // partner "Suspend" button wrote `active` directly while authorization
       // ignored it. Suspension now only happens through POST /auth/suspendStaff.
-      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt']) && profileUpdatedNamesAreNotReserved()) || (
+      // PIN state is server-owned too: no route sets or verifies a POS PIN, so a
+      // client-asserted `pinSet`/`hashedPin` must never be writable.
+      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin']) && profileUpdatedNamesAreNotReserved()) || (
         isUser(userId)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
         && fcmTokensRemovalOnly()
         && profileUpdatedNamesAreNotReserved()
       );

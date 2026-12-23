@@ -232,6 +232,45 @@ async function listMessages(
   return { status: res.status, paths };
 }
 
+/**
+ * The oversight UI's actual shape: a COLLECTION list of branch channels,
+ * filtered to the regional's branch. Firestore denies a list whose matched docs
+ * include any the caller may not read, so a filterless list must fail while a
+ * branch-scoped list succeeds with only that branch's channel.
+ */
+async function listChatsForBranch(
+  branchId: string,
+  token: string
+): Promise<{ status: number; paths: string[] }> {
+  const res = await fetch(`${ROOT}:runQuery`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "chats" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "branchId" },
+            op: "EQUAL",
+            value: { stringValue: branchId },
+          },
+        },
+      },
+    }),
+  });
+  const body: any = res.ok ? await res.json() : null;
+  const rows = Array.isArray(body) ? body : [];
+  const paths = rows
+    .map((row: any) => row?.document?.name)
+    .filter((name: unknown): name is string => typeof name === "string")
+    .map((name: string) => {
+      const marker = "/documents/";
+      const at = name.lastIndexOf(marker);
+      return at >= 0 ? name.slice(at + marker.length) : name;
+    });
+  return { status: res.status, paths };
+}
+
 beforeAll(async () => {
   await Promise.all([
     seed(`chats/${CHANNEL_ONE}`, branchChannel(BRANCH_ONE, OWNER_ONE)),
@@ -343,6 +382,16 @@ describe("regional channel writes stay denied", () => {
 });
 
 describe("regional channel messages read", () => {
+  it("lists the channel COLLECTION for its branch, and denies another branch's list", async () => {
+    const own = await listChatsForBranch(BRANCH_ONE, TOKENS.regional);
+    expect(own.status).toBe(200);
+    expect(own.paths).toEqual(expect.arrayContaining([`chats/${CHANNEL_ONE}`]));
+    expect(own.paths).not.toContain(`chats/${CHANNEL_TWO}`);
+    // A list filtered to a branch outside the registry is refused outright.
+    expect((await listChatsForBranch(BRANCH_TWO, TOKENS.regional)).status).toBe(403);
+    expect((await listChatsForBranch(BRANCH_ONE, TOKENS.suspended)).status).toBe(403);
+  });
+
   it("lets regional read and list history in its channel, never cross-branch or DM", async () => {
     // Document GET inside the regional's assigned branch channel …
     expect(await clientGet(`chats/${CHANNEL_ONE}/messages/hist_one_1`, TOKENS.regional)).toBe(200);

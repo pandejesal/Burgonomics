@@ -109,3 +109,34 @@ describe("F06 — suspension is an authorization input, and is server-owned", ()
     expect(customers).not.toContain("staffActive()");
   });
 });
+
+/**
+ * PIN state is server-owned: no route sets or verifies a POS PIN, so a
+ * client-asserted `pinSet`/`hashedPin` must be denied on BOTH the create and
+ * both update arms. Before this, the fields were not denied at all and the
+ * partner console could hash a 4-digit PIN in the browser and stamp it.
+ */
+describe("PIN state is server-owned in users/{uid}", () => {
+  const usersBlock = () => {
+    const start = source.indexOf("match /users/{userId}");
+    // The FIRST `/addresses` match belongs to a different path, so locate the
+    // nested one AFTER the users block starts.
+    const end = source.indexOf("match /addresses/{addressId}", start);
+    return source.slice(start, end);
+  };
+
+  it("denies PIN fields on create", () => {
+    const block = usersBlock();
+    const create = block.slice(block.indexOf("allow create"), block.indexOf("allow update"));
+    expect(create).toContain("'pinSet'");
+    expect(create).toContain("'hashedPin'");
+    expect(create).toContain("'pin'");
+  });
+
+  it("denies PIN fields on the brand arm and the owner arm of update", () => {
+    const block = usersBlock();
+    const update = block.slice(block.indexOf("allow update"));
+    expect((update.match(/['"]hashedPin['"]/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((update.match(/['"]pinSet['"]/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+});
