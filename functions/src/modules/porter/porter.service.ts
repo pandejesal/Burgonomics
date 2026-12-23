@@ -1114,47 +1114,77 @@ export async function bookPorterRider(
     }
   }
 
-  // Update order in Firestore
-  await orderDoc.ref.set(
-    {
-      porterOrderId: dispatchResult.porterOrderId,
-      deliveryStatus: "dispatched",
-      porterDispatchStatus: "dispatched",
-      porterDispatchError: null,
-      riderName: dispatchResult.riderName,
-      riderPhone: dispatchResult.riderPhone,
-      riderVehicleNumber: dispatchResult.riderVehicleNumber,
-      riderTrackingUrl: dispatchResult.trackingUrl,
-      dispatchGeoSource,
-      dispatchedBy: staffName || "unattributed",
-      dispatchedAt: FieldValue.serverTimestamp(),
-      // `order.delivery` mirror (customer tracking contract): the customer map
-      // reads this path for rider identity + live GPS + tracking link. Real
-      // values only, and a NEW booking clears the previous rider's stale GPS.
-      delivery: definedFields({
-        ...(order.delivery && typeof order.delivery === "object" ? order.delivery : {}),
-        provider: "porter",
-        providerOrderId: String(dispatchResult.porterOrderId),
-        status: dispatchResult.riderName ? "rider_assigned" : "pending",
-        riderName: dispatchResult.riderName ?? null,
-        riderPhone: dispatchResult.riderPhone ?? null,
-        riderVehicleNumber: dispatchResult.riderVehicleNumber ?? null,
-        trackingUrl: dispatchResult.trackingUrl || null,
-        riderLocation: null,
-        riderLocationAt: null,
-        assignedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      }),
-      // A live booking settles any pending rebook request — otherwise the
-      // auto-rebook worker would re-dispatch this order with a SECOND carrier
-      // (double rider) on its next sweep. Mirrors dispatchBook's book write.
-      needsRebook: false,
-      rebookTrigger: null,
-      autoRebookAttempts: 0,
+  // Update the order under a FRESH transactional read. The provider create
+  // POST is unbounded, so the kitchen can cancel (or a rebook can land) while
+  // this call is in flight. The old unconditional merge resurrected a
+  // cancelled order into `deliveryStatus: "dispatched"` + a live Porter id even
+  // though the dispatch router then refused its own commit and voided the
+  // booking. Skipping the write here lets the router's cancelled branch void
+  // the remote booking without leaving a rider on a cancelled order.
+  const buildPorterBookingPatch = (fresh: any) => ({
+    porterOrderId: dispatchResult.porterOrderId,
+    deliveryStatus: "dispatched",
+    porterDispatchStatus: "dispatched",
+    porterDispatchError: null,
+    riderName: dispatchResult.riderName,
+    riderPhone: dispatchResult.riderPhone,
+    riderVehicleNumber: dispatchResult.riderVehicleNumber,
+    riderTrackingUrl: dispatchResult.trackingUrl,
+    dispatchGeoSource,
+    dispatchedBy: staffName || "unattributed",
+    dispatchedAt: FieldValue.serverTimestamp(),
+    // `order.delivery` mirror (customer tracking contract): the customer map
+    // reads this path for rider identity + live GPS + tracking link. Real
+    // values only, and a NEW booking clears the previous rider's stale GPS.
+    // Spread the FRESH map, not this function's older snapshot.
+    delivery: definedFields({
+      ...(fresh?.delivery && typeof fresh.delivery === "object" ? fresh.delivery : {}),
+      provider: "porter",
+      providerOrderId: String(dispatchResult.porterOrderId),
+      status: dispatchResult.riderName ? "rider_assigned" : "pending",
+      riderName: dispatchResult.riderName ?? null,
+      riderPhone: dispatchResult.riderPhone ?? null,
+      riderVehicleNumber: dispatchResult.riderVehicleNumber ?? null,
+      trackingUrl: dispatchResult.trackingUrl || null,
+      riderLocation: null,
+      riderLocationAt: null,
+      assignedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
+    }),
+    // A live booking settles any pending rebook request - otherwise the
+    // auto-rebook worker would re-dispatch this order with a SECOND carrier
+    // (double rider) on its next sweep. Mirrors dispatchBook's book write.
+    needsRebook: false,
+    rebookTrigger: null,
+    autoRebookAttempts: 0,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  try {
+    await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(orderDoc.ref);
+      if (!freshSnap.exists) return;
+      const fresh = freshSnap.data() || {};
+      // Cancelled/delivered while the POST was in flight: never resurrect it.
+      if (porterTerminalStatus(fresh)) return;
+      const freshPorterId = String(fresh.porterOrderId ?? "").trim();
+      if (freshPorterId && freshPorterId !== String(dispatchResult.porterOrderId)) {
+        // Another booking already won this order; ours is voided by the router.
+        return;
+      }
+      tx.set(orderDoc.ref, buildPorterBookingPatch(fresh), { merge: true });
+    });
+  } catch (err: any) {
+    // A write failure must not lose a booking that exists at the provider: the
+    // porter_order_map below still resolves its webhooks to this order, and an
+    // operator sees the high snapshot.
+    await captureErrorSnapshot({
+      source: "dispatch",
+      severity: "high",
+      message: `Porter booking ${dispatchResult.porterOrderId} was created but the order write failed - the booking is bound only through porter_order_map`,
+      orderId: order.id,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
 
   // Server orderId mapping (B4-S1): bind the server-issued porterOrderId to
   // our orderId so the webhook resolves through this map instead of trusting

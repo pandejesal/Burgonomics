@@ -6,7 +6,7 @@ vi.hoisted(() => {
   process.env.PORTER_ENABLED = "true";
 });
 
-const { mockDb, savedDocs } = vi.hoisted(() => {
+const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const defaultOrder = () => ({
     branchId: "branch_ahmedabad_1",
@@ -81,7 +81,7 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
       })
     ),
   };
-  return { mockDb, savedDocs };
+  return { mockDb, savedDocs, defaultOrder };
 });
 
 vi.mock("firebase-admin", () => {
@@ -460,6 +460,34 @@ describe("Porter Logistics Service", () => {
       // fallback pin (missing GPS is a typed refusal before any POST).
       expect(result.geoSource).toBeDefined();
       expect(savedDocs["orders/order_prt_101"]?.dispatchGeoSource).toBeDefined();
+    });
+
+    it("does not resurrect an order cancelled while the provider create POST was in flight", async () => {
+      // The router fences its own commit, but this service used to write the
+      // booking unconditionally - leaving a cancelled order with
+      // deliveryStatus "dispatched" and a live Porter id.
+      savedDocs["orders/order_prt_race"] = defaultOrder();
+      const previousMock = config.mock.porterDispatch;
+      const previousFetch = globalThis.fetch;
+      config.mock.porterDispatch = false;
+      globalThis.fetch = vi.fn(async () => {
+        savedDocs["orders/order_prt_race"].status = { code: "CANCELLED", kind: "cancelled" };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ order_id: "PRTR-RACE-1" }),
+          text: async () => "",
+        } as any;
+      }) as any;
+      try {
+        const result = await bookPorterRider("order_prt_race", "Store Manager");
+        expect(result.porterOrderId).toBe("PRTR-RACE-1");
+      } finally {
+        config.mock.porterDispatch = previousMock;
+        globalThis.fetch = previousFetch;
+      }
+      expect(savedDocs["orders/order_prt_race"].deliveryStatus).toBeUndefined();
+      expect(savedDocs["orders/order_prt_race"].porterOrderId).toBeUndefined();
     });
 
     it("never invents the pickup locality on a live create-order payload", async () => {
