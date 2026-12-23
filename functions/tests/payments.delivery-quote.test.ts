@@ -250,9 +250,9 @@ describe("createPaymentOrder charges the persisted courier quote (R6)", () => {
     );
     // Net food 199 − ₹40 coupon = 159 (pre-GST) + 7.95 food GST + 15 packing
     // + 0.75 packaging GST + 42.55 courier = ₹225.25.
-    expect(res.pricing.discount).toBe(40);
-    expect(res.pricing.grandTotal).toBe(225.25);
-    expect(res.amountPaise).toBe(22525);
+    expect(res.pricing.discount).toBe(39.8);
+    expect(res.pricing.grandTotal).toBe(225.46);
+    expect(res.amountPaise).toBe(22546);
     expect(savedDocs[`coupon_redemptions/${ORDER_ID}`]).toMatchObject({
       code: "WELCOME20",
       customerId: UID,

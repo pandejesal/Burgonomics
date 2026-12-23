@@ -1605,9 +1605,9 @@ export function formatPetpoojaOrderPayload(
     );
   }
   // Official V2.1.0 order_type is a letter code: H (home delivery),
-  // P (parcel/takeaway), D (dine-in). The numeric 1/2/3 form the old code sent
-  // is not part of the documented contract — both are emitted so the POS
-  // parser reads whichever it implements.
+  // P (parcel/takeaway), D (dine-in). Only that letter form is EMITTED - the
+  // numeric 1/2/3 form is not part of the documented contract. `orderTypeLegacy`
+  // exists only for internal branches in this builder.
   const orderTypeCode =
     fulfillment === "delivery" ? "H" : fulfillment === "takeaway" ? "P" : "D";
   const orderTypeLegacy = fulfillment === "delivery" ? "1" : fulfillment === "takeaway" ? "2" : "3";

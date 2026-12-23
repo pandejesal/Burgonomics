@@ -297,6 +297,17 @@ describe("M2 mapper", () => {
     expect(options[1]).toMatchObject({ id: "1150784", isAvailable: false, price: 10 });
   });
 
+  it("keeps an option whose feed omits `active` AVAILABLE, like its group", async () => {
+    // An absent flag is "not marked inactive" for the group; treating the same
+    // absence as unavailable on an option made the option unselectable and a
+    // min-selection group forced the whole ITEM unsellable.
+    const omitted = JSON.parse(JSON.stringify(fixture));
+    delete omitted.addongroups[0].addongroupitems[1].active;
+    await syncPetpoojaMenu(BRANCH, undefined, omitted);
+    const options = product("118829149").customizations[0].options;
+    expect(options[1]).toMatchObject({ id: "1150784", isAvailable: true, price: 10 });
+  });
+
   it("a truncated add-on group (no usable options) is not emitted, so a required group cannot block ordering", async () => {
     const truncated = JSON.parse(JSON.stringify(fixture));
     // The group shell survived the feed cut but its option rows did not.

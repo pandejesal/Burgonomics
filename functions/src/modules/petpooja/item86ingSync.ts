@@ -4542,16 +4542,33 @@ export async function handlePetpoojaWebhookDetailed(
     // vocabulary does not rank — legacy/unknown current, or an unranked vendor
     // status — keeps the existing apply behaviour.
     if (canonicalStatus !== "unknown" && statusMeta[canonicalStatus]) {
-      const incomingRank = canonicalStatusRank(
-        statusMeta[canonicalStatus].code,
-      );
+      // The vendor's single "Food Ready" state has TWO forks in this app:
+      // READY_FOR_PICKUP for delivery/takeaway and READY_TO_SERVE for dine-in.
+      // Both rank 3, so writing the pickup fork on a table order silently
+      // swallowed the later dine-in bump (rank-equal is not applied).
+      const orderKind = String(
+        freshOrderData.orderType ?? freshOrderData.fulfillment ?? ""
+      )
+        .trim()
+        .toLowerCase()
+        .replace(/[-_]/g, "");
+      const incomingMeta =
+        canonicalStatus === "ready" && orderKind.includes("din")
+          ? {
+              code: "READY_TO_SERVE",
+              label: "Ready to serve",
+              kind: "in_progress",
+              terminal: false,
+            }
+          : statusMeta[canonicalStatus];
+      const incomingRank = canonicalStatusRank(incomingMeta.code);
       const currentRank = canonicalStatusRank(currentCode);
       if (
         incomingRank === null ||
         currentRank === null ||
         incomingRank > currentRank
       ) {
-        updateData.status = statusMeta[canonicalStatus];
+        updateData.status = incomingMeta;
       }
     }
 

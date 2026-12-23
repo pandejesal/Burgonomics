@@ -156,8 +156,9 @@ describe("F1 — an explicit null cap means NO cap", () => {
       customerId: "cust_a",
     });
     expect(quote.eligible).toBe(true);
-    expect(quote.discount).toBe(11);
-    expect(quote.totalAfterDiscount).toBe(98);
+    // PAISE-exact: 10% of ₹109 is ₹10.90, not the rupee-rounded ₹11.
+    expect(quote.discount).toBe(10.9);
+    expect(quote.totalAfterDiscount).toBe(98.1);
     expect(quote.message).toBe(COUPON_MESSAGES.OK);
   });
 
@@ -172,7 +173,7 @@ describe("F1 — an explicit null cap means NO cap", () => {
       branchId: BRANCH,
       customerId: "cust_a",
     });
-    expect(small.discount).toBe(11);
+    expect(small.discount).toBe(10.9);
 
     const large = await quoteCoupon({
       code: "QAPC11354C",
@@ -186,11 +187,13 @@ describe("F1 — an explicit null cap means NO cap", () => {
 
 describe("F1 — 'Coupon applied.' only when money actually comes off", () => {
   it("refuses, with clear copy, when the computed discount rounds to zero", () => {
-    // 1% of ₹40 is ₹0.40 → ₹0 off. The customer must not be told it applied.
+    // 0.01% of ₹40 is ₹0.004 → ₹0.00 at paise precision. The customer must not
+    // be told a coupon applied when no paise come off. (A ₹0.40 discount on
+    // ₹40 is REAL money and legitimately applies.)
     const coupon = normalizeCoupon("TINY", {
       active: true,
       discountType: "percent",
-      value: 1,
+      value: 0.01,
       maxDiscount: null,
     })!;
     const result = evaluateCoupon(coupon, {

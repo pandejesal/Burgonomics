@@ -225,6 +225,23 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     );
   });
 
+  it("writes the DINE-IN ready fork for a vendor Food Ready (not the pickup fork)", async () => {
+    // Both forks rank 3, so writing READY_FOR_PICKUP over a table order made
+    // the later KDS READY_TO_SERVE bump rank-equal and therefore never applied.
+    seedAt("ord_f4_dinein_ready", "PREPARING", { orderType: "dinein" });
+
+    await handlePetpoojaWebhook(
+      { restID: "31z58ciw0h", order_id: "ord_f4_dinein_ready", status: 5, id: "evt_f4_dinein_ready" },
+      trusted
+    );
+
+    expect(statusCode("ord_f4_dinein_ready")).toBe("READY_TO_SERVE");
+    expect(savedDocs["orders/ord_f4_dinein_ready"].status).toMatchObject({
+      code: "READY_TO_SERVE",
+      label: "Ready to serve",
+    });
+  });
+
   it("keeps OUT_FOR_DELIVERY when a delayed READY arrives afterwards", async () => {
     seedAt("ord_f4_ofd_then_ready", "OUT_FOR_DELIVERY");
 

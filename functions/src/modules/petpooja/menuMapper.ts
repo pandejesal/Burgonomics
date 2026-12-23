@@ -336,7 +336,11 @@ function mapAddonOptions(source: any, census: CustomizationMappingCensus): Mappe
       id,
       name: boundedScalarString(option?.addonitem_name),
       price,
-      isAvailable: isActive(option?.active),
+      // Absent `active` on an add-on option means "not marked inactive" - the
+      // same reading the GROUP gets. Treating absent as unavailable made every
+      // option unselectable and forced the whole ITEM unsellable on a feed
+      // that omitted the flag.
+      isAvailable: !isPresentInactive(option?.active),
     });
   }
   return options;
