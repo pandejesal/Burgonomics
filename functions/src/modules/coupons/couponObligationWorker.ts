@@ -16,6 +16,17 @@ import {
 
 const PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS = 10 * 60 * 1000;
 const PERMANENT_FAULT_ALERT_SUPPRESSION_MAX_ENTRIES = 1000;
+/** Consecutive thrown sweeps before a row is flagged and the cursor moves on. */
+export const COUPON_EXCEPTION_FAULT_CAP = 5;
+
+/** Pure decision for a thrown obligation row (exported for tests). */
+export function nextExceptionFaultState(
+  obligation: Record<string, any> | null | undefined
+): { attempts: number; capped: boolean } {
+  const parsed = Number(obligation?.exceptionFaultCount);
+  const attempts = (Number.isFinite(parsed) ? parsed : 0) + 1;
+  return { attempts, capped: attempts >= COUPON_EXCEPTION_FAULT_CAP };
+}
 const permanentFaultAlertAtMs = new Map<string, number>();
 
 /**
@@ -490,6 +501,30 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
       result.left += 1;
     } catch (err: any) {
       console.warn(`[Coupons] obligation drain failed for ${obligation.orderId}:`, err?.message || err);
+      // An obligation that THROWS on every sweep used to pin the cursor at the
+      // head for ever (`firstUnsettledId` = first row), starving every later
+      // obligation. The release-fault cap already flags after N faults; mirror
+      // it for thrown exceptions so the row becomes operator-visible and the
+      // cursor can move past it.
+      const { attempts, capped } = nextExceptionFaultState(obligation);      try {
+        await doc.ref.set(
+          {
+            exceptionFaultCount: attempts,
+            lastExceptionAtMs: Date.now(),
+            lastExceptionMessage: String(err?.message || err).slice(0, 200),
+            ...(capped
+              ? { status: "flagged", exceptionFlagged: true, exceptionFlaggedAtMs: Date.now() }
+              : {}),
+          },
+          { merge: true }
+        );
+      } catch {
+        // The flag write is best effort; the cursor decision below still stands.
+      }
+      if (capped) {
+        result.flagged += 1;
+        continue;
+      }
       firstUnsettledId ??= doc.id;
       result.left += 1;
     }

@@ -58,7 +58,10 @@ const h = vi.hoisted(() => {
               .filter(([p]) => p.slice(name.length + 1) > q.after)
               .sort(([a], [b]) => a.localeCompare(b))
               .slice(0, n)
-              .map(([p, d]) => ({ id: p.slice(name.length + 1), data: () => copy(d) })),
+              .map(([p, d]) => {
+                const id = p.slice(name.length + 1);
+                return { id, ref: ref(name, id), data: () => copy(d) };
+              }),
           }),
         };
       },
@@ -135,8 +138,10 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import { captureErrorSnapshot } from "../src/core/errors";
 import {
+  COUPON_EXCEPTION_FAULT_CAP,
   COUPON_RELEASE_FAULT_FLAG_THRESHOLD,
   drainCouponObligations,
+  nextExceptionFaultState,
 } from "../src/modules/coupons/couponObligationWorker";
 
 const NOW = Date.UTC(2026, 10, 23);
@@ -793,5 +798,20 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     const rOuter = await drainCouponObligations(10, { nowMs: NOW });
     expect(rOuter.left).toBe(1);
     expect(rOuter.flagged).toBe(0);
+  });
+});
+
+describe("thrown-row exception cap (cursor starvation guard)", () => {
+  it("caps after five thrown sweeps so a permanently failing row cannot pin the cursor", () => {
+    // The row that throws on every sweep previously kept `firstUnsettledId` at
+    // the head for ever. The cap turns it into an operator-visible flag and lets
+    // the cursor move past it (asserted through the decision helper; the write
+    // itself is the same merge-set the release-fault cap uses).
+    expect(nextExceptionFaultState({ exceptionFaultCount: 0 })).toEqual({ attempts: 1, capped: false });
+    expect(nextExceptionFaultState({ exceptionFaultCount: 3 })).toEqual({ attempts: 4, capped: false });
+    expect(nextExceptionFaultState({ exceptionFaultCount: 4 })).toEqual({ attempts: 5, capped: true });
+    expect(nextExceptionFaultState({})).toEqual({ attempts: 1, capped: false });
+    expect(nextExceptionFaultState(null)).toEqual({ attempts: 1, capped: false });
+    expect(COUPON_EXCEPTION_FAULT_CAP).toBe(5);
   });
 });
