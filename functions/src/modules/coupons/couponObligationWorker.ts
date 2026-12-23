@@ -140,9 +140,10 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
   if (cursor) query = query.startAfter(cursor);
   const snap = await query.limit(limit).get();
   const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-  // A row this pass could NOT settle (release failed, gateway still bound, drain
-  // exception) must not be left BEHIND the advanced cursor: it stays `pending`
-  // for ever while the lane keeps queuing newer rows ahead of the wrap.
+  // A row this pass FAILED on (a release fault or a drain exception) must not
+  // be left BEHIND the advanced cursor: it stays `pending` for ever while the
+  // lane keeps queuing newer rows ahead of the wrap. Live holds and
+  // gateway-bound rows are deliberate pending states, so they do not pin it.
   let firstUnsettledId: string | null = null;
   for (const doc of docs) {
     const obligation = doc.data() as any;
@@ -427,7 +428,9 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           firstUnsettledId ??= doc.id;
           result.left++;
         } else if (release.reason === "gateway_still_bound") {
-          firstUnsettledId ??= doc.id;
+          // A gateway-bound slot is a DELIBERATE hold, not a fault: it cannot be
+          // settled by this worker until the gateway releases it, so it must not
+          // pin the cursor (live holds legitimately occupy pages for a while).
           result.left++;
         } else {
           permanentFaultAlertAtMs.delete(releaseAlertKey);
@@ -435,8 +438,8 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         }
         continue;
       }
+      // Live/not-yet-expired obligation: expected to stay pending, cursor moves on.
       result.left += 1;
-      firstUnsettledId ??= doc.id;
     } catch (err: any) {
       console.warn(`[Coupons] obligation drain failed for ${obligation.orderId}:`, err?.message || err);
       firstUnsettledId ??= doc.id;
