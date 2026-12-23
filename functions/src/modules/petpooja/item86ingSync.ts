@@ -2433,11 +2433,16 @@ function normalizeStoreStatusValue(raw: unknown): "0" | "1" | null {
 function storeStatusFailure(
   message: string,
   kind: "get" | "update",
+  retryable = false,
   reason?: string,
 ): PetpoojaStoreStatusReply {
   return {
     kind,
-    httpStatus: 200,
+    // Transport status is what guarantees a redelivery: the replay guard
+    // releases its claim on >=500, so 503 lets the vendor's retry re-run the
+    // handler. A deterministic refusal stays 200 with the documented failure
+    // body - retrying it can never succeed.
+    httpStatus: retryable ? 503 : 200,
     body: {
       http_code: 400,
       status: "failed",
@@ -2811,6 +2816,9 @@ export async function handlePetpoojaStoreStatus(
         ? `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} resolves to more than one branch — update refused`
         : "Store status could not be updated",
       "update",
+      // A datastore outage is transient (retryable); an ambiguous outlet is a
+      // permanent refusal that can never succeed and must not loop.
+      branchLookup.status === "failed",
     );
   }
   if (branchLookup.status === "unlinked") {
@@ -2869,7 +2877,7 @@ export async function handlePetpoojaStoreStatus(
       branchId,
     });
     await recordStoreStatusEvent(restIdText, branchId, requested, true);
-    return storeStatusFailure("Store status could not be updated", "update");
+    return storeStatusFailure("Store status could not be updated", "update", true);
   }
   if (!branchExists) {
     // Mirror the staff path: a deleted branch must fail closed BEFORE any
@@ -2913,7 +2921,7 @@ export async function handlePetpoojaStoreStatus(
       branchId,
     });
     await recordStoreStatusEvent(restIdText, branchId, requested, true);
-    return storeStatusFailure("Store status could not be updated", "update");
+    return storeStatusFailure("Store status could not be updated", "update", true);
   }
 
   if (ambiguous) {
@@ -3183,7 +3191,7 @@ export async function handlePetpoojaStoreStatus(
       branchId,
     });
     await recordStoreStatusEvent(restIdText, branchId, requested, true);
-    return storeStatusFailure("Store status could not be updated", "update");
+    return storeStatusFailure("Store status could not be updated", "update", true);
   }
 
   await recordStoreStatusEvent(restIdText, branchId, requested, true);

@@ -533,6 +533,39 @@ describe("1 — the read-only GET answer itself", () => {
 // 2. Update Store Status must actually stop and restart customer ordering
 // ---------------------------------------------------------------------------
 describe("2 — Update Store Status gates the live storefront", () => {
+  it("answers a transient datastore failure with HTTP 503 so the vendor redelivers", async () => {
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async () => {
+      throw new Error("UNAVAILABLE: transient firestore failure");
+    });
+    try {
+      const reply = await handlePetpoojaStoreStatus(
+        { restID: REST, store_status: 0 },
+        { authenticated: true },
+      );
+      // Transport status is the decision (the replay guard releases its claim on
+      // >=500); the body stays the vendor's documented failure shape.
+      expect(reply!.httpStatus).toBe(503);
+      expect(reply!.body.http_code).toBe(400);
+      expect(reply!.body.status).toBe("failed");
+      // Nothing half-applied.
+      expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+      expect(savedDocs[`branches/${BRANCH}`].acceptingOrdersStatus).toBe("open");
+    } finally {
+      mockDb.runTransaction = original;
+    }
+  });
+
+  it("keeps HTTP 200 for a permanent refusal so the vendor does not retry for ever", async () => {
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: "no_such_outlet", store_status: 0 },
+      { authenticated: true },
+    );
+    expect(reply!.httpStatus).toBe(200);
+    expect(reply!.body.http_code).toBe(400);
+    expect(reply!.body.status).toBe("failed");
+  });
+
   it("closes the storefront customers order from", async () => {
     setMockDoc(`admin_stores/${STORE}`, {
       id: STORE,
