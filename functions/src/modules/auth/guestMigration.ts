@@ -120,17 +120,36 @@ export function assertUnguessableSessionId(guestSessionId: string): void {
 /**
  * Guest-relink guard: a session id may only ever relink docs that are still
  * guest-owned (customerId 'guest'/missing) or owned by the proven anonymous
- * UID. Docs already owned by any OTHER (identified) UID are protected — a
+ * UID. Docs already owned by any OTHER (identified) UID are protected - a
  * guessed/stale session id can never steal another user's orders or tickets.
+ *
+ * Both ownership aliases are consulted TOGETHER. Reading only
+ * `customerId ?? userId` treated a legacy row that said
+ * `customerId: "guest"` + `userId: "customer_A"` as guest-owned, and the
+ * relink then rewrote `userId` to the migrating account - silently removing
+ * that order from customer_A's history. A disagreeing identified alias is a
+ * real ownership claim and protects the doc; only a pair made entirely of
+ * identities this migration already knows (the proven anonymous source and
+ * the account being migrated to) may be normalised.
  */
 export function isGuestOwnedDoc(
   data: Record<string, any> | undefined,
-  anonymousUid?: string
+  anonymousUid?: string,
+  permanentUid?: string
 ): boolean {
   if (!data) return false;
-  const owner = data.customerId ?? data.userId;
-  if (owner == null || owner === "guest") return true;
-  if (anonymousUid && owner === anonymousUid) return true;
+  const claims = [data.customerId, data.userId].filter(
+    (value): value is string =>
+      typeof value === "string" && value.length > 0 && value !== "guest"
+  );
+  if (claims.length === 0) return true;
+  if (claims.length >= 2 && claims[0] !== claims[1]) {
+    if (!permanentUid) return false;
+    return claims.every((claim) => claim === anonymousUid || claim === permanentUid);
+  }
+  const identified = claims[0];
+  if (anonymousUid && identified === anonymousUid) return true;
+  if (permanentUid && identified === permanentUid) return true;
   return false;
 }
 
@@ -407,9 +426,9 @@ export async function migrateGuestAccount(
   async function isRelinkable(d: any): Promise<boolean> {
     try {
       const data = typeof d.data === "function" ? d.data() : undefined;
-      if (data !== undefined) return isGuestOwnedDoc(data, anonymousUid);
+      if (data !== undefined) return isGuestOwnedDoc(data, anonymousUid, permanentUid);
       const snap = await d.ref.get();
-      return snap.exists ? isGuestOwnedDoc(snap.data() as any, anonymousUid) : false;
+      return snap.exists ? isGuestOwnedDoc(snap.data() as any, anonymousUid, permanentUid) : false;
     } catch {
       return false;
     }

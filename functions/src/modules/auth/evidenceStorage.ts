@@ -168,6 +168,7 @@ export async function deleteEvidenceForUser(
   // others, but ANY failure fails the run — `evidenceErased` is true only
   // when every admitted bucket confirmed its prefix walk.
   let filesDeleted = 0;
+  let reachableBuckets = 0;
   let firstFailure: {
     reason: EvidenceErasureReason;
     errorCode: string;
@@ -177,15 +178,15 @@ export async function deleteEvidenceForUser(
     try {
       const bucket = getStorage().bucket(bucketName);
       // Delete EVERY generation explicitly. `force: true` only suppresses
-      // per-file errors in the SDK — it does NOT include noncurrent versions
+      // per-file errors in the SDK - it does NOT include noncurrent versions
       // (the listing defaults to live objects only). A versioned bucket would
       // keep a downloadable previous generation of the photograph while this
       // function reported `evidenceErased: true`. Listing with
       // `versions: true` and deleting each object is the only complete erase.
-      const [files] = typeof (bucket as any).getFiles === "function"
-        ? await (bucket as any).getFiles({ prefix, versions: true })
-        : [];
       if (typeof (bucket as any).getFiles === "function") {
+        const [files] = await (bucket as any).getFiles({ prefix, versions: true });
+        // Only a completed walk proves this bucket was reachable.
+        reachableBuckets += 1;
         for (const file of files ?? []) {
           await file.delete();
           filesDeleted += 1;
@@ -193,10 +194,22 @@ export async function deleteEvidenceForUser(
       } else {
         // Shim fallback (test doubles / older emulators): prefix delete only.
         const [deleted] = await (bucket as any).deleteFiles({ prefix, force: true });
+        reachableBuckets += 1;
         if (Array.isArray(deleted)) filesDeleted += deleted.length;
       }
     } catch (err: any) {
       const failure = classifyStorageFailure(err);
+      if (failure.reason === "bucket_missing") {
+        // A bucket that does not exist cannot hold an object. The admitted
+        // set includes the project's CONVENTIONAL legacy names, so walking a
+        // speculative name must not fail an otherwise complete erasure
+        // (that made every account deletion permanently "incomplete").
+        // If NO bucket was reachable nothing is proven - handled below.
+        console.warn(
+          `[Evidence Erasure] bucket ${bucketName} does not exist - nothing to erase there (${prefix}**)`
+        );
+        continue;
+      }
       // Prefix and a sanitized code only: the bucket is public-facing
       // infrastructure and the objects are the customer's photographs. No
       // response body, no URL.
@@ -209,6 +222,21 @@ export async function deleteEvidenceForUser(
         firstFailure = { ...failure, bucket: bucketName };
       }
     }
+  }
+
+  if (!firstFailure && reachableBuckets === 0) {
+    // Every admitted bucket name 404'd: the deployment does not look like any
+    // bucket we can name, so claiming a completed erasure would be a lie.
+    return {
+      ok: false,
+      retryable: true,
+      reason: "bucket_missing",
+      bucket: bucketNames[0] ?? null,
+      buckets: bucketNames,
+      prefix,
+      filesDeleted,
+      errorCode: "404",
+    };
   }
 
   if (firstFailure) {

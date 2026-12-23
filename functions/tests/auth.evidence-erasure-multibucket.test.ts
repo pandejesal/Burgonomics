@@ -349,18 +349,36 @@ describe("a failing bucket is reported, never swallowed", () => {
     });
   });
 
-  it("classifies a missing bucket as a retryable failure, not success", async () => {
+  it("skips a speculative admitted bucket that does not exist when another bucket was walked", async () => {
+    // A bucket that does not exist cannot hold an object. The admitted set
+    // includes the project's conventional legacy names, so a 404 on one of
+    // them used to fail every account deletion permanently ("evidence
+    // retry pending" for ever) even though nothing survived.
     const [, second] = admittedBuckets();
     control.failBucket = second;
     control.failCode = 404;
 
     const result = await deleteEvidenceForUser(UID);
+    expect(result).toMatchObject({ ok: true, reason: "deleted" });
+    expect(result.buckets ?? []).toEqual(admittedBuckets());
+    expect([...(objectsByBucket.get(admittedBuckets()[0])?.keys() ?? [])]).toEqual([
+      evidenceObject(OTHER_UID),
+    ]);
+  });
+
+  it("still fails closed when EVERY admitted bucket is missing", async () => {
+    // Nothing was proven reachable, so claiming a completed erasure would be a
+    // lie: the deployment does not look like any bucket we can name.
+    const ghost = "unit-missing-bucket-404";
+    control.failBucket = ghost;
+    control.failCode = 404;
+
+    const result = await deleteEvidenceForUser(UID, { bucketName: ghost });
     expect(result).toMatchObject({
       ok: false,
       retryable: true,
       reason: "bucket_missing",
-      bucket: second,
+      bucket: ghost,
     });
-    expect(result.buckets ?? []).toEqual(admittedBuckets());
   });
 });

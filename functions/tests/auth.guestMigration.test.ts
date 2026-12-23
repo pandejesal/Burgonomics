@@ -621,6 +621,37 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
   });
 
   describe("4. B3-S1 Attack Denials (guest-relink / proof / phone / target bind)", () => {
+    it("protects an order whose userId names a real account even when customerId says guest", async () => {
+      // Mixed legacy aliases: customerId 'guest' but userId a real customer.
+      // Reading only customerId treated this as guest-owned, and the relink
+      // rewrote userId - silently removing the order from that customer's
+      // history. A disagreeing identified alias is a real ownership claim.
+      const guestSessionId = "sess_guest_mixed_alias_1";
+      savedDocs["orders/ord_mixed_alias"] = {
+        id: "ord_mixed_alias",
+        guestSessionId,
+        customerId: "guest",
+        userId: "usr_real_customer_A",
+        total: 349,
+      };
+      const result = await migrateGuestAccount(
+        {
+          guestSessionId,
+          permanentUid: "usr_mixed_alias_target",
+          guestProof: await proofFor(guestSessionId),
+        },
+        { uid: "usr_mixed_alias_target" }
+      );
+      expect(result.success).toBe(true);
+      expect(result.migratedOrdersCount).toBe(0);
+      expect(result.skippedProtectedCount).toBe(1);
+      expect(savedDocs["orders/ord_mixed_alias"]).toMatchObject({
+        customerId: "guest",
+        userId: "usr_real_customer_A",
+      });
+      expect(savedDocs["orders/ord_mixed_alias"].migratedAt).toBeUndefined();
+    });
+
     it("refuses to relink orders owned by an identified UID via a guessed session id", async () => {
       const guestSessionId = "sess_guest_attacker_guess_1";
       // Victim's real order happens to carry the guessed session stamp but is
