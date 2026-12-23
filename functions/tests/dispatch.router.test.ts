@@ -1054,6 +1054,36 @@ describe("dispatch webhooks (DR10)", () => {
     vi.useRealTimers();
   });
 
+  it("resolves a location callback that carries the provider order id instead of our token", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2017-11-30T09:25:18.000Z"));
+    config.shadowfax.webhookSecret = TEST_SFX_WEBHOOK_SECRET;
+    seedOrder("ord_location_sfxid", {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "21030620",
+    });
+    // No correlation-map row: the vendor sent its own order id.
+    savedDocs["dispatch_order_map/21030620"] = { orderId: "ord_location_sfxid", provider: "shadowfax" };
+    const payload = {
+      order_id: "21030620",
+      rider_name: "Amit Kumar",
+      rider_longitude: 77.66824096441269,
+      time: "2017-11-30T09:25:17.000000Z",
+      rider_latitude: 12.991595437657885,
+      sfx_rider_id: 3419,
+      location_accuracy: "31.0",
+      pickup_eta: 3,
+      drop_eta: 18,
+    };
+    await handleDispatchWebhook("shadowfax", JSON.stringify(payload), TEST_SFX_WEBHOOK_SECRET, payload);
+    expect(docOf("ord_location_sfxid").delivery.riderLocation).toEqual({
+      lat: payload.rider_latitude,
+      lng: payload.rider_longitude,
+    });
+    vi.useRealTimers();
+  });
+
   it("does not overwrite the current rider location with an old Shadowfax callback", async () => {
     config.shadowfax.webhookSecret = TEST_SFX_WEBHOOK_SECRET;
     seedOrder("ord_stale_location", { deliveryStatus: "dispatched", dispatchProvider: "shadowfax", dispatchOrderId: "21030620", delivery: { riderLocation: { lat: 12.9, lng: 77.6 } } });

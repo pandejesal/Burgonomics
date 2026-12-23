@@ -199,7 +199,16 @@ function definedFields(o: Record<string, any>): Record<string, any> {
 function isActiveDispatch(d: any): boolean {
   if (hasOwnedLiveBooking(d)) return true;
   const active = (ACTIVE_DELIVERY_STATUSES as readonly string[]).includes(d?.deliveryStatus);
-  const hasProviderOrder = !!(d?.dispatchOrderId || d?.porterOrderId);
+  // Legacy docs may carry the carrier booking ONLY in a provider alias
+  // (borzoOrderId/shadowfaxOrderId) with no dispatchOrderId - the shape the
+  // in-house assignment lane already treats as real. Ignoring it let a
+  // /dispatch/book claim book a SECOND carrier on top of a live booking.
+  const hasProviderOrder = !!(
+    d?.dispatchOrderId ||
+    d?.porterOrderId ||
+    d?.borzoOrderId ||
+    d?.shadowfaxOrderId
+  );
   return active && hasProviderOrder;
 }
 
@@ -323,8 +332,19 @@ function buildReleasedBindingWrite(
       ? order.dispatchProvider
       : order?.porterOrderId
       ? "porter"
+      : order?.borzoOrderId
+      ? "borzo"
+      : order?.shadowfaxOrderId
+      ? "shadowfax"
       : null;
-  const providerOrderId = order?.dispatchOrderId ?? order?.porterOrderId ?? null;
+  // Legacy rows can carry the booking only in an alias; teardown must retire
+  // that binding too (an unreleased alias keeps being read as ownership).
+  const providerOrderId =
+    order?.dispatchOrderId ??
+    order?.porterOrderId ??
+    order?.borzoOrderId ??
+    order?.shadowfaxOrderId ??
+    null;
   if (!provider && !providerOrderId) return {};
   const history = Array.isArray(order?.dispatchReleasedBindings)
     ? order.dispatchReleasedBindings
@@ -2254,26 +2274,13 @@ export interface StaleClaimSweepResult {
 export async function sweepStaleDispatchClaims(): Promise<StaleClaimSweepResult> {
   const result: StaleClaimSweepResult = { scanned: 0, parked: 0 };
 
-  let snap: any;
-  try {
-    snap = await db
-      .collection("orders")
-      .where("dispatchStatus", "==", "dispatch_pending")
-      .limit(STALE_CLAIM_SWEEP_LIMIT)
-      .get();
-  } catch (err: any) {
-    // Fail closed: a sweep that cannot read must not write anything.
-    console.error("[Stale Claim Sweep] query failed:", err?.message || err);
-    return result;
-  }
-
-  for (const doc of snap?.docs || []) {
+  const sweepOneDoc = async (doc: any): Promise<void> => {
     const order = doc.data ? doc.data() : undefined;
-    if (!order) continue;
+    if (!order) return;
     result.scanned++;
-    if (order.dispatchStatus !== "dispatch_pending") continue;
-    // A live lease belongs to an in-flight book — never touch it.
-    if (Date.now() - claimFreshMs(order.dispatchClaimedAt) < DISPATCH_CLAIM_TTL_MS) continue;
+    if (order.dispatchStatus !== "dispatch_pending") return;
+    // A live lease belongs to an in-flight book - never touch it.
+    if (Date.now() - claimFreshMs(order.dispatchClaimedAt) < DISPATCH_CLAIM_TTL_MS) return;
 
     try {
       const parked = await (async (): Promise<boolean> => {
@@ -2295,7 +2302,7 @@ export async function sweepStaleDispatchClaims(): Promise<StaleClaimSweepResult>
         return true;
       })();
 
-      if (!parked) continue;
+      if (!parked) return;
       result.parked++;
       console.warn(
         `[Stale Claim Sweep] order ${doc.id} parked needs_reconciliation (expired claim with provider evidence)`
@@ -2317,6 +2324,37 @@ export async function sweepStaleDispatchClaims(): Promise<StaleClaimSweepResult>
         err?.message || err
       );
     }
+  };
+
+  // Bounded paging over the pending set. A single 25-row window never advanced
+  // past expired claims WITHOUT provider evidence (deliberately left untouched
+  // - the safe retry), so an evidence-backed claim behind them was never
+  // parked, alerted or surfaced to staff. Walk page by page; write/alert cost
+  // stays proportional to the evidence-backed rows actually parked.
+  const SWEEP_PAGE_SIZE = STALE_CLAIM_SWEEP_LIMIT;
+  const MAX_SWEEP_PAGES = 16; // up to 400 pending rows examined per tick
+  let cursor: any = null;
+  for (let page = 0; page < MAX_SWEEP_PAGES; page += 1) {
+    let query: any = db
+      .collection("orders")
+      .where("dispatchStatus", "==", "dispatch_pending");
+    if (typeof query?.orderBy === "function") query = query.orderBy("__name__");
+    if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
+    if (typeof query?.limit === "function") query = query.limit(SWEEP_PAGE_SIZE);
+    let pageSnap: any;
+    try {
+      pageSnap = await query.get();
+    } catch (err: any) {
+      // Fail closed: a sweep that cannot read must not write anything further.
+      console.error("[Stale Claim Sweep] query failed:", err?.message || err);
+      return result;
+    }
+    const pageDocs: any[] = Array.isArray(pageSnap?.docs) ? pageSnap.docs : [];
+    if (pageDocs.length === 0) break;
+    for (const doc of pageDocs) await sweepOneDoc(doc);
+    if (pageDocs.length < SWEEP_PAGE_SIZE) break;
+    if (typeof query?.startAfter !== "function") break;
+    cursor = pageDocs[pageDocs.length - 1];
   }
 
   return result;
@@ -2524,12 +2562,13 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       const active = isActiveDispatch(d);
       const holder = d.dispatchOrderId || d.porterOrderId;
       const holderProvider = typeof d.dispatchProvider === "string" ? d.dispatchProvider : "";
-      // Replay: already dispatched WITH this porter id by PORTER - idempotent
-      // success. A same-string id held by a DIFFERENT provider is not a replay.
-      if (active && holder === pid && holderProvider === "porter") return { reuse: d };
-      // Any other active holder is a conflict - including a DIFFERENT Porter id
-      // and another provider that happens to use the same id string.
-      if (active && holder && (holder !== pid || holderProvider !== "porter")) {
+      if (active) {
+        // Replay: already dispatched WITH this porter id by PORTER - idempotent
+        // success. ANY other live dispatch (different id, another provider,
+        // another provider that happens to use the same id string, or a legacy
+        // alias-only booking with no readable holder) is a conflict: pasting
+        // would orphan the live rider.
+        if (holder === pid && holderProvider === "porter") return { reuse: d };
         return { foreignDispatch: d };
       }
       // Both claim classes block (generic book claim AND Porter's own
@@ -2575,10 +2614,10 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     const holder = pasteOrder.dispatchOrderId || pasteOrder.porterOrderId;
     const holderProvider =
       typeof pasteOrder.dispatchProvider === "string" ? pasteOrder.dispatchProvider : "";
-    if (active && holder === pid && holderProvider === "porter") {
-      return storedDispatchSummary(pasteOrder);
-    }
-    if (active && holder && (holder !== pid || holderProvider !== "porter")) {
+    if (active) {
+      if (holder === pid && holderProvider === "porter") {
+        return storedDispatchSummary(pasteOrder);
+      }
       throw foreignDispatchError(pasteOrder);
     }
     if (isFreshGenericPending(pasteOrder) || isFreshPorterPending(pasteOrder)) throw dispatchInProgressError();

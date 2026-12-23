@@ -251,7 +251,26 @@ describe("savePorterManualBooking vs claims (porter-paste double-book guard)", (
     expect(doc.delivery.riderName).toBeNull();
   });
 
-  it("2c. a same-string id held by ANOTHER provider is a conflict, not a replay", async () => {
+  it("2d. a legacy alias-only carrier booking still blocks a paste", async () => {
+    // Legacy rows can carry the live booking only in `borzoOrderId` with no
+    // dispatchOrderId/dispatchProvider. Ignoring that alias let a paste bind a
+    // Porter rider on top of a live Borzo one (and cleared the alias).
+    seedOrder("ord_alias_only", {
+      deliveryStatus: "dispatched",
+      dispatchStatus: null,
+      dispatchProvider: null,
+      dispatchOrderId: null,
+      borzoOrderId: "BZ-ALIAS-1",
+    });
+
+    await expect(
+      savePorterManualBooking({ orderId: "ord_alias_only", porterOrderId: "POR-ALIAS-1" })
+    ).rejects.toMatchObject({ statusCode: 409, code: "DISPATCH_EXISTS" });
+    expect(docOf("ord_alias_only").borzoOrderId).toBe("BZ-ALIAS-1");
+    expect(savedDocs["porter_order_map/POR-ALIAS-1"]).toBeUndefined();
+  });
+
+  it("2e. a same-string id held by ANOTHER provider is a conflict, not a replay", async () => {
     seedOrder("ord_same_id", {
       deliveryStatus: "dispatched",
       dispatchStatus: "dispatched",

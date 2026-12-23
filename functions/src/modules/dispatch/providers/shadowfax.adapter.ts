@@ -263,6 +263,30 @@ export async function cancelShadowfaxOrder(providerOrderId: string, reason = "Ca
     body: JSON.stringify({ reason: (reason.trim() || "Cancelled by restaurant").slice(0, 128), user: "Seller" }),
   });
   assertProviderOk(response, "shadowfax");
+  // A 2xx is not proof of cancellation: the vendor may answer 200 with an
+  // explicit failure envelope (wrong id, non-cancellable state, wrong client
+  // code). Confirming that would release the two-riders block while the first
+  // rider is still live. Only EXPLICIT failure signals are refused here - the
+  // response contract is behind SHADOWFAX_CONTRACT_VERIFIED, so a message-only
+  // guess must not block a real cancel.
+  const body: any = (response as any)?.data;
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const successField = (body as any).success;
+    const statusField = String((body as any).status ?? "").trim().toLowerCase();
+    const explicitFailure =
+      successField === false ||
+      (typeof successField === "string" &&
+        successField.trim() !== "" &&
+        !["1", "true", "success"].includes(successField.trim().toLowerCase())) ||
+      ["failed", "failure", "error"].includes(statusField);
+    if (explicitFailure) {
+      const err: any = new Error(
+        "Shadowfax cancel was not confirmed (the vendor answered with a failure envelope)"
+      );
+      err.code = "PROVIDER_CANCEL_UNCONFIRMED";
+      throw err;
+    }
+  }
 }
 
 /**

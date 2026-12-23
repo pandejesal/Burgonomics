@@ -69,12 +69,17 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
   const mockDb: any = {
     collection: (colName: string) => ({
       doc: (docId: string) => docRef(colName, docId),
-      where: (field: string, op: string, val: any) => ({
-        limit: (n: number) => ({
+      where: (field: string, op: string, val: any) => {
+        const build = (limitN: number, after?: string): any => ({
+          orderBy: () => build(limitN, after),
+          startAfter: (docOrId: any) =>
+            build(limitN, typeof docOrId === "string" ? docOrId : String(docOrId?.id ?? "")),
+          limit: (n: number) => build(n, after),
           get: async () => {
             // Minimal equality-only query over the seeded orders (the module
-            // only ever issues single-field equality scans).
-            const docs = Object.keys(savedDocs)
+            // only ever issues single-field equality scans). Document-id
+            // ordering + startAfter make the sweep's paging observable.
+            const all = Object.keys(savedDocs)
               .filter((k) => k.startsWith(`${colName}/`))
               .map((k) => {
                 const id = k.slice(colName.length + 1);
@@ -85,11 +90,14 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
                 };
               })
               .filter((d) => (op === "==" ? d.data()?.[field] === val : true))
-              .slice(0, n);
+              .sort((a, b) => a.id.localeCompare(b.id));
+            const start = after ? all.findIndex((d) => d.id === after) + 1 : 0;
+            const docs = all.slice(start, start + limitN);
             return { empty: docs.length === 0, docs };
           },
-        }),
-      }),
+        });
+        return build(25);
+      },
     }),
     runTransaction: vi.fn(async (fn: any) =>
       fn({
@@ -616,6 +624,35 @@ describe("F10 — a stale dispatch_pending lease with provider evidence parks, n
         .mocked(captureErrorSnapshot)
         .mock.calls.some((c: any[]) => /Stale dispatch claim/.test(String(c[0]?.message)))
     ).toBe(true);
+  });
+
+  it("walks past evidence-less expired claims so a later evidence-backed lease is parked", async () => {
+    // 30 safe-to-retry expired claims fill more than the 25-row window; the
+    // evidence-backed lease sorts last and must still be reached on a later
+    // page (a fixed window never parked it and nothing alerted staff).
+    for (let i = 0; i < 30; i += 1) {
+      seedOrder(`ord_fill_${String(i).padStart(2, "0")}`, {
+        dispatchStatus: "dispatch_pending",
+        dispatchClaimedAt: Date.now() - 11 * 60 * 1000,
+        dispatchGeneration: 1,
+      });
+    }
+    const deepToken = "cr_deep_sweep";
+    seedOrder("ord_zz_deep_sweep", {
+      dispatchStatus: "dispatch_pending",
+      dispatchClaimedAt: Date.now() - 11 * 60 * 1000,
+      dispatchGeneration: 1,
+      dispatchPendingCorrelation: { token: deepToken, generation: 1, orderId: "ord_zz_deep_sweep" },
+    });
+    savedDocs[`dispatch_correlation_map/${deepToken}`] = {
+      orderId: "ord_zz_deep_sweep",
+      provider: "shadowfax",
+      status: "pending",
+    };
+
+    const result = await sweepStaleDispatchClaims();
+    expect(result.scanned).toBeGreaterThan(STALE_CLAIM_SWEEP_LIMIT);
+    expect(docOf("ord_zz_deep_sweep").dispatchStatus).toBe("needs_reconciliation");
   });
 });
 

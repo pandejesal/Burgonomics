@@ -142,6 +142,22 @@ describe("shadowfax empty-credential refusal (pre-wire)", () => {
     expect(fetchCalls[0].init.headers.Authorization).toBe("Token your_api_token");
     expect(JSON.parse(fetchCalls[0].init.body)).toEqual({ reason: "Seller missing items", user: "Seller" });
   });
+
+  it("does not confirm a cancel from a 2xx failure envelope", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    // A 200 with an explicit failure signal means the rider is still live; the
+    // caller must keep the pending-cancel block instead of marking it confirmed.
+    fetchHandler = () => okJson({ success: false, message: "Order cannot be cancelled" }, 200);
+    await expect(cancelShadowfaxOrder("21030620", "Seller missing items")).rejects.toMatchObject({
+      code: "PROVIDER_CANCEL_UNCONFIRMED",
+    });
+  });
+
+  it("accepts the documented success envelope", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    fetchHandler = () => okJson({ success: "1", message: "done successfully", data: {} }, 200);
+    await expect(cancelShadowfaxOrder("21030620", "Seller missing items")).resolves.toBeUndefined();
+  });
   it("refuses a Marketplace booking without the required client order id before sending", async () => {
     config.shadowfax.apiKey = "your_api_token";
     const err = await capture(shadowfaxAdapter.book({ ...ctx(), orderId: "  ", quote: undefined as any }));

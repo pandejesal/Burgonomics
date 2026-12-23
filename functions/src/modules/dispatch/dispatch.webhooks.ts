@@ -1192,6 +1192,36 @@ export async function handleDispatchWebhook(
     }
   }
 
+  if (shadowfaxLocation && !correlationInfo) {
+    // The vendor may put ITS OWN order id in `order_id` (its other callbacks
+    // carry sfx_order_id/order_id that way). Our correlation map is keyed by
+    // our cr_ token, so a miss is expected for that contract - resolve the
+    // provider order id through dispatch_order_map instead of answering 503
+    // forever and never mirroring rider location.
+    const providerLookup = String(payload?.sfx_order_id ?? payload?.order_id ?? "").trim();
+    if (/^[A-Za-z0-9_-]{1,80}$/.test(providerLookup)) {
+      try {
+        const mapSnap = await db.collection("dispatch_order_map").doc(providerLookup).get();
+        const mapData = mapSnap.exists ? mapSnap.data() : undefined;
+        if (
+          mapData &&
+          typeof mapData.orderId === "string" &&
+          mapData.orderId &&
+          (!mapData.provider || mapData.provider === "shadowfax")
+        ) {
+          correlationInfo = {
+            orderId: mapData.orderId,
+            generation: 1,
+            provider: "shadowfax",
+            providerOrderId: providerLookup,
+          };
+        }
+      } catch {
+        // Non-blocking: the retry request below still applies on a read fault.
+      }
+    }
+  }
+
   if (shadowfaxLocation) {
     if (!correlationInfo || correlationInfo.provider !== "shadowfax" || !correlationInfo.providerOrderId) {
       throw new DispatchWebhookRetryRequested("Shadowfax location callback is awaiting its booking correlation");
