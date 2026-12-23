@@ -39,10 +39,12 @@ export interface InviteStaffResult {
   /** True when a new Auth account was created; false when claims were applied to an existing one. */
   invited: boolean;
   /**
-   * Present only when an EXISTING account was reused. Single-use credential
-   * link for the brand to deliver out-of-band: the Admin SDK cannot send mail,
-   * and the brand-issued credential must be the one that signs in after an
-   * invite. Never returned for a newly created account.
+   * Single-use credential link for the brand to deliver out-of-band. Minted for
+   * EVERY invited account (see the mint below): a newly created Admin-SDK
+   * account has no password at all, and a reused brand-issued account has just
+   * had its sessions revoked, so both need this set-password link. `invited`
+   * tells the caller which case it was - never infer it from this field's
+   * presence.
    */
   passwordResetLink?: string;
 }
