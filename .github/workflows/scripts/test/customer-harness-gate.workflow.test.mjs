@@ -543,10 +543,16 @@ test("runtime resolver: harness-local links resolve the pinned modules without N
   }
 });
 
-test("local parser: deep YAML syntax validation when an existing parser is resolvable", () => {
+test("local parser: deep YAML syntax validation when an existing parser is resolvable", async (t) => {
   const parser = loadYamlParser();
-  if (!parser) console.warn("[static test] no existing YAML parser resolvable — structure-only assertions ran");
-  test("parsed workflow + scripts yield the required top-level structure", () => {
+  if (!parser) {
+    // Root CI runs `npm test` without installing dependencies, so no parser is
+    // resolvable there. Skipping must be VISIBLE (a skipped subtest) instead of
+    // a passing test that asserted nothing.
+    t.skip("[static test] no YAML parser resolvable - deep structural assertions skipped (root CI installs none)");
+    return;
+  }
+  await t.test("parsed workflow + scripts yield the required top-level structure", () => {
     if (!parser) return;
     let doc;
     if (parser.name === "yaml") {

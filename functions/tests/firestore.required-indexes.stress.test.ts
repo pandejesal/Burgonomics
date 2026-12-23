@@ -24,4 +24,32 @@ describe("Firestore required composite indexes", () => {
 
     expect(found).toBe(true);
   });
+
+  it("declares the ordered pending-notice retry queries on support_tickets", () => {
+    // `ticketReminder.scheduler` reads
+    //   where(<noticeOpen> == true).orderBy(updatedAt, "desc")
+    // for both notice markers. Without these composites the ordered query
+    // fails in production, the catch falls back to the unordered read (so a
+    // stuck ledger row can again starve newer notices) and every tick pays a
+    // failed query.
+    const indexPath = path.resolve(__dirname, "../../firestore.indexes.json");
+    const indexes: any[] = JSON.parse(fs.readFileSync(indexPath, "utf-8")).indexes || [];
+    for (const field of [
+      "pendingCustomerEscalationNoticeOpen",
+      "pendingResolutionNoticeOpen",
+    ]) {
+      const found = indexes.some(
+        (idx) =>
+          idx.collectionGroup === "support_tickets" &&
+          idx.queryScope === "COLLECTION" &&
+          Array.isArray(idx.fields) &&
+          idx.fields.length === 2 &&
+          idx.fields[0].fieldPath === field &&
+          idx.fields[0].order === "ASCENDING" &&
+          idx.fields[1].fieldPath === "updatedAt" &&
+          idx.fields[1].order === "DESCENDING"
+      );
+      expect(found, `${field} composite missing`).toBe(true);
+    }
+  });
 });
