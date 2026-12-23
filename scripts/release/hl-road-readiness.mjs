@@ -21,6 +21,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import {
   auditProductionRollout,
   parseEnvText,
@@ -1817,7 +1818,7 @@ async function main() {
 
 // Same main-module guard shape as release/check-release-secrets.mjs: comparing
 // the resolved paths broke under symlinks/case differences on Windows.
-const isMain = process.argv[1]?.endsWith("hl-road-readiness.mjs") ?? false;
+const isMain = isMainModule(process.argv[1], "hl-road-readiness.mjs");
 if (isMain) {
   main().catch((error) => {
     console.error(`::error:: HL Road readiness failed: ${error?.message || String(error)}`);

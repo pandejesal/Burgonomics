@@ -280,6 +280,10 @@ jobs:
           # GitHub secrets are arbitrary strings; a newline/CR in one would
           # inject extra dotenv assignments into functions/.env (e.g. override
           # BRANCH_SECRETS_STRICT or add reserved keys). Refuse before writing.
+          # A '#' would TRUNCATE the value (dotenv stops at the first '#') and
+          # a quote would be stripped: both made CI validate the full secret
+          # while the deployed revision received a different one (webhooks then
+          # 401 while /api/health stayed green).
           for v in OTP_HMAC_SECRET RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET RAZORPAY_WEBHOOK_SECRET \
             "PETPOOJA_ENABLED" PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET \
             PETPOOJA_WEBHOOK_TOKENS PETPOOJA_STOCK_PUSH_ENABLED PETPOOJA_REQUIRE_REPLAY_HEADERS \
@@ -289,8 +293,8 @@ jobs:
             SHADOWFAX_ENABLED SHADOWFAX_API_KEY SHADOWFAX_CLIENT_CODE SHADOWFAX_WEBHOOK_SECRET \
             SHADOWFAX_BASE_URL SHADOWFAX_CONTRACT_VERIFIED SHADOWFAX_HMAC_CONFIRMED; do
             case "${!v:-}" in
-              *$'\n'*|*$'\r'*)
-                echo "::error::$v contains a newline or carriage return - refusing to write functions/.env"
+              *$'\n'*|*$'\r'*|*'#'*|*'"'*|*"'"*)
+                echo "::error::$v contains a newline, CR, '#' or a quote - refusing to write functions/.env (dotenv would deform the value)"
                 exit 1 ;;
             esac
           done

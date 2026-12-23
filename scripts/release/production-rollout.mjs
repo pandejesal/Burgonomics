@@ -47,6 +47,7 @@ import { accessSync, constants as fsConstants, copyFileSync, existsSync, readFil
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { isMainModule } from "./is-main.mjs";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const PRODUCTION_PROJECT = "burgonomics-prod";
@@ -1470,7 +1471,7 @@ async function main() {
 // Same main-module guard shape as release/hl-road-readiness.mjs: comparing
 // resolved paths breaks under symlinks/case differences on Windows, which
 // would silently skip main() and exit 0 without checking anything.
-const isMain = process.argv[1]?.endsWith("production-rollout.mjs") ?? false;
+const isMain = isMainModule(process.argv[1], "production-rollout.mjs");
 if (isMain) {
   main().catch((error) => {
     console.error(`::error::ROLLOUT FAILED: ${error?.message ?? String(error)}`);

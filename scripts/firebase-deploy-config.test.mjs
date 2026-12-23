@@ -204,7 +204,10 @@ function auditDeployConfigs(root) {
   for (const [target, prodSite] of prodHosting) {
     const stagingSite = stagingHosting.get(target);
     if (!stagingSite) continue;
-    for (const key of ["ignore", "headers", "rewrites"]) {
+    // `public` belongs here: a staging site pointing at another existing
+    // directory would validate and deploy different bytes than production
+    // while every other parity assertion stayed green.
+    for (const key of ["public", "ignore", "headers", "rewrites"]) {
       if (!isDeepStrictEqual(stagingSite[key], prodSite[key])) {
         problems.push(`staging: hosting[${target}].${key} drift from production`);
       }
@@ -475,8 +478,12 @@ function partnerRecaptchaHeaderProblems(headerCsp, metaCsp) {
 test("the root partner hosting CSP allows every reCAPTCHA origin the partner meta sponsors", (t) => {
   const partnerIndex = path.join(ROOT, "burgonomics-partner/index.html");
   if (!existsSync(partnerIndex)) {
-    t.skip("partner checkout missing; the root header cannot be compared");
-    return;
+    // A skip here silently retires the only guard that compares the deployed
+    // root header with the partner shell's meta policy. CI checks the repo out,
+    // so its absence is a broken lane, not an acceptable state.
+    assert.fail(
+      "partner checkout missing: the root partner hosting CSP cannot be compared (root CI checks the partner repo out)",
+    );
   }
   const { parsed } = readConfig(ROOT, "firebase.json");
   const header = hostingCsp(hostingByTarget(parsed).get("burgonomics-partner"));

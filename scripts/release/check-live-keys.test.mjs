@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { validateLiveKeys } from "./check-live-keys.mjs";
+import { isMainModule } from "./is-main.mjs";
 
 const valid = {
   RAZORPAY_KEY_ID: "rzp_live_ABC123xyz",
@@ -64,4 +65,16 @@ test("mock/placeholder and implausibly short secrets fail without echoing values
   const short = validateLiveKeys({ ...valid, RAZORPAY_WEBHOOK_SECRET: "zz9" });
   assert.ok(short.problems.some((p) => p.includes("plausibly short")));
   assert.ok(!short.problems.join("\n").includes("zz9"));
+});
+
+test("main-entry detection survives a different path or case spelling", () => {
+  // Windows is case-insensitive: an odd spelling used to execute the gate with
+  // the guard false, printing nothing and exiting 0.
+  assert.equal(isMainModule("C:/repo/scripts/release/check-live-keys.mjs", "check-live-keys.mjs"), true);
+  assert.equal(isMainModule("C:\\repo\\scripts\\release\\CHECK-LIVE-KEYS.MJS", "check-live-keys.mjs"), true);
+  assert.equal(isMainModule("/repo/scripts/release/check-live-keys.mjs", "../../check-live-keys.mjs"), true);
+  // A different module must not claim the entry point.
+  assert.equal(isMainModule("/repo/scripts/release/check-live-keys.mjs", "production-rollout.mjs"), false);
+  // A test import passes no argv.
+  assert.equal(isMainModule(undefined, "check-live-keys.mjs"), false);
 });

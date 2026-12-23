@@ -1,3 +1,5 @@
+import { isMainModule } from "./is-main.mjs";
+
 // Signed-Android release gate. FAIL LOUD (exit 1) when any existing keystore
 // secret is absent. Secret names are the long-standing ones both app repos'
 // gradle configs read (STORE_SUBMISSION_GUIDE.md §5 Step 1): RELEASE_KEYSTORE_BASE64,
@@ -127,7 +129,7 @@ export function validateReleaseSecrets(env = process.env) {
 }
 
 
-const isMain = process.argv[1]?.endsWith("check-release-secrets.mjs");
+const isMain = isMainModule(process.argv[1], "check-release-secrets.mjs");
 if (isMain) {
   const appLabel = process.argv[2] ?? "app";
   const problems = validateReleaseSecrets();

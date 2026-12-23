@@ -58,13 +58,16 @@ function stepBlocks(text) {
   return blocks;
 }
 
-test("deploy writers reject newline/carriage-return secret values before writing functions/.env", () => {
+test("deploy writers reject dotenv-deforming secret values (newline/CR, '#', quotes) before writing functions/.env", () => {
   for (const [name, writer] of [
     ["deploy-production.yml", stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets")],
     ["deploy-staging.yml", stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env")],
   ]) {
     assert.ok(writer, `${name}: functions/.env writer missing`);
-    assert.match(writer, /contains a newline or carriage return/, `${name}: newline refusal missing`);
+    // A newline/CR would inject assignments. A '#' silently TRUNCATES the
+    // value (dotenv stops at the first '#'), and a quote is stripped, so the
+    // deployed revision would receive a different secret than CI validated.
+    assert.match(writer, /contains a newline, CR, '#' or a quote/, `${name}: dotenv-deforming refusal missing`);
     assert.match(writer, /case "\$\{!v:-\}" in/, `${name}: env value inspection loop missing`);
   }
 });

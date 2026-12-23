@@ -1,3 +1,5 @@
+import { isMainModule } from "./is-main.mjs";
+
 // Production Razorpay live-key gate. FAIL LOUD (exit 1) when any live key is
 // absent, is a test key (rzp_test_*), or looks like a mock/placeholder.
 // Canonical names are RAZORPAY_* (functions/.env.example); RZP_LIVE_* aliases
@@ -36,7 +38,7 @@ export function validateLiveKeys(env = process.env) {
   return { problems, values };
 }
 
-const isMain = process.argv[1]?.endsWith("check-live-keys.mjs");
+const isMain = isMainModule(process.argv[1], "check-live-keys.mjs");
 if (isMain) {
   const { problems } = validateLiveKeys();
   if (problems.length > 0) {
