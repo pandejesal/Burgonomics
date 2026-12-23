@@ -200,6 +200,7 @@ import {
   reserveCoupon,
   settleCouponOnTerminalRefund,
   couponStatsRef,
+  couponRedemptionId,
 } from "../src/modules/coupons/couponAuthority";
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 
@@ -838,3 +839,48 @@ describe("cancellation returns the coupon", () => {
 });
 
 void couponStatsRef;
+
+describe("settleCouponOnTerminalRefund returns a COMMITTED coupon", () => {
+  it("returns the slot and decrements both counters after a proven refund", async () => {
+    seedCoupon("SAVE50");
+    await reserve("ord_refund_committed", "uid_a");
+    expect(await commitCouponRedemption("ord_refund_committed", undefined, NOW)).toBe("committed");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+
+    // The sale is REVERSED: the documented rule (and the cancellation lane)
+    // returns the coupon to the customer instead of burning the cap.
+    const outcome = await settleCouponOnTerminalRefund(
+      "ord_refund_committed",
+      undefined,
+      NOW + 1000,
+      { refundProven: true },
+    );
+    expect(outcome).toBe("released");
+
+    const redemption = await readCouponRedemption("ord_refund_committed");
+    expect(redemption?.status).toBe("released");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    // The per-customer counter is returned too (the slot may be used again).
+    const usage = await readCouponUsage("SAVE50", "uid_a");
+    expect(usage?.committed ?? 0).toBe(0);
+    // Obligation row follows the slot.
+    expect(store.get(`coupon_obligations/${couponRedemptionId("ord_refund_committed")}`)?.status).toBe(
+      "released",
+    );
+  });
+
+  it("records a durable conflict instead of guessing when the refund is not proven", async () => {
+    seedCoupon("SAVE50");
+    await reserve("ord_refund_pending", "uid_a");
+    expect(await commitCouponRedemption("ord_refund_pending", undefined, NOW)).toBe("committed");
+
+    expect(
+      await settleCouponOnTerminalRefund("ord_refund_pending", undefined, NOW + 1000, {
+        refundProven: false,
+      }),
+    ).toBe("noop");
+    // Nothing was released on unproven money.
+    expect((await readCouponRedemption("ord_refund_pending"))?.status).toBe("committed");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+  });
+});

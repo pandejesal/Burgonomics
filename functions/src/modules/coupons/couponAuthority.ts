@@ -2076,6 +2076,120 @@ export async function settleCouponObligation(
 }
 
 /**
+ * Return a COMMITTED coupon slot after a PROVEN terminal refund.
+ *
+ * The sale the coupon paid for has been fully reversed, so the customer keeps
+ * the coupon for the order they DO receive - the exact rule the cancellation
+ * lane applies to a committed slot. Version-fenced on the slot's generation
+ * (and moved in lockstep with its gateway binding) so a concurrent capture
+ * cannot settle the same slot twice; any refusal is reported to the caller,
+ * which records a durable conflict instead of committing on reversed money.
+ */
+async function releaseCommittedCouponAfterRefund(params: {
+  orderId: string;
+  redemption: CouponReservation;
+  paymentIntentId?: string | null;
+  nowMs: number;
+  reason: string;
+}): Promise<"released" | "flagged"> {
+  const id = couponRedemptionId(params.orderId);
+  if (!id) return "flagged";
+  if (
+    params.paymentIntentId &&
+    params.redemption.paymentIntentId &&
+    params.paymentIntentId !== params.redemption.paymentIntentId
+  ) {
+    return "flagged";
+  }
+  try {
+    const outcome = await db.runTransaction(async (tx: any) => {
+      // Every read happens before the first write (Firestore requirement).
+      const refSnapP = tx.get(db.collection(COUPON_REDEMPTIONS).doc(id));
+      const bindingP =
+        params.redemption.gatewayOrderId && params.redemption.gatewayOrderId !== ""
+          ? tx.get(
+              db.collection(COUPON_GATEWAY_BINDINGS).doc(String(params.redemption.gatewayOrderId))
+            )
+          : Promise.resolve(null);
+      const statsP = tx.get(couponStatsRef(params.redemption.code));
+      const usageP = params.redemption.customerId
+        ? tx.get(couponUsageRef(params.redemption.code, params.redemption.customerId))
+        : Promise.resolve(null);
+      const [refSnap, bindingSnap, statsSnap, usageSnap] = await Promise.all([
+        refSnapP,
+        bindingP,
+        statsP,
+        usageP,
+      ]);
+      const current: CouponReservation | null = refSnap?.exists
+        ? (refSnap.data() as CouponReservation)
+        : null;
+      if (!current) return "gone" as const;
+      if (current.status === "released") return "already_released" as const;
+      if (current.status !== "committed") return "not_committed" as const;
+      // The generation we read outside the transaction must still be ours.
+      if (current.version !== params.redemption.version) return "moved" as const;
+      const stats = counterFrom(statsSnap?.exists ? statsSnap.data() : null);
+      const usage = usageSnap?.exists ? counterFrom(usageSnap.data()) : null;
+      const nextVersion = (Number(current.version) || 0) + 1;
+      tx.set(
+        db.collection(COUPON_REDEMPTIONS).doc(id),
+        {
+          status: "released",
+          releasedAtMs: params.nowMs,
+          releaseReason: params.reason,
+          version: nextVersion,
+        },
+        { merge: true }
+      );
+      tx.set(
+        db.collection(COUPON_OBLIGATIONS).doc(id),
+        { status: "released", resolvedAtMs: params.nowMs, reason: params.reason },
+        { merge: true }
+      );
+      if (current.gatewayOrderId && bindingSnap?.exists) {
+        tx.set(
+          db.collection(COUPON_GATEWAY_BINDINGS).doc(String(current.gatewayOrderId)),
+          { version: nextVersion, releasedAtMs: params.nowMs },
+          { merge: true }
+        );
+      }
+      tx.set(
+        couponStatsRef(current.code),
+        {
+          code: current.code,
+          committed: Math.max(0, stats.committed - 1),
+          reservations: { [id]: deleteField() },
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      if (current.customerId && usage) {
+        tx.set(
+          couponUsageRef(current.code, current.customerId),
+          {
+            code: current.code,
+            customerId: current.customerId,
+            committed: Math.max(0, usage.committed - 1),
+            reservations: { [id]: deleteField() },
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      return "released" as const;
+    });
+    return outcome === "released" || outcome === "already_released" ? "released" : "flagged";
+  } catch (err: any) {
+    console.error(
+      `[Coupons] committed-refund coupon release failed for ${params.orderId}:`,
+      err?.message || err
+    );
+    return "flagged";
+  }
+}
+
+/**
  * Settle the coupon slot of a capture that is REAL but will not be fulfilled
  * (a late capture on a cancelled order, or one auto-refunded because the cart
  * became unsellable).
@@ -2101,7 +2215,11 @@ export async function settleCouponObligation(
  *  - the release THROWS (a datastore fault, not a proven version move) →
  *    neither reconcile nor commit: alert, note a retryable conflict, and
  *    leave the obligation `pending` for a later sweep.
- *  - already `committed` / `released`  → nothing to settle.
+ *  - already `committed` → the slot was CONSUMED by this sale; since the sale
+ *    is being reversed, the coupon is RETURNED through the same version-fenced
+ *    committed release the cancellation lane uses (counters decremented), or a
+ *    durable conflict is recorded when it can no longer be proven ours.
+ *  - already `released` → nothing to settle.
  *
  * Never leaves a bound slot `reserved` with no resolution: every branch either
  * releases it or leaves a conflict/obligation row behind.
@@ -2141,7 +2259,27 @@ export async function settleCouponOnTerminalRefund(
     return "flagged";
   }
   if (!redemption) return "none";
-  if (redemption.status === "committed") return "noop";
+  if (redemption.status === "committed") {
+    // The sale was REAL and has been REVERSED. The slot is returned - the
+    // documented rule above ("the sale will not happen, so the slot is
+    // RETURNED") and the cancellation lane's committed-slot release agree.
+    // Returning `noop` here left the cap and the per-customer quota consumed
+    // for money the customer got back.
+    const returned = await releaseCommittedCouponAfterRefund({
+      orderId,
+      redemption,
+      paymentIntentId,
+      nowMs,
+      reason: "refunded_sale_returned",
+    });
+    if (returned === "released") return "released";
+    // Not provable as ours to return (moved generation / intent mismatch): the
+    // contradiction is recorded durably for a human, never silently committed.
+    await recordCouponConflict(id, redemption, "coupon_refund_committed_release_refused", {
+      paymentIntentId: paymentIntentId ?? null,
+    });
+    return "flagged";
+  }
   if (redemption.status === "released") return "released";
 
   // Intent fence: a settlement naming a DIFFERENT intent than the slot's owner
