@@ -362,8 +362,10 @@ describe("snapshot pricing — parity with the live engine", () => {
     );
 
     expect(money(snapshot)).toEqual(money(engine));
-    // 20% of Rs.99 = Rs.19.80 exactly (paise cap, not a rupee-rounded Rs.20).
-    expect(snapshot.loyaltyDiscount).toBe(19.8);
+    // WHOLE-COIN rule: 20% of Rs.99 is Rs.19.80, but coins are whole rupees, so
+    // the discount is funded at Rs.19 (19 coins) - never Rs.19.80 backed by only
+    // 19 debited coins (80 paise unfunded).
+    expect(snapshot.loyaltyDiscount).toBe(19);
   });
 
   it("matches the engine when Petpooja packaging is understood (ORDER charge)", async () => {

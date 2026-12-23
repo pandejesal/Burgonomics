@@ -10,6 +10,7 @@ import {
 } from "./branchPricing";
 import { brandCommissionForPreGstNetFood } from "./brandCommission";
 import { FREE_DELIVERY_THRESHOLD_PAISE, GST_RATE } from "./taxRates";
+import { GRILL_COIN_VALUE_RUPEES } from "./lifetimes";
 // ONE coupon formula. The discount is not computed here any more: it is the
 // coupon authority's answer, so a preview and the charge cannot disagree.
 import {
@@ -861,7 +862,14 @@ export function computeSnapshotPricing(
     const capPaise = Math.round(foodSubtotalPaise * 0.2);
     const discountPaise = Math.round(discount * 100);
     const availablePaise = Math.max(0, foodSubtotalPaise - discountPaise);
-    loyaltyDiscount = Math.max(0, Math.min(requestedPaise, capPaise, availablePaise)) / 100;
+    // WHOLE-COIN rule: coins are integer currency, so a paise-exact cap such as
+    // 20% of Rs.99 (Rs.19.80) may only fund 19 whole coins. Granting the full
+    // Rs.19.80 left 80 paise unfunded by the ledger (the coin side floors to 19);
+    // rounding the discount DOWN to whole coins keeps the 20% cap AND makes
+    // every paise of the discount backed by a coin the customer actually holds.
+    const coinValuePaise = Math.max(1, Math.round(GRILL_COIN_VALUE_RUPEES * 100));
+    const cappedPaise = Math.max(0, Math.min(requestedPaise, capPaise, availablePaise));
+    loyaltyDiscount = (Math.floor(cappedPaise / coinValuePaise) * coinValuePaise) / 100;
   }
 
   // 7. Exclusive GST (owner decision 2026-12-16): catalog prices are pre-GST,
