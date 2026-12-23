@@ -142,15 +142,35 @@ export function isGuestOwnedDoc(
     (value): value is string =>
       typeof value === "string" && value.length > 0 && value !== "guest"
   );
+  // A pure guest doc (both aliases absent or 'guest') is relinkable.
   if (claims.length === 0) return true;
   if (claims.length >= 2 && claims[0] !== claims[1]) {
-    if (!permanentUid) return false;
-    return claims.every((claim) => claim === anonymousUid || claim === permanentUid);
+    // A disagreeing pair is normalisable only when it is exactly the proven
+    // anonymous source and the account being migrated to.
+    if (!anonymousUid || !permanentUid) return false;
+    return (
+      claims.every((claim) => claim === anonymousUid || claim === permanentUid) &&
+      claims.includes(anonymousUid)
+    );
   }
-  const identified = claims[0];
-  if (anonymousUid && identified === anonymousUid) return true;
-  if (permanentUid && identified === permanentUid) return true;
-  return false;
+  // A single claim (or two equal ones) must be the PROVEN anonymous source,
+  // with ONE exception: a guest-shaped row (customerId absent/'guest') whose
+  // userId already carries the target uid is a HALF-FINISHED relink - finishing
+  // it is idempotent. A row whose customerId is already the target is migrated
+  // and must not be relinked again (a retry would inflate the counts).
+  const customerClaim =
+    typeof data.customerId === "string" && data.customerId.length > 0 && data.customerId !== "guest"
+      ? data.customerId
+      : null;
+  if (
+    !customerClaim &&
+    !!permanentUid &&
+    claims.length === 1 &&
+    claims[0] === permanentUid
+  ) {
+    return true;
+  }
+  return !!anonymousUid && claims[0] === anonymousUid;
 }
 
 /**

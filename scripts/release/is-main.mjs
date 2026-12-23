@@ -11,5 +11,8 @@ import { basename } from "node:path";
 export function isMainModule(argv1, expectedFile) {
   if (typeof argv1 !== "string" || argv1.length === 0) return false;
   if (typeof expectedFile !== "string" || expectedFile.length === 0) return false;
-  return basename(argv1).toLowerCase() === basename(expectedFile).toLowerCase();
+  // Normalise separators first: a Windows-style path must compare correctly on
+  // a POSIX runner (and vice versa), otherwise the guard is false on CI.
+  const normalize = (value) => value.replace(/\\/g, "/");
+  return basename(normalize(argv1)).toLowerCase() === basename(normalize(expectedFile)).toLowerCase();
 }

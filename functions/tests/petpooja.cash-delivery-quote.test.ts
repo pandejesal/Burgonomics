@@ -388,10 +388,14 @@ describe("R6b cash delivery KOT — quote binding", () => {
     expect(await pushOrderToPetpooja("ord_redeliver")).toBe(true);
     expect(savedDocs["delivery_fee_quotes/dfq_redeliver"].usedByOrderId).toBe("ord_redeliver");
 
-    // A redelivery of the SAME order: clear the POS ids so the dedupe lets it
-    // through, then push again.
+    // A redelivery of the SAME order: clear the POS settlement markers AND the
+    // synced status so the dedupe lets it through (a bare `synced` is itself
+    // treated as settled - a synced row without markers still means the POS
+    // accepted it, and re-posting would print a second KOT).
     delete savedDocs["orders/ord_redeliver"].petpoojaOrderId;
     delete savedDocs["orders/ord_redeliver"].petpoojaAcceptedNoId;
+    delete savedDocs["orders/ord_redeliver"].petpoojaStatus;
+    delete savedDocs["orders/ord_redeliver"].petpoojaSyncStatus;
     expect(await pushOrderToPetpooja("ord_redeliver")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(deliveredPayload().orderinfo.OrderInfo.Order.details.delivery_charges).toBe("60.00");
