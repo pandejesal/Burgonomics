@@ -434,6 +434,12 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
       // the verified caller so a fabricated note cannot look server-authored.
       actor: "brand_1",
     });
+    // Terminal sidecar: the carrier fences (Porter/Shadowfax) and the cancel
+    // side-effects read deliveryStatus, not the canonical status, so an override
+    // that skipped it left the delivery "live" for every poller.
+    expect(savedDocs["orders/ord_otp_brand"].deliveryStatus).toBe("delivered");
+    expect(savedDocs["orders/ord_otp_brand"].deliveredAt).toBeDefined();
+    expect(savedDocs["orders/ord_otp_brand"].deliveryVerifiedBy).toBe("brand_override");
   });
 
   it("does not affect takeaway completion (PICKED_UP) or dine-in completion (COMPLETED)", async () => {

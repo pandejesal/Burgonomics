@@ -694,6 +694,18 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         if (counterUpiPending) tx.set(counterUpiPending.ref, counterUpiPending.data, { merge: true });
       }
     }
+    // Terminal sidecar: every other completion writer (customer-OTP handover,
+    // Porter/Shadowfax webhooks) stamps deliveryStatus/deliveredAt, and the
+    // carrier fences read the SIDECAR, not the canonical status. Omitting them
+    // left a brand-overridden delivery looking "live" to the dispatch pollers
+    // and let a late STARTED_DELIVERY resurrect a terminal order.
+    if (finalMeta.code === "DELIVERED" && canonical === "delivered") {
+      Object.assign(writePayload, {
+        deliveryStatus: "delivered",
+        deliveredAt: FieldValue.serverTimestamp(),
+        deliveryVerifiedBy: "brand_override",
+      });
+    }
     // Brand-admin DELIVERED override on a COD delivery: branch callers are
     // rejected above (DELIVERY_OTP_REQUIRED), so reaching DELIVERED here is
     // the override/trusted-internal lane — and it bypassed the cash
