@@ -2093,6 +2093,11 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // path-escape at doc() time and 500-retry-storm the endpoint. Park
         // visibly; still 200.
         await parkFailed("unsafe_order_id");
+      } else if (!orderId) {
+        // A failure entity with no notes.orderId (dashboard-initiated, or a
+        // stripped payload) used to be 200-acked and DROPPED: no park row, no
+        // snapshot, nothing on the ops surface. Park it like the unsafe case.
+        await parkFailed("missing_order_id");
       } else if (orderId) {
         const orderRef = db.collection("orders").doc(orderId);
         // Transaction (stress sweep 2026-10-24): the confirm path reads and
