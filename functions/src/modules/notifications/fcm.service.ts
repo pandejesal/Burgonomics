@@ -133,7 +133,10 @@ function emptyDispatchReport(): FCMDispatchReport {
  * whoever the token had been rebound to since the route decision).
  */
 async function tokenOwnedBy(token: string, recipientUid: string): Promise<boolean> {
-  if (!db || typeof db.collection !== "function") return true;
+  // Fail CLOSED when the ledger cannot be read: the docstring above promises
+  // exactly that, and the old `return true` sent a direct push to a token whose
+  // ownership could not be re-proven.
+  if (!db || typeof db.collection !== "function") return false;
   try {
     const snap = await db.collection("device_tokens").doc(token).get();
     if (!snap?.exists) return false;
