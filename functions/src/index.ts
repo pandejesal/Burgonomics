@@ -2642,7 +2642,7 @@ app.post(
       const { dispatchBook } = await loadDispatch();
       const result = await dispatchBook({
         ...req.body,
-        staffName: req.body.staffName || req.user?.email || "Branch Staff",
+        staffName: req.user?.email || req.user?.uid || "Branch Staff",
         caller: req.user,
       });
       res.status(200).json(result);
@@ -2662,7 +2662,7 @@ app.post(
       const { dispatchRebook } = await loadDispatch();
       const result = await dispatchRebook({
         ...req.body,
-        staffName: req.body.staffName || req.user?.email || "Branch Staff",
+        staffName: req.user?.email || req.user?.uid || "Branch Staff",
         caller: req.user,
       });
       res.status(200).json(result);
@@ -2682,7 +2682,7 @@ app.post(
       const { savePorterManualBooking } = await loadDispatch();
       const result = await savePorterManualBooking({
         ...req.body,
-        staffName: req.body.staffName || req.user?.email || "Branch Staff",
+        staffName: req.user?.email || req.user?.uid || "Branch Staff",
         caller: req.user,
       });
       res.status(200).json(result);
@@ -2702,7 +2702,7 @@ app.post(
       const { dispatchCancel } = await loadDispatch();
       const result = await dispatchCancel({
         orderId: req.body.orderId,
-        staffName: req.body.staffName || req.user?.email || "Branch Staff",
+        staffName: req.user?.email || req.user?.uid || "Branch Staff",
         caller: req.user,
       });
       res.status(200).json(result);
@@ -2725,7 +2725,7 @@ app.post(
       const { confirmManualDispatchCancel } = await loadDispatch();
       const result = await confirmManualDispatchCancel({
         orderId: req.body.orderId,
-        staffName: req.body.staffName || req.user?.email || "Branch Staff",
+        staffName: req.user?.email || req.user?.uid || "Branch Staff",
         note: req.body.note,
         caller: req.user,
       });
@@ -2837,7 +2837,7 @@ app.post(
         ...req.body,
         // Attribution for the rider cancellation an order cancel may owe (P1-E):
         // the order document must name the staff member who closed it.
-        staffName: req.body.staffName || req.user?.email || undefined,
+        staffName: req.user?.email || req.user?.uid || undefined,
         caller: req.user,
       });
       res.status(200).json(result);
@@ -3043,7 +3043,7 @@ app.post("/orders/verifyDeliveryOtp",
   validateBody(verifyDeliveryOtpSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
-      const staffName = req.user?.email || req.body.staffName || "Branch Staff";
+      const staffName = req.user?.email || req.user?.uid || "Branch Staff";
       const { verifyDeliveryOtp } = await loadPorter();
       const result = await verifyDeliveryOtp({ ...req.body, staffName, caller: req.user });
       res.status(200).json(result);
@@ -3064,7 +3064,7 @@ app.post(
   validateBody(manualDispatchSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
-      const staffName = req.user?.email || req.body.staffName || "Branch Staff";
+      const staffName = req.user?.email || req.user?.uid || "Branch Staff";
       const { manualBranchDispatch } = await loadPorter();
       const result = await manualBranchDispatch({ ...req.body, staffName, caller: req.user });
       res.status(200).json(result);

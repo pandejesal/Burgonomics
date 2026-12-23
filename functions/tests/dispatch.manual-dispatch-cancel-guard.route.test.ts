@@ -321,10 +321,12 @@ describe("POST /orders/manualDispatch obeys an unconfirmed remote cancellation",
       note: "Cancelled in Borzo dashboard",
     });
     expect(confirmRes.status).toBe(200);
+    // Attribution comes from the VERIFIED token, never the body: a body name
+    // could falsify who confirmed a courier cancellation with the dashboard.
     expect(h.savedDocs[`orders/${ORDER_ID}`].dispatchPendingCancel).toMatchObject({
       state: "confirmed",
       confirmedBy: "staff_confirmation",
-      confirmedByName: "Ops Guard",
+      confirmedByName: "ops.guard@burgonomics.test",
     });
 
     const assignRes = await post("/orders/manualDispatch", BODY_MANUAL);
