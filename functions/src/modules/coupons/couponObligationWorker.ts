@@ -18,6 +18,13 @@ const PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS = 10 * 60 * 1000;
 const PERMANENT_FAULT_ALERT_SUPPRESSION_MAX_ENTRIES = 1000;
 const permanentFaultAlertAtMs = new Map<string, number>();
 
+/**
+ * Consecutive release faults after which the row leaves automation (flagged for
+ * a human). Retrying a transient fault is correct; retrying one for ever at the
+ * head of the lane starves every row behind it.
+ */
+export const COUPON_RELEASE_FAULT_FLAG_THRESHOLD = 5;
+
 function isPermanentFaultAlertSuppressed(key: string, nowMs: number): boolean {
   const lastMs = permanentFaultAlertAtMs.get(key);
   if (lastMs === undefined) return false;
@@ -412,21 +419,41 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
             : persistedReleaseAlertAtMs === null
               ? permanentFaultAlertAtMs.get(releaseAlertKey)
               : undefined;
-          await note(
-            "obligation_release_failed",
-            {
-              code: obligation.code ?? existingConflict?.code ?? null,
-              customerId: obligation.customerId ?? existingConflict?.customerId ?? null,
-              firestoreCode: release.firestoreCode ?? release.code ?? null,
-              readErrorCode: release.firestoreCode ?? release.code ?? null,
-              ...(alertTimestampToPersist !== undefined
-                ? { releaseAlertedAtMs: alertTimestampToPersist }
-                : {}),
-            },
-            true
-          );
-          firstUnsettledId ??= doc.id;
-          result.left++;
+          // A release fault that repeats on every sweep would otherwise occupy
+          // the head of the lane for ever (retrying it is correct, but it must
+          // not starve rows behind it indefinitely). After N consecutive faults
+          // the row leaves automation and a human owns it.
+          const releaseFaultStreak = Number(existingConflict?.releaseFaultStreak ?? 0) + 1;
+          const flagRepeatedFault = releaseFaultStreak >= COUPON_RELEASE_FAULT_FLAG_THRESHOLD;
+          if (flagRepeatedFault) {
+            await recordFlagOutcome(
+              "obligation_release_fault_repeated",
+              {
+                code: obligation.code ?? existingConflict?.code ?? null,
+                customerId: obligation.customerId ?? existingConflict?.customerId ?? null,
+                firestoreCode: release.firestoreCode ?? release.code ?? null,
+                releaseFaultStreak,
+              },
+              true
+            );
+          } else {
+            await note(
+              "obligation_release_failed",
+              {
+                code: obligation.code ?? existingConflict?.code ?? null,
+                customerId: obligation.customerId ?? existingConflict?.customerId ?? null,
+                firestoreCode: release.firestoreCode ?? release.code ?? null,
+                readErrorCode: release.firestoreCode ?? release.code ?? null,
+                releaseFaultStreak,
+                ...(alertTimestampToPersist !== undefined
+                  ? { releaseAlertedAtMs: alertTimestampToPersist }
+                  : {}),
+              },
+              true
+            );
+            firstUnsettledId ??= doc.id;
+            result.left++;
+          }
         } else if (release.reason === "gateway_still_bound") {
           // A gateway-bound slot is a DELIBERATE hold, not a fault: it cannot be
           // settled by this worker until the gateway releases it, so it must not

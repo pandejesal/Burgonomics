@@ -134,7 +134,10 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { captureErrorSnapshot } from "../src/core/errors";
-import { drainCouponObligations } from "../src/modules/coupons/couponObligationWorker";
+import {
+  COUPON_RELEASE_FAULT_FLAG_THRESHOLD,
+  drainCouponObligations,
+} from "../src/modules/coupons/couponObligationWorker";
 
 const NOW = Date.UTC(2026, 10, 23);
 
@@ -412,6 +415,46 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(tick2.flagged).toBe(0);
     expect(h.docs.get("coupon_obligations/ord_rel_fail_9").status).toBe("released");
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("flags a release fault that repeats on every sweep instead of holding the lane head for ever", async () => {
+    h.docs.set("coupon_obligations/ord_rel_streak_9", {
+      orderId: "ord_rel_streak_9",
+      code: "SAVE20",
+      customerId: "cust_streak",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_rel_streak_9", {
+      code: "SAVE20",
+      orderId: "ord_rel_streak_9",
+      customerId: "cust_streak",
+      status: "reserved",
+      reservedAtMs: NOW - 120_000,
+      expiresAtMs: NOW + 60_000,
+    });
+    h.docs.set("orders/ord_rel_streak_9", {
+      paymentStatus: "cancelled",
+      status: { code: "CANCELLED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_rel_streak_9",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+
+    let last: any = null;
+    for (let tick = 0; tick < COUPON_RELEASE_FAULT_FLAG_THRESHOLD; tick += 1) {
+      last = await drainCouponObligations(10, { nowMs: NOW + tick * 60_000 });
+    }
+    expect(last.flagged).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord_rel_streak_9").status).toBe("flagged");
+    expect(h.docs.get("coupon_conflicts/ord_rel_streak_9")).toMatchObject({
+      reason: "obligation_release_fault_repeated",
+    });
+    // The flagged row no longer matches `status == "pending"`, so the next
+    // sweep's page reaches the rows behind it.
+    const after = await drainCouponObligations(10, { nowMs: NOW + 10 * 60_000 });
+    expect(after.left).toBe(0);
   });
 
   it("cursor stops BEFORE the first unsettled row instead of parking it behind the page", async () => {
