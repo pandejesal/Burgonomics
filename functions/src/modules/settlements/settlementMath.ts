@@ -347,6 +347,14 @@ export interface SettlementOrderSummary {
    * the statement is incomplete until a human reconciles them.
    */
   onlineLaneAmbiguousOrders?: number;
+  /**
+   * Rows in the ONLINE lane (capture evidence present) whose amount cannot be
+   * read at all (no capture amount, no split total and no priced total). Their
+   * money is in no total, so - unlike `excludedOrders` - this count BLOCKS
+   * completeness: a statement must never be paid while a marked gateway row's
+   * money is missing from it.
+   */
+  onlineAmountUnreadableOrders?: number;
   manuallyResolvedCaptures?: string[];
   /** The unresolved scan hit its cap; count is a floor, statement incomplete. */
   unresolvedTruncated: boolean;
@@ -433,7 +441,10 @@ export function isUnstampedSettlementOrder(order: any): boolean {
     // The explicit guard stays: a row that reaches here through split-only
     // pricing without any capture/paid evidence is still not money.
     if (!hasOnlineCaptureEvidence(order)) return false;
-    return collectedPaiseOf(order) > 0;
+    // A lane we can prove carried money, but whose amount cannot be read, is
+    // exactly what the probe must block on: excluding it silently let the
+    // statement call itself complete while that money was in no total.
+    return true;
   }
   if (!isCashCompleted(order)) return false;
   const resolved = resolveBranchUpiAmount(order);
@@ -898,6 +909,7 @@ export function summarizeSettlementOrders(
   let refundEvidenceMissingOrders = 0;
   let cashAmountAmbiguousOrders = 0;
   let onlineLaneAmbiguousOrders = 0;
+  let onlineAmountUnreadableOrders = 0;
   const manuallyResolvedCaptures: string[] = [];
 
   for (const order of orders || []) {
@@ -941,7 +953,11 @@ export function summarizeSettlementOrders(
       // partial maths.
       const collected = collectedPaiseOf(order);
       if (collected <= 0) {
-        // A marker with no readable amount is a data problem, not a sale.
+        // A marked gateway row with no readable amount is money we cannot
+        // PLACE - not "not a sale". It is excluded from the totals AND counted
+        // as unreadable, which blocks completeness: silently dropping it let a
+        // statement be marked complete and paid while that money was missing.
+        onlineAmountUnreadableOrders += 1;
         excludedOrders += 1;
         continue;
       }
@@ -1132,6 +1148,7 @@ export function summarizeSettlementOrders(
     branchUpiOrders,
     excludedOrders,
     outOfScopeOrders,
+    onlineAmountUnreadableOrders,
     captureUnresolved,
     refundEvidenceMissingOrders,
     cashAmountAmbiguousOrders,
@@ -1287,6 +1304,12 @@ export interface SettlementStatement {
    * statement stays incomplete until a human reconciles them.
    */
   onlineLaneAmbiguousOrders?: number;
+  /**
+   * Online-lane rows (capture evidence present) whose amount could not be read
+   * at all. Excluded from every total AND blocks completeness. Absent (0) on
+   * older statements.
+   */
+  onlineAmountUnreadableOrders?: number;
   manuallyResolvedCaptures?: string[];
   notes: string[];
   paidStatus: SettlementPaidStatus;
@@ -1405,6 +1428,13 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     0,
     Math.round(Number(input.summary.onlineLaneAmbiguousOrders) || 0)
   );
+  // An online-lane row (capture evidence present) whose amount is unreadable is
+  // money missing from every total. It blocks completeness exactly like an
+  // ambiguous lane; being merely "excluded" was a silent under-report.
+  const onlineAmountUnreadableOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.onlineAmountUnreadableOrders) || 0)
+  );
   // A legacy row whose month-bearing stamp cannot be read is NOT silently
   // omitted from a payable statement: the statement stays incomplete until the
   // documented backfill stamps it (fail-closed, same as truncation). The count
@@ -1429,6 +1459,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     refundEvidenceMissingOrders === 0 &&
     cashAmountAmbiguousOrders === 0 &&
     onlineLaneAmbiguousOrders === 0 &&
+    onlineAmountUnreadableOrders === 0 &&
     outOfScopeOrders === 0 &&
     legacyUnstampedOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
@@ -1463,6 +1494,11 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   if (onlineLaneAmbiguousOrders > 0) {
     notes.push(
       `${onlineLaneAmbiguousOrders} order(s) carry captured gateway money but also declare a cash tender (or fit neither settlement lane); they are excluded from both totals and payment is blocked until a human reconciles them.`
+    );
+  }
+  if (onlineAmountUnreadableOrders > 0) {
+    notes.push(
+      `${onlineAmountUnreadableOrders} online order(s) carry gateway capture evidence but no readable amount; they are excluded from every total and payment is blocked until the gateway amount is reconciled.`
     );
   }
   if (input.summary.unresolvedTruncated) {
@@ -1552,6 +1588,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     refundEvidenceMissingOrders,
     cashAmountAmbiguousOrders,
     onlineLaneAmbiguousOrders,
+    ...(onlineAmountUnreadableOrders > 0 ? { onlineAmountUnreadableOrders } : {}),
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures } : {}),
     notes,
     paidStatus,

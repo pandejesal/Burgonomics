@@ -845,6 +845,7 @@ async function generateSettlementStatementAttempt(
   // ambiguity counts therefore force the (incomplete) statement to publish.
   const ambiguousBlocker =
     Math.max(0, Number(summary.onlineLaneAmbiguousOrders) || 0) > 0 ||
+    Math.max(0, Number(summary.onlineAmountUnreadableOrders) || 0) > 0 ||
     Math.max(0, Number(summary.cashAmountAmbiguousOrders) || 0) > 0;
   if (
     input.omitWhenEmpty &&

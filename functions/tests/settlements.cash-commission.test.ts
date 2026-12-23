@@ -197,6 +197,10 @@ describe("cash commission (owner decision 2026-12-06)", () => {
         cashAmountAmbiguousOrders: 0,
         refundEvidenceMissingOrders: 0,
         onlineLaneAmbiguousOrders: 0,
+        // Audit fix: a marked gateway row with no readable amount is now
+        // counted separately (and blocks completeness) instead of vanishing
+        // into `excludedOrders`. Zero here: this summary has no online row.
+        onlineAmountUnreadableOrders: 0,
         ordersScanned: 1,
       })
     );
