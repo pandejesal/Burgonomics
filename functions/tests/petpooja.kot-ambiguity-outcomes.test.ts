@@ -732,7 +732,7 @@ describe("Astra F1 — only an in-band vendor refusal is auto-retryable", () => 
     expect(savedDocs["orders/ord_ctrl_200_refusal"].petpoojaStatus).toBe("synced");
   });
 
-  it("CONTROL: a 400 carrying an in-band {success:'0'} is still a retryable refusal", async () => {
+  it("CONTROL: a 400 carrying an in-band {success:'0'} dead-letters (a permanent refusal)", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
     seedOrder("ord_ctrl_400_refusal");
@@ -744,10 +744,14 @@ describe("Astra F1 — only an in-band vendor refusal is auto-retryable", () => 
     });
 
     expect(await pushOrderToPetpooja("ord_ctrl_400_refusal")).toBe(false);
+    // A 4xx is the vendor refusing this payload (token/mapping/item): retrying
+    // the identical body cannot succeed, so it is a failed KOT immediately.
     const doc = savedDocs["orders/ord_ctrl_400_refusal"];
-    expect(doc.petpoojaStatus).toBe("pending_retry");
-    expect(doc.petpoojaRetryCount).toBe(1);
-    expect(doc.petpoojaNextRetryAtMs).toBe(Date.now() + 5 * MINUTE);
+    expect(doc.petpoojaStatus).toBe("failed");
+    expect(doc.petpoojaSyncStatus).toBe("failed");
+    expect(doc.kotSyncFailed).toBe(true);
+    expect(doc.petpoojaNextRetryAtMs ?? null).toBeNull();
+    expect(doc.petpoojaRetryCount ?? 0).toBe(0);
   });
 });
 
@@ -825,6 +829,22 @@ describe("Astra F1 follow-up — a contradictory ack is ambiguous, never a refus
     expect(doc.petpoojaAcceptedNoId).toBeUndefined();
   }
 
+  /**
+   * A 4xx (other than 408/425/429) is the POS refusing the PAYLOAD: re-POSTing
+   * the identical body cannot succeed, so it dead-letters immediately instead of
+   * burning the 5-attempt/~75-minute budget before the same manual KOT.
+   */
+  function expectPermanentRefusal(orderId: string) {
+    const doc = savedDocs[`orders/${orderId}`];
+    expect(doc.petpoojaStatus).toBe("failed");
+    expect(doc.petpoojaSyncStatus).toBe("failed");
+    expect(doc.kotSyncFailed).toBe(true);
+    expect(doc.petpoojaNextRetryAtMs ?? null).toBeNull();
+    expect(doc.petpoojaRetryCount ?? 0).toBe(0);
+    expect(doc.petpoojaOrderId).toBeUndefined();
+    expect(doc.petpoojaAcceptedNoId).toBeUndefined();
+  }
+
   it("a 400 with success:'0' AND status:'success' is ambiguous — contradictory ack", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
@@ -852,24 +872,24 @@ describe("Astra F1 follow-up — a contradictory ack is ambiguous, never a refus
     await expectAmbiguousAndNeverResent("ord_contra_bool");
   });
 
-  it("CONTROL: a 400 with numeric success:0 and no positive status stays retryable", async () => {
+  it("CONTROL: a 400 with numeric success:0 and no positive status dead-letters", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
     seedOrder("ord_refusal_numeric_zero");
     fetchMock.mockResolvedValueOnce(ordinaryRefusal(0));
 
     expect(await pushOrderToPetpooja("ord_refusal_numeric_zero")).toBe(false);
-    expectRetryableRefusal("ord_refusal_numeric_zero");
+    expectPermanentRefusal("ord_refusal_numeric_zero");
   });
 
-  it("CONTROL: a 400 with boolean success:false and no positive status stays retryable", async () => {
+  it("CONTROL: a 400 with boolean success:false and no positive status dead-letters", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
     seedOrder("ord_refusal_boolean_false");
     fetchMock.mockResolvedValueOnce(ordinaryRefusal(false));
 
     expect(await pushOrderToPetpooja("ord_refusal_boolean_false")).toBe(false);
-    expectRetryableRefusal("ord_refusal_boolean_false");
+    expectPermanentRefusal("ord_refusal_boolean_false");
   });
 
   it("BOUNDARY: a 3xx with an explicit negative success stays a retryable refusal", async () => {
