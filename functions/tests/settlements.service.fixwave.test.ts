@@ -688,6 +688,35 @@ describe("R5-F1 un-stamped legacy orders can never be silently omitted", () => {
     expect(statement!.complete).toBe(false);
   });
 
+  it("probes placedAt too, so a legacy row with no createdAt is not skipped", async () => {
+    seedOnline("stamped_ok3", NOV.startMs + 1000);
+    // A money-bearing row with NO createdAt at all (only placedAt). A range
+    // query on createdAt matches nothing for it, so before the fallback the
+    // statement could be complete while its money was missing.
+    savedDocs["orders/legacy_placed_only"] = {
+      id: "legacy_placed_only",
+      branchId: BRANCH,
+      placedAt: { toMillis: () => NOV.startMs + 2000 },
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 70000 },
+      status: { code: "DELIVERED" },
+    };
+    await generate();
+
+    const placedProbes = queries.filter(
+      (q) =>
+        q.col === "orders" &&
+        q.filters.some((f: any) => f.field === "placedAt" && f.op === ">=") &&
+        q.filters.some((f: any) => f.field === "placedAt" && f.op === "<")
+    );
+    expect(placedProbes.length).toBeGreaterThanOrEqual(2);
+
+    const statement = (await generate())!;
+    expect(statement.legacyUnstampedOrders).toBe(1);
+    expect(statement.complete).toBe(false);
+    expect(statement.notes.join(" ")).toMatch(/backfill/i);
+  });
+
   it("probes createdAt inside the month for the branch (both timestamp and string shapes)", async () => {
     seedOnline("stamped_ok2", NOV.startMs + 1000);
     await generate();
