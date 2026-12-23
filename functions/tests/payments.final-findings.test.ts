@@ -946,3 +946,41 @@ describe("refund settlement proof, 429 and release fencing", () => {
     expect(after.refundStatus).toBe("partially_refunded");
   });
 });
+
+// ===========================================================================
+// Capture recovery must not INVENT a captured amount from the priced bill.
+// ===========================================================================
+describe("capture recovery without a capture stamp", () => {
+  it("does not stamp pricing.grandTotal as the captured amount", async () => {
+    const orderId = "ord_no_capture_stamp";
+    docs.set(`orders/${orderId}`, {
+      id: orderId,
+      branchId: "br_a",
+      paymentMethod: "online",
+      paymentStatus: "pending",
+      status: { code: "PLACED" },
+      customerId: "cust_1",
+      pricing: { grandTotal: 100 },
+      payment: { status: "pending" },
+      captureFulfillment: {
+        state: "fulfillable",
+        paymentId: "pay_no_stamp",
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+      },
+      "payment.razorpayPaymentId": "pay_no_stamp",
+    });
+
+    expect(
+      await completeRecoveredCapture({
+        orderId,
+        razorpayPaymentId: "pay_no_stamp",
+      })
+    ).toBe(true);
+
+    const order = orderOf(orderId);
+    // The priced total is NOT capture evidence: refunds and settlement treat
+    // `capturedAmountPaise` as money that actually moved.
+    expect(order.payment?.capturedAmountPaise ?? null).toBeNull();
+    expect(order["payment.capturedAmountPaise"] ?? null).toBeNull();
+  });
+});

@@ -3206,12 +3206,29 @@ export async function completeRecoveredCapture(args: {
       return true;
     }
 
-    const capturedPaise =
+    // CAPTURE EVIDENCE ONLY. The old fallback stamped `pricing.grandTotal` as
+    // the captured amount when no capture stamp existed; that guess became the
+    // REFUND AUTHORITY and settlement capture truth, so a gateway that captured
+    // less than the priced bill (manual/partial capture, discounted payable)
+    // could be refunded/settled on money that never moved. Unknown stays unknown
+    // (null) and the lane raises a review snapshot instead.
+    const recordedCapturePaise =
       Number(orderData?.payment?.capturedAmountPaise) ||
       Number(orderData?.["payment.capturedAmountPaise"]) ||
-      (Number(orderData?.pricing?.grandTotal) > 0
-        ? Math.round(Number(orderData.pricing.grandTotal) * 100)
-        : undefined);
+      0;
+    const capturedPaise = recordedCapturePaise > 0 ? recordedCapturePaise : undefined;
+    if (capturedPaise === undefined) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message:
+          `Capture recovery confirmed order ${orderId} (payment ${razorpayPaymentId}) ` +
+          `without a recorded capture amount; the priced total was NOT stamped as captured. ` +
+          `Refunds/settlement must treat the captured amount as unknown until reconciled.`,
+        orderId,
+        razorpayPaymentId,
+      }).catch(() => undefined);
+    }
 
     const transferResult = null;
     const finished: any = await finishVerifiedPayment({
