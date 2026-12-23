@@ -3189,11 +3189,20 @@ export async function reconcileUncertainPayouts(params: {
   transport?: RazorpayXTransport;
   db?: any;
   now?: number;
+  /** Test/lane override for the per-run row ceiling (default 2000). */
+  maxTotal?: number;
+  /** Test/lane override for the page size (default 500). */
+  pageSize?: number;
 } = {}): Promise<{
   scanned: number;
   resolved: number;
   stillPending: number;
   failed: Array<{ payoutId: string; error: string }>;
+  /**
+   * The walk stopped BEFORE the end of the non-terminal range: the tail is
+   * probed on the NEXT run (the persisted cursor resumes after the last id).
+   */
+  truncated: boolean;
 }> {
   assertPayoutsConfigured();
   const firestore = params.db ?? defaultDb;
@@ -3208,10 +3217,35 @@ export async function reconcileUncertainPayouts(params: {
   // records, anything later was never probed and its branch-month stayed
   // blocked forever. A bounded cursor pass reaches later records while keeping
   // each run's read cost predictable.
-  const RECONCILE_PAGE_SIZE = 500;
-  const RECONCILE_MAX_TOTAL = 2000;
+  const RECONCILE_PAGE_SIZE = Math.max(
+    1,
+    Math.min(500, Math.floor(Number(params.pageSize) || 500))
+  );
+  const RECONCILE_MAX_TOTAL = Math.max(
+    1,
+    Math.min(2000, Math.floor(Number(params.maxTotal) || 2000))
+  );
+  // The walk must be RESUMABLE: a fixed 2,000-document pass restarted from the
+  // first id on every tick, so a backlog larger than the cap was re-probed at
+  // the head forever and the tail never was. The last reached id is persisted
+  // and the next run continues AFTER it; a completed pass clears it (bounded
+  // wrap-around), so every stuck row is eventually probed.
+  const RECONCILE_CURSOR_COLLECTION = "scheduler_locks";
+  const RECONCILE_CURSOR_DOC = "payout-reconcile-cursor";
+  const cursorRef = firestore.collection(RECONCILE_CURSOR_COLLECTION).doc(RECONCILE_CURSOR_DOC);
+  let persistedCursorId = "";
+  try {
+    const cursorSnap = await cursorRef.get();
+    const raw = cursorSnap?.exists ? cursorSnap.data()?.lastPayoutDocId : null;
+    persistedCursorId = typeof raw === "string" ? raw : "";
+  } catch {
+    // Unreadable cursor: start from the head (still bounded this run).
+    persistedCursorId = "";
+  }
   const docs: any[] = [];
-  let reconcileCursor: any = null;
+  let reconcileCursor: any = persistedCursorId ? persistedCursorId : null;
+  let lastReachedId = persistedCursorId;
+  let truncated = false;
   while (docs.length < RECONCILE_MAX_TOTAL) {
     let pageQuery: any = firestore
       .collection(SETTLEMENT_PAYMENTS)
@@ -3237,10 +3271,30 @@ export async function reconcileUncertainPayouts(params: {
     const pageSnap = await pageQuery.get();
     const pageDocs: any[] = Array.isArray(pageSnap?.docs) ? pageSnap.docs : [];
     docs.push(...pageDocs);
-    if (pageDocs.length < RECONCILE_PAGE_SIZE) break;
     const lastDoc = pageDocs[pageDocs.length - 1];
-    if (!lastDoc || typeof pageQuery?.startAfter !== "function") break;
+    if (lastDoc) lastReachedId = String(lastDoc.id ?? lastReachedId);
+    // A short page is the END of the range: the next run wraps to the head.
+    if (pageDocs.length < RECONCILE_PAGE_SIZE) break;
+    if (!lastDoc || typeof pageQuery?.startAfter !== "function") {
+      truncated = true;
+      break;
+    }
     reconcileCursor = lastDoc;
+    if (docs.length >= RECONCILE_MAX_TOTAL) {
+      // The cap stopped the walk BEFORE the end of the range.
+      truncated = true;
+      break;
+    }
+  }
+  // Persist AFTER the walk: continue from the last reached id on truncation,
+  // otherwise clear so the next run restarts from the head.
+  try {
+    await cursorRef.set(
+      { lastPayoutDocId: truncated ? lastReachedId : "", updatedAt: FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+  } catch (err: any) {
+    console.warn("[Payouts] reconcile cursor write failed:", err?.message || err);
   }
   const candidates = docs
     .map((d) => (typeof d.data === "function" ? d.data() : null) as PayoutRecord | null)
@@ -3265,7 +3319,7 @@ export async function reconcileUncertainPayouts(params: {
     }
   }
 
-  return { scanned: candidates.length, resolved, stillPending, failed };
+  return { scanned: candidates.length, resolved, stillPending, failed, truncated };
 }
 
 export interface GetPayoutStatusInput {
@@ -3470,12 +3524,18 @@ export async function runScheduledPayoutsWorker(
     // Probe recovery, then return the disabled result.
     try {
       assertPayoutsConfigured();
-      await reconcileUncertainPayouts({
+      const disabledReconcile = await reconcileUncertainPayouts({
         transport: input.transport,
         db: input.db ?? defaultDb,
         now:
           typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now(),
       });
+      if (disabledReconcile.truncated) {
+        // The tail resumes on the next run via the persisted cursor; say so.
+        console.warn(
+          `[Payouts] recovery probe truncated at ${disabledReconcile.scanned} row(s) - the rest resumes next run`
+        );
+      }
     } catch (err: any) {
       console.warn("[Payouts] recovery probe skipped:", err?.message || err);
     }
@@ -3501,11 +3561,17 @@ export async function runScheduledPayoutsWorker(
   }
 
   // Reconcile any uncertain/in-flight payouts before starting new payouts.
-  await reconcileUncertainPayouts({
+  const reconcileResult = await reconcileUncertainPayouts({
     transport: input.transport,
     db: firestore,
     now,
   });
+  if (reconcileResult.truncated) {
+    // Bounded pass: the tail resumes on the next run (persisted cursor).
+    console.warn(
+      `[Payouts] reconciliation truncated at ${reconcileResult.scanned} row(s) - the rest resumes next run`
+    );
+  }
 
   const wantedBranches =
     input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;

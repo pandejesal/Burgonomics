@@ -752,7 +752,13 @@ describe("RazorpayX franchise payouts", () => {
       return { statusCode: 404, bodyText: "{}" };
     });
     const recSummary = await reconcileUncertainPayouts({ transport: byIdTransport });
-    expect(recSummary).toEqual({ scanned: 1, resolved: 1, stillPending: 0, failed: [] });
+    expect(recSummary).toEqual({
+      scanned: 1,
+      resolved: 1,
+      stillPending: 0,
+      failed: [],
+      truncated: false,
+    });
     expect(byIdCalls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /v1/payouts/pout_direct_99"]);
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/payout_by_id_1`].status).toBe("processed");
   });
@@ -2665,4 +2671,56 @@ describe("RazorpayX franchise payouts", () => {
     const initiated = await initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport });
     expect(initiated.payout.status).toBe("processing");
   });
+});
+
+it("resumes reconciliation after the persisted cursor instead of re-probing the head", async () => {
+  // The fixed 2,000-document pass restarted at the first id every tick, so a
+  // larger backlog was re-probed at the head forever and its tail never probed.
+  // The walk now persists the last reached id and the next run continues after
+  // it; a run that reaches the end clears the cursor (bounded wrap-around).
+  enablePayoutsConfig();
+  // Isolate from records an earlier case seeded (they share `savedDocs`).
+  for (const key of Object.keys(savedDocs)) {
+    if (key.startsWith(`${SETTLEMENT_PAYMENTS}/`) || key.startsWith("scheduler_locks/")) {
+      delete savedDocs[key];
+    }
+  }
+  for (let i = 1; i <= 6; i += 1) {
+    const id = `payout_cursor_${String(i).padStart(2, "0")}`;
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${id}`] = {
+      id,
+      recordType: "payout",
+      statementId: `stmt_cursor_${i}`,
+      branchId: BRANCH,
+      monthKey: NOV.key,
+      statementVersion: 1,
+      amountPaise: 1000,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      idempotencyKey: `pyx_cursor_${i}`,
+      attemptNumber: 1,
+      status: "uncertain",
+      razorpayPayoutId: `pout_cursor_${i}`,
+      beneficiary: {},
+      activePayoutId: id,
+    };
+  }
+  const { transport } = createFakeTransport(async () => ({
+    statusCode: 404,
+    bodyText: "{}",
+  }));
+
+  const first = await reconcileUncertainPayouts({ transport, maxTotal: 3, pageSize: 3 });
+  expect(first.truncated).toBe(true);
+  expect(first.scanned).toBe(3);
+  expect(savedDocs[`scheduler_locks/payout-reconcile-cursor`].lastPayoutDocId).toBe(
+    "payout_cursor_03",
+  );
+
+  const second = await reconcileUncertainPayouts({ transport, maxTotal: 10, pageSize: 10 });
+  expect(second.truncated).toBe(false);
+  // Only the TAIL is probed: the head is not re-read.
+  expect(second.scanned).toBe(3);
+  expect(savedDocs[`scheduler_locks/payout-reconcile-cursor`].lastPayoutDocId).toBe("");
 });
