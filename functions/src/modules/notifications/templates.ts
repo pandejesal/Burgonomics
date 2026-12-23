@@ -50,8 +50,8 @@ export function buildParityExtras(
   title: string,
   body: string,
   opts: ParityOptions = {}
-): Pick<Message, "apns" | "webpush"> {
-  const extras: Pick<Message, "apns" | "webpush"> = {
+): Pick<Message, "apns"> & { webpush?: Message["webpush"] } {
+  const extras: Pick<Message, "apns"> & { webpush?: Message["webpush"] } = {
     apns: {
       ...(opts.apnsPriority10 ? { headers: { "apns-priority": "10" as const } } : {}),
       payload: {
@@ -62,16 +62,23 @@ export function buildParityExtras(
         },
       },
     },
-    webpush: {
-      headers: { Urgency: "high" },
-      notification: {
-        title,
-        body,
-        icon: "/brand/burgonomics-logo.png",
-        badge: "/brand/badge-icon.png",
-        ...(opts.webActions ? { actions: opts.webActions } : {}),
-      },
-    },
+    // A SILENT data push (empty title AND body, e.g. badge_clear) must not
+    // ship a webpush.notification object: browsers RENDER it, showing a blank
+    // notification for a payload meant to be invisible.
+    ...(title || body
+      ? {
+          webpush: {
+            headers: { Urgency: "high" },
+            notification: {
+              title,
+              body,
+              icon: "/brand/burgonomics-logo.png",
+              badge: "/brand/badge-icon.png",
+              ...(opts.webActions ? { actions: opts.webActions } : {}),
+            },
+          },
+        }
+      : {}),
   };
   return extras;
 }

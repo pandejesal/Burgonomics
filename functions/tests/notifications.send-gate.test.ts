@@ -305,4 +305,26 @@ describe("send gate: system badge clear", () => {
     ).rejects.toThrow(/badge 0/i);
     expect(h.sendEachForMulticast).not.toHaveBeenCalled();
   });
+
+  it("refuses an APNs badge that would increment, even with data.badge 0", async () => {
+    h.owners.set("unit_token", { userId: "unit_user" });
+    await expect(
+      sendMulticastFcm(
+        ["unit_token"],
+        {
+          data: { type: "badge_clear", badge: "0" },
+          apns: { payload: { aps: { badge: 5 } } } as any,
+        },
+        "unit_user",
+        { purpose: "system" }
+      )
+    ).rejects.toThrow(/badge 0/i);
+    expect(h.sendEachForMulticast).not.toHaveBeenCalled();
+  });
+
+  it("a silent push carries no webpush.notification (browsers would render a blank one)", async () => {
+    const extras = buildParityExtras("", "", { badge: 0 });
+    expect(extras.webpush).toBeUndefined();
+    expect(extras.apns?.payload?.aps?.badge).toBe(0);
+  });
 });

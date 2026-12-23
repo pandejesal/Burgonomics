@@ -4095,8 +4095,13 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
           },
           { merge: true },
         );
-      } catch {
-        /* best effort: the subscription itself already landed */
+      } catch (err: any) {
+        // The subscription itself landed, so a 500 would be wrong - but a
+        // SILENT loss leaves the topic un-releasable on demotion. Surface it.
+        console.warn(
+          `[Notifications] topic ledger write failed for a token (${String(token).slice(0, 12)}...):`,
+          err?.message || err
+        );
       }
     }
     res.status(200).json({ success: failures === 0, subscribed, failures });

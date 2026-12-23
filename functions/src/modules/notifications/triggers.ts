@@ -653,6 +653,21 @@ export async function handleOrderStatusChanged(
     }
   }
 
+  // A2 #1 (preprod audit cycle 11): the CAPTURE is the admission event for an
+  // online order. Before it, the document is a pre-payment draft and nobody was
+  // told about it (the creation trigger is gated on the same predicate); the
+  // moment the server marker lands, the kitchen is chimed and the customer gets
+  // the admission confirmation - exactly once, through the same claim receipt.
+  // Evaluated BEFORE the status-delta return: a capture that does not change
+  // the status CODE (near-terminal or correction-only) still admits the order.
+  // The generic status push below is skipped for this ONE transition so a
+  // captured order is not confirmed twice.
+  const admitsNow = !kitchenAdmitted(before) && kitchenAdmitted(after);
+  if (admitsNow) {
+    await announceAdmittedOrder(orderId, after, "capture");
+    return;
+  }
+
   // Strict state-delta check: notifications only fire on a real transition.
   if (beforeStatusCode === afterStatusCode) {
     return;
@@ -664,20 +679,25 @@ export async function handleOrderStatusChanged(
 
   const customerId = after.customerId || after.userId || after.customer?.id;
 
-  // A2 #1 (preprod audit cycle 11): the CAPTURE is the admission event for an
-  // online order. Before it, the document is a pre-payment draft and nobody was
-  // told about it (the creation trigger is gated on the same predicate); the
-  // moment the server marker lands, the kitchen is chimed and the customer gets
-  // the admission confirmation — exactly once, through the same claim receipt.
-  // The generic status push below is skipped for this ONE transition so a
-  // captured order is not confirmed twice.
-  const admitsNow = !kitchenAdmitted(before) && kitchenAdmitted(after);
-  if (admitsNow) {
-    await announceAdmittedOrder(orderId, after, "capture");
-    return;
+  // Exactly-once receipt for the GENERIC status push: Firestore delivers
+  // events at-least-once, so a redelivered transition used to send the same
+  // push again AND write a second inbox row (double unread). The marker is
+  // read from the FRESH document (a redelivered event carries the old image).
+  const notifiedKey = `${beforeStatusCode}->${afterStatusCode}`;
+  let alreadyNotified = false;
+  if (typeof db.collection === "function") {
+    try {
+      const fresh = await db.collection("orders").doc(orderId).get();
+      alreadyNotified =
+        fresh.exists &&
+        (fresh.data() as Record<string, any> | undefined)?.customerStatusNotifiedKey ===
+          notifiedKey;
+    } catch {
+      // Fail open: a unreadable marker must not withhold a real update.
+    }
   }
 
-  if (isNotifiableCustomer(customerId)) {
+  if (isNotifiableCustomer(customerId) && !alreadyNotified) {
 
     try {
       // Fetch customer FCM tokens if Firestore db is available
@@ -730,6 +750,19 @@ export async function handleOrderStatusChanged(
           customerId,
           { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
         );
+        // Receipt AFTER a successful send (a failure leaves it unset so the
+        // delivery retry can still notify once).
+        await db
+          .collection("orders")
+          .doc(orderId)
+          .set(
+            {
+              customerStatusNotifiedKey: notifiedKey,
+              customerStatusNotifiedAtMs: Date.now(),
+            },
+            { merge: true }
+          )
+          .catch(() => undefined);
       }
     } catch (err: any) {
       // Never interpolate raw customerId into log text (PII boundary).

@@ -432,7 +432,7 @@ export async function sendMulticastFcm(
   });
 
   if (approved.kind === "system") {
-    assertSystemBadgeZero(payloadData);
+    assertSystemBadgeZero(payloadData, payload as any);
   }
 
   const dedupedTokens = [...new Set(tokens.filter((t) => typeof t === "string" && t))];

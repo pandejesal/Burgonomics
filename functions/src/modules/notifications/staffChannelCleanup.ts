@@ -114,10 +114,16 @@ export async function releaseStaffNotificationChannels(params: {
         : null;
 
     const processDoc = async (doc: any): Promise<void> => {
+      const data = typeof doc?.data === "function" ? doc.data() : doc?.data;
+      // The ledger's `token` FIELD is authoritative (broadcast.ts treats it
+      // that way too). Preferring the document id unsubscribed a phantom
+      // token on legacy rows whose id differs from the real FCM token.
       const token =
-        typeof doc?.id === "string" && doc.id
-          ? doc.id
-          : String((typeof doc?.data === "function" ? doc.data() : doc?.data)?.token ?? "");
+        typeof data?.token === "string" && data.token.trim()
+          ? data.token.trim()
+          : typeof doc?.id === "string"
+            ? doc.id
+            : "";
       if (!token) return;
       result.attemptedTokens += 1;
       // Server-tracked topic membership is the authoritative superset: a

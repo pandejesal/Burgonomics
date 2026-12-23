@@ -397,16 +397,31 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
 
 /**
  * Shared badge-0 assertion for the system purpose. A badge clear must never
- * increment: reject anything that is not exactly zero before FCM.
+ * increment: reject anything that is not exactly zero before FCM - including an
+ * APNs badge carried OUTSIDE `data.badge` (which used to pass the guard and
+ * still advance the device badge).
  */
-export function assertSystemBadgeZero(data: Record<string, unknown> | undefined): void {
+export function assertSystemBadgeZero(
+  data: Record<string, unknown> | undefined,
+  message?: { apns?: { payload?: { aps?: { badge?: unknown } } } } | null
+): void {
   const raw = data?.badge;
   const numeric = typeof raw === "number" ? raw : Number(raw);
+  const apnsBadge = message?.apns?.payload?.aps?.badge;
   if (!Number.isFinite(numeric) || numeric !== 0) {
     throw new SendGateError(
       "system_badge_nonzero",
       "notification send blocked: system purpose may only carry badge 0"
     );
+  }
+  if (apnsBadge !== undefined) {
+    const apnsNumeric = typeof apnsBadge === "number" ? apnsBadge : Number(apnsBadge);
+    if (!Number.isFinite(apnsNumeric) || apnsNumeric !== 0) {
+      throw new SendGateError(
+        "system_badge_nonzero",
+        "notification send blocked: system purpose may only carry badge 0 (APNs badge)"
+      );
+    }
   }
 }
 
