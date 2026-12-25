@@ -2193,10 +2193,26 @@ function isIgnoredArchive(rel) {
   return IGNORED_ARCHIVE_DIRS.some((dir) => rel.startsWith(dir));
 }
 
+/**
+ * The shipped-doc guards must see the repository's own file set, not whatever
+ * scratch notes happen to sit in a developer's working tree: an untracked
+ * `notes.md` at the root used to fail `npm test` on a machine-local file that
+ * no other operator has. `git ls-files` also excludes ignored and nested
+ * submodule content, which is exactly the shipped set. A non-git checkout keeps
+ * the previous directory-walk behaviour.
+ */
+function trackedMarkdown(root) {
+  const res = spawnSync("git", ["ls-files", "-z", "--", "*.md"], { cwd: root, encoding: "utf8" });
+  if (res.status !== 0 || typeof res.stdout !== "string") return null;
+  return new Set(res.stdout.split("\0").filter(Boolean).map((rel) => rel.replace(/\\/g, "/")));
+}
+
 function shippedMarkdown(root) {
+  const tracked = trackedMarkdown(root);
   const files = new Set();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      if (tracked && !tracked.has(entry.name)) continue;
       files.add(entry.name);
     }
   }
@@ -2205,6 +2221,7 @@ function shippedMarkdown(root) {
     for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
       const rel = path.posix.join(dir, entry.name);
       if (isIgnoredArchive(rel)) continue;
+      if (tracked && !entry.isDirectory() && !tracked.has(rel)) continue;
       if (entry.isDirectory()) walk(rel);
       else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) files.add(rel);
     }

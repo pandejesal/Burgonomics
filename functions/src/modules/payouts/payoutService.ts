@@ -72,6 +72,15 @@ export const NON_TERMINAL_PAYOUT_STATUSES = new Set<PayoutRecordStatus>([
 ]);
 
 /**
+ * Bound for the payout guard's refund/correction history scans. They run INSIDE
+ * the payout transaction, so an unbounded read over a long-lived branch risks
+ * the transaction read limit and aborts every payout. Overflow fails CLOSED
+ * (PAYOUT_AUDIT_SCAN_OVERFLOW) rather than silently checking part of the
+ * history.
+ */
+export const PAYOUT_AUDIT_SCAN_LIMIT = 500;
+
+/**
  * How long a claim may sit without a gateway payout id before the probe marks
  * it for MANUAL recovery. The by-reference listing is the only proof available
  * here, and a missed listing would let a retry mint a new gateway identity and
@@ -530,10 +539,24 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
     params.tx ? params.tx.get(ref) : ref.get();
 
   // 1. Check `refunds` rows for this branch.
+  //    BOUNDED: this runs inside the payout transaction, where an unbounded
+  //    read over a branch's full refund history risks the transaction read
+  //    limit and aborts every payout. An over-limit scan fails CLOSED instead
+  //    of silently checking only part of the history.
   const refundsSnap = await read(
-    firestore.collection(REFUNDS_COLLECTION).where("branchId", "==", branchId)
+    firestore
+      .collection(REFUNDS_COLLECTION)
+      .where("branchId", "==", branchId)
+      .limit(PAYOUT_AUDIT_SCAN_LIMIT + 1)
   );
   const refundDocs: any[] = Array.isArray(refundsSnap?.docs) ? refundsSnap.docs : [];
+  if (refundDocs.length > PAYOUT_AUDIT_SCAN_LIMIT) {
+    throw new PayoutError(
+      "PAYOUT_AUDIT_SCAN_OVERFLOW",
+      `Cannot pay out ${branchId} for ${monthKey}: refund audit scan exceeded ${PAYOUT_AUDIT_SCAN_LIMIT} rows — reconcile older refunds first`,
+      409
+    );
+  }
   for (const doc of refundDocs) {
     const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
     const status = String(data.status || "").trim().toUpperCase();
@@ -694,9 +717,19 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
     }
   }
   const corrQuerySnap = await read(
-    firestore.collection(SETTLEMENT_CORRECTIONS).where("branchId", "==", branchId)
+    firestore
+      .collection(SETTLEMENT_CORRECTIONS)
+      .where("branchId", "==", branchId)
+      .limit(PAYOUT_AUDIT_SCAN_LIMIT + 1)
   );
   const corrDocs: any[] = Array.isArray(corrQuerySnap?.docs) ? corrQuerySnap.docs : [];
+  if (corrDocs.length > PAYOUT_AUDIT_SCAN_LIMIT) {
+    throw new PayoutError(
+      "PAYOUT_AUDIT_SCAN_OVERFLOW",
+      `Cannot pay out ${branchId} for ${monthKey}: settlement-correction audit scan exceeded ${PAYOUT_AUDIT_SCAN_LIMIT} rows — reconcile older corrections first`,
+      409
+    );
+  }
   for (const doc of corrDocs) {
     const corrData = (typeof doc.data === "function" ? doc.data() : {}) || {};
     if (corrData.monthKey !== monthKey) continue;

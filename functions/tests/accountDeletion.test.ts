@@ -48,7 +48,7 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { deleteUserAccount, isRecentAuthentication } from "../src/modules/auth/accountDeletion";
+import { deleteUserAccount, isLiveOrderForErasure, isRecentAuthentication } from "../src/modules/auth/accountDeletion";
 
 describe("deleteUserAccount", () => {
   beforeEach(() => {
@@ -98,6 +98,20 @@ describe("deleteUserAccount", () => {
       code: "REAUTH_REQUIRED",
     });
     expect(deleted).toEqual([]);
+  });
+});
+
+describe("isLiveOrderForErasure", () => {
+  it("defers the PII scrub while the order still needs the customer", () => {
+    for (const status of ["PLACED", "pending", "confirmed", "preparing", "ready_for_pickup", "out_for_delivery", { code: "dispatched" }]) {
+      expect(isLiveOrderForErasure({ status })).toBe(true);
+    }
+  });
+
+  it("scrubs a closed order and a legacy document with no status", () => {
+    for (const status of ["DELIVERED", "completed", "CANCELLED", "refunded", "FAILED", "", undefined]) {
+      expect(isLiveOrderForErasure(status ? { status } : {})).toBe(false);
+    }
   });
 });
 

@@ -2145,7 +2145,39 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       createdAtMs: nowMs,
       expiresAtMs: nowMs + INTENT_TTL_MS,
     };
-    if (couponCode) return reusedIntentResponse(await checkReturn(intentDoc,intentDoc));
+    if (couponCode) {
+      // The coupon lane persists the intent INSIDE the slot transaction (that
+      // is what keeps the reserved discount and the gateway order bound), but
+      // this call just minted a FRESH gateway order: reporting `reused: true`
+      // made a first attempt look like a retry. A persistence/transaction
+      // failure here is an AMBIGUOUS mint (the gateway order exists, our
+      // binding may not), so it goes through the same reconciliation path as
+      // the non-coupon lane instead of surfacing a raw 500.
+      try {
+        const validated = await checkReturn(intentDoc, intentDoc);
+        return { ...reusedIntentResponse(validated), reused: false as const };
+      } catch (err: any) {
+        if (
+          isCouponRefusal(err) ||
+          err?.code === "PAYMENT_INTENT_EXPIRED" ||
+          err?.code === "PAYMENT_INTENT_NOT_PERSISTED"
+        ) {
+          throw err;
+        }
+        // A thrown coupon refusal is a real refusal; anything else here is a
+        // persistence outcome we cannot prove, so park it for reconciliation.
+        const resolution = await refuseAmbiguousMint({
+          intentRef,
+          razorpayOrderId,
+          orderId: params.orderId,
+          reason: "coupon_intent_persist_failed",
+          error: err,
+        });
+        if (resolution.bound) {
+          return { ...reusedIntentResponse(resolution.intent), reused: false as const };
+        }
+      }
+    }
     // No coin reservation is created: redemption is refused before this point
     // (D31-D33), so a payable intent never holds coins and never needs funding
     // reconciliation. That removes an entire class of stuck-lock states.

@@ -586,6 +586,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
   // which answers 2xx for a bounded late delivery and parks anything absurdly
   // old instead of the old permanent 401 — C11 finding 3).
   const auditDocRef = db.collection("payment_audits").doc(safeEventDocId("aud_evt_", eventId));
+  // Events we deliberately observe but do not action. Recording them on the
+  // audit claim keeps an unhandled-but-known event visible instead of
+  // completing its dedup key with no trace.
+  let observedWithoutAction: string | null = null;
   // Complete the idempotency claim for branches that return early with a 200
   // (refund.failed, captured_unfulfillable). Without this the redelivery re-acquires the claim and
   // re-runs the release/announce side effects. Best-effort: a failed write
@@ -2246,6 +2250,26 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           }
         }
       }
+    } else if (event === "payment.authorized") {
+      // Delayed capture: the money is only HELD, not captured. Our checkout
+      // relies on auto-capture (`payment.captured` / `order.paid`), so this is
+      // never actioned here — but it must not vanish: record it on the audit
+      // claim so ops can see an authorization that never captured.
+      observedWithoutAction = "payment_authorized_not_captured";
+    } else if (event === "refund.created") {
+      // Dashboard-initiated refunds surface as `refund.created` before
+      // `refund.processed`. We reconcile money on `processed`; a `created`
+      // event we cannot tie to an order needs a human look, so park it as an
+      // unmatched record instead of silently completing the dedup key.
+      const refundEntity = payload.payload?.refund?.entity;
+      const refundId = typeof refundEntity?.id === "string" ? refundEntity.id : "";
+      const paymentId = typeof refundEntity?.payment_id === "string" ? refundEntity.payment_id : "";
+      observedWithoutAction = "refund_created_awaiting_processed";
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "medium",
+        message: `Razorpay refund.created observed (refund ${refundId}, payment ${paymentId}) — awaiting refund.processed`,
+      }).catch(() => undefined);
     } else if (event === "transfer.processed" || event === "transfer.failed" || event === "transfer.reversed") {
       const transferEntity = payload.payload?.transfer?.entity;
       const linkedAccount = transferEntity?.recipient;
@@ -2268,8 +2292,12 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         if (event === "transfer.failed") {
           await captureErrorSnapshot({
             source: "payments",
+            // Razorpay Route is retired for this account, but a transfer event
+            // still moves money: keep the high-severity alert (the repo guard
+            // requires it) and name the retirement so triage does not chase a
+            // live settlement fault.
             severity: "high",
-            message: `Razorpay Route transfer failed: ${transferEntity.id}`,
+            message: `Razorpay Route transfer failed: ${transferEntity.id} (Route is retired; legacy event)`,
           });
         }
       }
@@ -3102,6 +3130,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       {
         eventId,
         event,
+        ...(observedWithoutAction ? { handling: observedWithoutAction } : {}),
         payloadSummary: {
           ...(typeof auditedPaymentId === "string" && auditedPaymentId
             ? { paymentId: auditedPaymentId }

@@ -19,7 +19,7 @@
  */
 import { config } from "../../config/env";
 import { borzoAdapter } from "./providers/borzo.adapter";
-import { shadowfaxAdapter } from "./providers/shadowfax.adapter";
+import { isUsableShadowfaxBaseUrl, shadowfaxAdapter } from "./providers/shadowfax.adapter";
 import { porterAdapter } from "./providers/porter.adapter";
 
 /** Documented vendor hosts (env.ts comments + the Borzo Business API 1.8 doc). */
@@ -158,6 +158,17 @@ export function dispatchReadinessReport(): DispatchReadinessReport {
   ) {
     violations.push(
       "shadowfax: credentials present but the native contract is NOT verified (SHADOWFAX_CONTRACT_VERIFIED) — keys alone must not enable live traffic"
+    );
+  }
+  // The adapter refuses a misconfigured base BEFORE the wire; readiness must
+  // report the same condition instead of leaving it to quote/book time.
+  if (
+    shadowfax.enabled &&
+    shadowfax.keyPresent &&
+    !isUsableShadowfaxBaseUrl(config.shadowfax.baseUrl)
+  ) {
+    violations.push(
+      "shadowfax: SHADOWFAX_BASE_URL is not a usable absolute https:// host — quote/book/cancel would refuse with DISPATCH_PROVIDER_MISCONFIGURED"
     );
   }
   const porter = byId("porter");

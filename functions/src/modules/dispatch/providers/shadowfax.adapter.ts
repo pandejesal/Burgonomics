@@ -223,28 +223,38 @@ function redactedBaseSlice(raw: string): string {
  */
 function assertShadowfaxBaseUrl(operation: string): string {
   const raw = (config.shadowfax.baseUrl || "").trim();
+  if (!isUsableShadowfaxBaseUrl(raw)) {
+    shadowfaxBaseMisconfigured(operation, raw);
+  }
+  return new URL(raw).origin;
+}
+
+/**
+ * Shared predicate for the adapter guard and the readiness report: one truth
+ * for "is this base usable", so a typo cannot pass readiness and only fail at
+ * quote/book time.
+ */
+export function isUsableShadowfaxBaseUrl(rawValue: unknown): boolean {
+  const raw = typeof rawValue === "string" ? rawValue.trim() : "";
   let parsed: URL | null = null;
   try {
     parsed = new URL(raw);
   } catch {
     parsed = null;
   }
-  if (
-    !parsed ||
-    parsed.protocol !== "https:" ||
-    !parsed.hostname ||
-    parsed.username ||
-    parsed.password ||
+  return !!(
+    parsed &&
+    parsed.protocol === "https:" &&
+    parsed.hostname &&
+    !parsed.username &&
+    !parsed.password &&
     // `https://host?` parses with an EMPTY search (and `#` an empty hash), so
     // the parsed-truthiness checks alone miss the bare markers — test the raw.
-    parsed.search ||
-    parsed.hash ||
-    /[\?#]/.test(raw) ||
-    parsed.pathname.replace(/\/+$/, "") !== ""
-  ) {
-    shadowfaxBaseMisconfigured(operation, raw);
-  }
-  return parsed.origin;
+    !parsed.search &&
+    !parsed.hash &&
+    !/[\?#]/.test(raw) &&
+    parsed.pathname.replace(/\/+$/, "") === ""
+  );
 }
 
 /** Cancel a remote booking before releasing its local binding. */
@@ -657,7 +667,8 @@ export const shadowfaxAdapter: ProviderAdapter = {
       ? items.slice(0, 50).map((it: any, i: number) => ({
           id: String(it.id || it.productId || `item_${i + 1}`),
           name: String(it.name || "Food item").slice(0, 200),
-          price: pickFiniteNumber(it.price) ?? 0,
+          price:
+            pickFiniteNumber(it.price, it.unitPrice, it.basePrice, it.unit_price, it.base_price) ?? 0,
           quantity: Math.max(1, Math.trunc(pickFiniteNumber(it.quantity) ?? 1)),
         }))
       : [{ id: "order", name: "Food order", price: orderValueInr(ctx), quantity: 1 }];

@@ -3,6 +3,7 @@ import { db } from "../../core/firebase";
 import { normalizePhone } from "../../core/dropContact";
 import { writeAuditLog } from "../audit/auditLog";
 import { deleteEvidenceForUser } from "./evidenceStorage";
+import { isLiveOrderForErasure } from "./accountDeletion";
 
 /**
  * SEC-11 (A3 finding 3, owner decision 2026-11-25 #2): deleting an account
@@ -1400,14 +1401,36 @@ export async function anonymiseDeletedUserPii(
   }
 
   // ---- orders (also `customerLines`, the address copies and the receipt) ----
+  // A LATE order still needs the customer's name, phone and address: the KOT
+  // retry, the 3PL drop contact and the rider handover all read them. Scrubbing
+  // a live order strands fulfilment, so those rows are deferred and the scope
+  // stays INCOMPLETE — the resweep worker erases them once the order closes.
+  let ordersDeferred = 0;
+  const deferredOrderRefs = new Set<string>();
   const orderQueries = [
     () => db.collection("orders").where("customerId", "==", uid),
     () => db.collection("orders").where("userId", "==", uid),
   ];
   for (const build of orderQueries) {
     await scan("orders", build, async (doc) => {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      if (isLiveOrderForErasure(data)) {
+        const key = (doc as any)?.ref?.path || (doc as any)?.id || "unknown";
+        if (!deferredOrderRefs.has(key)) {
+          deferredOrderRefs.add(key);
+          ordersDeferred += 1;
+        }
+        return;
+      }
       await applyFreshTransactional(doc, (fresh) => orderAnonymisationPatch(fresh, uid), "orders");
     });
+  }
+  if (ordersDeferred > 0) {
+    markScopeIncomplete(
+      counts,
+      "orders",
+      `${ordersDeferred} order(s) still in fulfilment; PII kept until the order closes`
+    );
   }
 
   // ---- delivery fee quotes (the customer's own home pin) ----

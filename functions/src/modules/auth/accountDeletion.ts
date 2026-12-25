@@ -1,4 +1,55 @@
 import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
+
+/**
+ * Order codes that still need the account for fulfilment: pre-kitchen, on the
+ * grill, plated and with a rider. Only these defer the PII scrub.
+ *
+ * Anything else (the fulfilled family, cancelled/refunded/failed, and a legacy
+ * document with no status at all) is erased as before — the previous behaviour
+ * must not regress for orders that are never going to be cooked.
+ */
+const LIVE_ORDER_CODES: ReadonlySet<string> = new Set([
+  "PLACED",
+  "ORDER_PLACED",
+  "PENDING",
+  "NEW",
+  "CONFIRMED",
+  "ACCEPTED",
+  "PREPARING",
+  "IN_PROGRESS",
+  "READY",
+  "READY_FOR_PICKUP",
+  "READY_TO_SERVE",
+  "OUT_FOR_DELIVERY",
+  "DISPATCHED",
+  "IN_TRANSIT",
+]);
+
+/** One bound for the live-order probe; a history longer than this still has
+ *  every recent order in range, and PII deferral (see accountAnonymisation)
+ *  keeps a missed live order safe either way. */
+export const ACCOUNT_DELETION_LIVE_ORDER_SCAN = 50;
+
+/** True while the order still needs the customer's name/phone/address. */
+export function isLiveOrderForErasure(order: any): boolean {
+  const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
+  const code = String(raw || "").toUpperCase();
+  return LIVE_ORDER_CODES.has(code);
+}
+
+/** Bounded probe for an order that still needs the account (either customer
+ *  mirror field). A probe failure is logged and treated as "no live order":
+ *  erasure must not become unavailable because a read failed, and the order
+ *  PII scrub is deferred separately. */
+async function hasLiveOrders(uid: string): Promise<boolean> {
+  const db = getFirestore();
+  for (const field of ["customerId", "userId"]) {
+    const snap = await db.collection("orders").where(field, "==", uid).limit(ACCOUNT_DELETION_LIVE_ORDER_SCAN).get();
+    if (snap.docs.some((doc: any) => isLiveOrderForErasure(doc.data()))) return true;
+  }
+  return false;
+}
 
 /**
  * User-initiated account deletion (Loop 50/120 — DPDP right to erasure).
@@ -51,6 +102,21 @@ export async function deleteUserAccount(
     stale.statusCode = 401;
     stale.code = "REAUTH_REQUIRED";
     throw stale;
+  }
+  try {
+    const live = await hasLiveOrders(uid);
+    if (live) {
+      const active: any = new Error(
+        "You have an order in progress. Finish or cancel it, then delete your account."
+      );
+      active.statusCode = 409;
+      active.code = "ACTIVE_ORDERS_EXIST";
+      throw active;
+    }
+  } catch (err: any) {
+    // The 409 is a refusal, not a probe failure: rethrow it untouched.
+    if (err?.code === "ACTIVE_ORDERS_EXIST") throw err;
+    console.warn("[AccountDeletion] live-order probe failed; continuing with a deferred PII scrub:", err?.message || err);
   }
   try {
     await getAuth().deleteUser(uid);
