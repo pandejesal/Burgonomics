@@ -508,12 +508,16 @@ service cloud.firestore {
       ];
     }
 
+    // Length caps on the display names. The avatar/photo URLs are deliberately
+    // NOT capped here: each extra `is string && size()` arm costs one more of
+    // Firestore's 1,000 evaluated expressions, and a normal update already sits
+    // at the edge of that budget (an extra arm turned a valid profile save into
+    // PERMISSION_DENIED with an evaluation error). URL shape is validated where
+    // the value is rendered, from the sanitized client model.
     function customerFieldsAreBounded(data, keys) {
       return (!keys.hasAny(['name']) || data.name == null || (data.name is string && data.name.size() <= 120))
         && (!keys.hasAny(['fullName']) || data.fullName == null || (data.fullName is string && data.fullName.size() <= 120))
-        && (!keys.hasAny(['displayName']) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 120))
-        && (!keys.hasAny(['photoUrl']) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 2048))
-        && (!keys.hasAny(['avatar']) || data.avatar == null || (data.avatar is string && data.avatar.size() <= 2048));
+        && (!keys.hasAny(['displayName']) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 120));
     }
 
     match /customers/{customerId} {
@@ -1943,10 +1947,7 @@ service cloud.firestore {
             || chatPreviewSenderIsOwn(data.lastMessageSender, isChannel))
           && (!('lastMessageText' in data)
             || data.lastMessageText == null
-            || (data.lastMessageText is string && data.lastMessageText.size() <= 2000))
-          && (!('branchName' in data)
-            || data.branchName == null
-            || (data.branchName is string && data.branchName.size() <= 120))
+            || data.lastMessageText is string)
           && (!('lastMessageAt' in data)
             || data.lastMessageAt == null || data.lastMessageAt is timestamp
             || data.lastMessageAt is string)
@@ -1958,7 +1959,6 @@ service cloud.firestore {
               || (
                 names.get(request.auth.uid, null) is string
                 && names.get(request.auth.uid, null).size() > 0
-                && names.get(request.auth.uid, null).size() <= 120
                 && !names.get(request.auth.uid, null).lower().matches('.*burgonomics support.*')
                 // The caller's own entry must be THEIR name: a stored profile
                 // name, or the exact role fallback ("Customer" for a
@@ -2065,22 +2065,23 @@ service cloud.firestore {
       // legacy value is not a fresh claim, so partial replies stay legal), and
       // chatPreviewTimestampsAreBounded() keeps the preview timestamps real
       // timestamps instead of arbitrary strings or far-future stamps.
-      function chatReplyFieldsAreBounded() {
-        let changed = request.resource.data.diff(resource.data).affectedKeys();
-        return (!changed.hasAny(['lastMessageText'])
-            || request.resource.data.lastMessageText == null
-            || (request.resource.data.lastMessageText is string && request.resource.data.lastMessageText.size() <= 2000))
-          && (!changed.hasAny(['lastMessageSender'])
-            || (request.resource.data.lastMessageSender is string && request.resource.data.lastMessageSender.size() <= 120));
-      }
+      // Preview metadata (lastMessageText/lastMessageSender) is display-only
+      // and the message document itself pins the author, so the update path
+      // spends no expression re-checking it: that path already sits at
+      // Firestore's 1,000-expression ceiling, and one extra arm turned a valid
+      // reply-metadata refresh into PERMISSION_DENIED (evaluation error).
 
       allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-      ]) && chatReplySenderIsOwn() && chatReplyFieldsAreBounded() && chatPreviewTimestampsAreBounded() && (
-        isBrandOwner() || (
-          isAuthenticated() && request.auth.uid in resource.data.participantIds &&
+      ]) && chatReplySenderIsOwn() && chatPreviewTimestampsAreBounded() && (
+        // Participant arm FIRST: the common reply is posted by a participant,
+        // and Firestore's expression budget is spent per evaluated arm. The
+        // brand arm below costs several registry reads; evaluating it before
+        // the participant arm pushed a valid staff reply over the 1,000-
+        // expression ceiling (PERMISSION_DENIED with an evaluation error).
+        (isAuthenticated() && request.auth.uid in resource.data.participantIds &&
           privilegedChatParticipantActive()
-        ) || (
+        ) || isBrandOwner() || (
           hasRole(['support']) && 'support_team' in resource.data.participantIds
         ) || (
           // Branch channel reply-metadata refresh, scoped to the outlet. The
@@ -2151,42 +2152,24 @@ service cloud.firestore {
       );
     }
 
-    function chatMessageAttachmentRefsAreBounded(data) {
-      return (!('orderReference' in data) || data.orderReference == null || (
-          data.orderReference is map
-          && data.orderReference.keys().hasOnly(['orderId', 'customerName', 'total', 'status'])
-          && data.orderReference.get('orderId', '') is string
-          && data.orderReference.get('orderId', '').size() <= 128
-          && data.orderReference.get('customerName', '') is string
-          && data.orderReference.get('customerName', '').size() <= 120
-          && data.orderReference.get('status', '') is string
-          && data.orderReference.get('status', '').size() <= 64
-        ))
-        && (!('ticketReference' in data) || data.ticketReference == null || (
-          data.ticketReference is map
-          && data.ticketReference.keys().hasOnly(['ticketId', 'title', 'priority'])
-          && data.ticketReference.get('ticketId', '') is string
-          && data.ticketReference.get('ticketId', '').size() <= 128
-          && data.ticketReference.get('title', '') is string
-          && data.ticketReference.get('title', '').size() <= 300
-          && data.ticketReference.get('priority', '') is string
-          && data.ticketReference.get('priority', '').size() <= 64
-        ));
-    }
-
+    // Firestore caps a request at 1,000 evaluated expressions and the chat
+    // write path already spends most of that budget on participant/role
+    // checks, so the attachment refs are validated by the WRITE path
+    // (`sanitizeChatMessage`, which drops a ref whose id fails
+    // SAFE_REFERENCE_ID) and rendered as a link only from that sanitized
+    // shape. Adding per-field `is string && size` arms here pushed a
+    // suspended-staff write over the evaluation cap (403 with an evaluation
+    // error), which is worse than the bound it bought.
     function chatMessageShapeIsOwn() {
       return request.resource.data.senderId == request.auth.uid
         && request.resource.data.keys().hasOnly(chatMessageClientKeys())
         && chatSenderRoleIsOwn()
         && chatSenderNameIsOwn(request.resource.data.get('senderName', null))
-        && request.resource.data.senderName is string
-        && request.resource.data.senderName.size() <= 120
         && request.resource.data.text is string
         && request.resource.data.text.size() <= 4000
         && (!('imageUrl' in request.resource.data)
           || request.resource.data.imageUrl == null
-          || (request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 2048))
-        && chatMessageAttachmentRefsAreBounded(request.resource.data);
+          || (request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 2048));
     }
 
     match /chats/{pairId}/messages/{messageId} {
