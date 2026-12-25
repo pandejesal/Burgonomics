@@ -1210,18 +1210,18 @@ export async function bookPorterRider(
 }
 
 /**
- * Staff-initiated cancellation of a Porter booking. HONESTY CONTRACT: Porter
- * (porter.in enterprise) publishes no documented cancel endpoint — the
- * runbook's verify-live list confirms only quote/book shapes. This function
- * therefore NEVER claims a provider-side cancellation. It releases the order
- * locally (rider_cancelled + needsRebook so the rebook/in-house flows take
- * over) and marks porterProviderCancel:"manual-required" so staff confirm
- * the cancellation in the Porter enterprise dashboard. A blind POST to an
- * unconfirmed endpoint would be fake traffic. The same write also records
- * `dispatchPendingCancel` (manual_required): until a provider callback or a
- * recorded staff confirmation proves the remote cancel, every replacement
- * dispatch (rebook included) is refused — the released rider may still be
- * live, and rebooking now would put two riders on one order.
+ * LEGACY-ONLY LOCAL RELEASE (Porter retired 2026-10-22; audit L8).
+ *
+ * Retained solely so operators can close historical `porterOrderId` rows
+ * locally even when `PORTER_ENABLED=false`. This function MUST NEVER make any
+ * outbound HTTP / `fetch` call to Porter — Porter (porter.in enterprise)
+ * publishes no documented cancel endpoint, and the integration is retired.
+ *
+ * HONESTY CONTRACT: It releases the order in Firestore only
+ * (`deliveryStatus: "rider_cancelled"`, `needsRebook: true`,
+ * `porterProviderCancel: "manual-required"`) and records `dispatchPendingCancel`
+ * (`manual_required`) so staff confirm the cancellation in the Porter
+ * dashboard before any replacement dispatch is allowed.
  *
  * Refuses when no active Porter booking exists (409 NOTHING_TO_CANCEL).
  */
@@ -1230,6 +1230,7 @@ export async function cancelPorterBooking(
   staffName?: string,
   caller?: StaffCaller
 ): Promise<{ success: boolean; orderId: string; providerCancel: string; message: string }> {
+  // L8 guard: local Firestore release only — outbound Porter HTTP is prohibited.
   const orderDoc = await db.collection("orders").doc(orderId).get();
   if (!orderDoc.exists) {
     const missing: any = new Error(`Order ${orderId} not found`);

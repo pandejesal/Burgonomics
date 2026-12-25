@@ -282,15 +282,13 @@ export const config = {
     ),
     orderUrl: petpoojaDefaultUrl(
       process.env.PETPOOJA_ORDER_URL,
-      "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order"
+      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order"
     ),
     // Parsed for a future APPROVED endpoint only. Item on/off stock push is
     // vendor-managed (see stockPushEnabled), so an empty value is valid and is
-    // no longer required at boot.
-    stockUrl: petpoojaDefaultUrl(
-      process.env.PETPOOJA_STOCK_URL,
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock"
-    ),
+    // no longer required at boot (and never defaults to the forbidden
+    // /V1/update_item_stock endpoint).
+    stockUrl: petpoojaDefaultUrl(process.env.PETPOOJA_STOCK_URL, ""),
     // Update Order Status (cancel only). Proven against the sandbox on
     // 2026-11-20: this host + path answered HTTP 200 with success:"1" and
     // status:"-1" echoed (`petpooja-sandbox-20261120/logs/02-update-order-status.json`).

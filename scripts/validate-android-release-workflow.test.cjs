@@ -145,22 +145,28 @@ function releaseGateProblems(text, { needle, app, after, before }) {
 test("root AAB lane gates the customer mobile boot budget after build, before signing", () => {
   const yml = read(".github/workflows/android-release-aab.yml");
   const problems = releaseGateProblems(yml, {
-    needle: "npm run test:budget:mobile",
+    needle: "npm run test:budget:mobile:prod",
     app: "customer",
     after: "npm run cap:sync:android",
     before: "./gradlew bundleRelease",
   });
   assert.deepEqual(problems, [], problems.join("\n"));
 
-  // The command must be a real package script that measures the mobile dist
-  // the build just wrote, not a guessed name.
+  // The commands must be real package scripts: `test:budget:mobile` gates
+  // staging dist/mobile (462 KB) and `test:budget:mobile:prod` gates
+  // production dist/mobile (470 KB).
   const pkgPath = path.join(ROOT, "burgonomics-foundation-core", "package.json");
   if (fs.existsSync(pkgPath)) {
     const scripts = JSON.parse(fs.readFileSync(pkgPath, "utf8")).scripts ?? {};
     assert.match(
       scripts["test:budget:mobile"] ?? "",
-      /check-boot-budget\.mjs --dist=dist\/mobile/,
-      "test:budget:mobile must measure dist/mobile",
+      /check-boot-budget\.mjs --dist=dist\/mobile$/,
+      "test:budget:mobile must measure dist/mobile with the default staging ceiling",
+    );
+    assert.match(
+      scripts["test:budget:mobile:prod"] ?? "",
+      /check-boot-budget\.mjs --dist=dist\/mobile --profile=production/,
+      "test:budget:mobile:prod must measure dist/mobile with --profile=production",
     );
   }
 });
@@ -230,12 +236,12 @@ test("root AAB lane verifies customer App Links fingerprints before signing", ()
 test("REGRESSION: an unscoped release gate is rejected", () => {
   const fixture = [
     "      - name: Release gate -- customer mobile boot budget",
-    "        run: npm run test:budget:mobile",
+    "        run: npm run test:budget:mobile:prod",
     "        working-directory: ${{ matrix.path }}",
     "",
   ].join("\n");
   const problems = releaseGateProblems(fixture, {
-    needle: "npm run test:budget:mobile",
+    needle: "npm run test:budget:mobile:prod",
     app: "customer",
     after: "npm run cap:sync:android",
     before: "./gradlew bundleRelease",

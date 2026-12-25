@@ -112,6 +112,28 @@ test("hosting lane prefers per-app mobile env/secrets and falls back to the shar
   );
 });
 
+test("hosting pre-build secret gate checks both customer and partner env and google-services secrets", () => {
+  const gate = stepNamed(CODE.deployHosting, "Firebase service-account gate");
+  assert.ok(gate, "deploy-hosting.yml: Firebase service-account gate missing");
+  for (const [envVar, secretName] of [
+    ["CUSTOMER_MOBILE_PRODUCTION_ENV", "MOBILE_PRODUCTION_ENV_CUSTOMER"],
+    ["CUSTOMER_GOOGLE_SERVICES_JSON_BASE64", "GOOGLE_SERVICES_JSON_CUSTOMER"],
+    ["PARTNER_MOBILE_PRODUCTION_ENV", "MOBILE_PRODUCTION_ENV_PARTNER"],
+    ["PARTNER_GOOGLE_SERVICES_JSON_BASE64", "GOOGLE_SERVICES_JSON_PARTNER"],
+  ]) {
+    assert.match(
+      gate,
+      new RegExp(`${envVar}:\\s*\\$\\{\\{\\s*secrets\\.${secretName}\\s*\\|\\|\\s*secrets\\.`),
+      `hosting gate must wire ${envVar} from ${secretName}`,
+    );
+    assert.match(
+      gate,
+      new RegExp(`if \\[ -z "\\$\\{${envVar}:-\\}" \\]; then`),
+      `hosting gate must fail closed when ${envVar} is empty`,
+    );
+  }
+});
+
 test("hosting lane gates both published bundles on the boot budget before deploy", () => {
   const blocks = stepBlocks(CODE.deployHosting);
   const stepIndex = (fragment) =>
@@ -129,7 +151,7 @@ test("hosting lane gates both published bundles on the boot budget before deploy
   assert.ok(validate > partnerBudget, "hosting validation must run after both budgets");
   assert.ok(deploy > validate, "deploy must run after validation");
 
-  assert.match(blocks[customerBudget], /npm run test:budget:mobile/);
+  assert.match(blocks[customerBudget], /npm run test:budget:mobile:prod/);
   assert.match(blocks[customerBudget], /working-directory:\s*burgonomics-foundation-core/);
   assert.match(blocks[partnerBudget], /npm run check:budget/);
   assert.match(blocks[partnerBudget], /working-directory:\s*burgonomics-partner/);

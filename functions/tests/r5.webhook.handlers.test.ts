@@ -261,4 +261,29 @@ describe("r5 real-webhook settlement proofs", () => {
     expect(r.out().statusCode).toBe(200);
     expect(savedDocs["orders/order_r5_failed"].settlementProcessedRefunds).toEqual({});
   });
+
+  it("refund.processed with non-INR currency parks with refund_processed_non_inr (M3)", async () => {
+    savedDocs["orders/order_r5_usd"] = {
+      id: "order_r5_usd", branchId: "branch_surat_01",
+      payment: { razorpayPaymentId: "pay_r5_usd", status: "completed", capturedAmountPaise: 50000 },
+      paymentChannel: "razorpay", refundLedger: {}, settlementProcessedRefunds: {},
+      refundedTotalPaise: 0, pricing: { grandTotal: 500 }, currency: "INR",
+    };
+    const payload = {
+      id: "evt_r5_usd", event: "refund.processed",
+      payload: { refund: { entity: {
+        id: "rf_r5_usd", payment_id: "pay_r5_usd", amount: 500, currency: "USD",
+      } } },
+    };
+    const r = mockReqRes(payload);
+    await handleRazorpayWebhook(r.req, r.res);
+    expect(r.out().statusCode).toBe(200);
+    const parked = savedDocs["unmatched_payments/ump_refund_evt_r5_usd"];
+    expect(parked).toMatchObject({
+      reason: "refund_processed_non_inr",
+      currency: "USD",
+      status: "needs_review",
+    });
+    expect(savedDocs["orders/order_r5_usd"].settlementProcessedRefunds).toEqual({});
+  });
 });

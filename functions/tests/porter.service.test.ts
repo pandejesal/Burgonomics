@@ -1326,6 +1326,38 @@ describe("Porter Logistics Service", () => {
       // Booking untouched by the denied caller.
       expect(savedDocs["orders/order_cancel_2"].deliveryStatus).toBe("in_transit");
     });
+
+    it("legacy-only local release works when PORTER_ENABLED=false and never calls Porter HTTP", async () => {
+      const prevEnabled = config.porter.enabled;
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      config.porter.enabled = false;
+      try {
+        savedDocs["orders/order_cancel_legacy_retired"] = {
+          branchId: "branch_ahmedabad_1",
+          porterOrderId: "PRTR-ORD-HIST-99",
+          dispatchProvider: "porter",
+          dispatchOrderId: "PRTR-ORD-HIST-99",
+          deliveryStatus: "dispatched",
+        };
+
+        const res = await cancelPorterBooking(
+          "order_cancel_legacy_retired",
+          "Store Manager",
+          ownBranchCaller
+        );
+
+        expect(res.success).toBe(true);
+        expect(res.providerCancel).toBe("manual-required");
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(savedDocs["orders/order_cancel_legacy_retired"].deliveryStatus).toBe("rider_cancelled");
+        expect(savedDocs["orders/order_cancel_legacy_retired"].porterProviderCancel).toBe(
+          "manual-required"
+        );
+      } finally {
+        fetchSpy.mockRestore();
+        config.porter.enabled = prevEnabled;
+      }
+    });
   });
 });
 

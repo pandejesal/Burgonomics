@@ -78,10 +78,10 @@ describe("index.ts — the two routes that may write the collection", () => {
   const source = readFileSync(indexTsPath, "utf8");
 
   function routeBlock(path: string): string {
-    const start = source.indexOf(`"${path}"`);
+    const start = source.indexOf(`app.post(\n  "${path}"`);
     expect(start, `${path} is not wired`).toBeGreaterThan(-1);
     // The route declaration through the end of its handler.
-    const end = source.indexOf("app.post(", start);
+    const end = source.indexOf("app.post(", start + 1);
     return source.slice(start, end === -1 ? source.length : end);
   }
 

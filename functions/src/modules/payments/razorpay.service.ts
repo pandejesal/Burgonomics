@@ -2051,17 +2051,12 @@ export async function createPaymentOrder(params: CreateOrderParams) {
         amount: amountPaise,
         currency: ORDER_CURRENCY,
         receipt,
-        // Required for Razorpay Route: transfers only execute on captured
-        // payments of orders with partial payments disabled.
         partial_payment: false,
         notes: {
           orderId: params.orderId || "",
           branchId,
           customerId: params.customerId,
           orderType,
-          // 2026-11-30: notes carry the branch's net earnings after the
-          // customer-paid courier fee and the 5% + GST brand commission.
-          branchTransferPaise: pricing.split.branchTransferPaise,
         },
       });
       razorpayOrderId = rzpOrder.id;

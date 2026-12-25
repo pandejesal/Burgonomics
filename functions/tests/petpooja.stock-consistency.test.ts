@@ -153,6 +153,7 @@ import { config } from "../src/config/env";
 describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () => {
   let prevMock: boolean;
   let prevStockPush: boolean;
+  let prevStockUrl: string;
   const fetchMock = vi.fn();
 
   beforeEach(() => {
@@ -163,7 +164,9 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     // This suite pins the ENABLED outbound path; stock push is vendor-managed
     // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED).
     prevStockPush = config.petpooja.stockPushEnabled;
+    prevStockUrl = config.petpooja.stockUrl;
     config.petpooja.stockPushEnabled = true;
+    config.petpooja.stockUrl = "https://pos.example.test/V1/stock";
     fetchMock.mockReset();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -176,6 +179,7 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
   afterEach(() => {
     config.mock.petpoojaPos = prevMock;
     config.petpooja.stockPushEnabled = prevStockPush;
+    config.petpooja.stockUrl = prevStockUrl;
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });

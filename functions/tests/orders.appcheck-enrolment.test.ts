@@ -159,4 +159,31 @@ describe("App Check enrolment under enforcement=true", () => {
     const res = await post("/orders/deliveryOtp", { "x-firebase-appcheck": "verified" }, { orderId: "ord_appcheck_4" });
     expect(res.status).toBe(401);
   });
+
+  it.each([
+    "/branches/bankDetails",
+    "/customers/adjustCoins",
+    "/coupons/quote",
+    "/coupons/list",
+    "/coupons/create",
+    "/coupons/active",
+    "/coupons/issue",
+    "/pos-sync/divergences/report",
+    "/pos-sync/divergences/resolve",
+    "/petpooja/testRunner",
+    "/admin/stores/resolveWrite",
+  ])("M8: %s is attestation-gated and refuses a missing token with 403", async (route) => {
+    const res = await post(route, {}, {});
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Forbidden: missing App Check token" });
+  });
+
+  it.each(["/coupons/available", "/coupons/usage"])(
+    "M8: GET %s is attestation-gated and refuses a missing token with 403",
+    async (route) => {
+      const res = await fetch(`${baseUrl}${route}`);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "Forbidden: missing App Check token" });
+    }
+  );
 });

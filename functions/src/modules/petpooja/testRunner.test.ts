@@ -511,7 +511,7 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
     // Source-pin (same pattern as cod.cash-return route tests): the relay can
     // print a live ticket, so branch_staff must stay out of the role list.
     const src = readFileSync(resolve(__dirname, "../../index.ts"), "utf8").replace(/\r\n/g, "\n");
-    const start = src.indexOf('"/petpooja/testRunner"');
+    const start = src.indexOf('app.post(\n  "/petpooja/testRunner"');
     expect(start).toBeGreaterThan(-1);
     const block = src.slice(start, start + 700);
     expect(block).toContain("requireAuth");

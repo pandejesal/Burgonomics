@@ -2724,3 +2724,39 @@ it("resumes reconciliation after the persisted cursor instead of re-probing the 
   expect(second.scanned).toBe(3);
   expect(savedDocs[`scheduler_locks/payout-reconcile-cursor`].lastPayoutDocId).toBe("");
 });
+
+it("M9: payout webhook rejects non-JSON Content-Type with 415 and missing rawBody with 400", async () => {
+  enablePayoutsConfig();
+  const body = JSON.stringify({ id: "evt_m9_1", event: "payout.processed", payload: {} });
+  const sig = createHmac("sha256", config.razorpayX.webhookSecret).update(body).digest("hex");
+
+  const nonJsonRes = makeMockRes();
+  await handleRazorpayXPayoutWebhook(
+    {
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-razorpay-signature": sig,
+        "x-razorpay-event-id": "evt_m9_1",
+      },
+      rawBody: Buffer.from(body),
+      body: JSON.parse(body),
+    } as any,
+    nonJsonRes
+  );
+  expect(nonJsonRes.statusCode).toBe(415);
+
+  const missingRawRes = makeMockRes();
+  await handleRazorpayXPayoutWebhook(
+    {
+      headers: {
+        "content-type": "application/json",
+        "x-razorpay-signature": sig,
+        "x-razorpay-event-id": "evt_m9_2",
+      },
+      body: JSON.parse(body),
+    } as any,
+    missingRawRes
+  );
+  expect(missingRawRes.statusCode).toBe(400);
+  expect(missingRawRes.body).toMatchObject({ code: "MISSING_RAW_BODY" });
+});

@@ -431,4 +431,39 @@ describe("webhook-scoped rate limit", () => {
     expect(general.status).toBe(200);
     expect(Number(general.headers.get("ratelimit-remaining"))).toBe(100 - 5 - 1);
   });
+
+  it("M9: HTTP JSON webhook routes reject non-JSON Content-Type with 415 while accepting +json", async () => {
+    for (const path of ["/payments/webhook", "/payouts/webhook", "/dispatch/webhooks/borzo"]) {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+          "x-forwarded-for": "198.51.100.25",
+        },
+        body: JSON.stringify({ id: "evt_m9_http", event: "payment.captured" }),
+      });
+      expect(res.status, `${path} should reject text/plain`).toBe(415);
+      expect(await res.json()).toMatchObject({ code: "UNSUPPORTED_MEDIA_TYPE" });
+    }
+
+    const eventId = "evt_m9_plus_json";
+    store.set(`payment_audits/aud_evt_${eventId}`, { eventId, completedAt: 1 });
+    const rawBody = JSON.stringify({
+      id: eventId,
+      event: "payment.captured",
+      payload: {},
+      created_at: Math.floor(Date.now() / 1000),
+    });
+    const okRes = await fetch(`${baseUrl}/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/cloudevents+json; charset=utf-8",
+        "x-forwarded-for": "198.51.100.26",
+        "x-razorpay-signature": razorpaySignature(rawBody),
+        "x-razorpay-event-id": eventId,
+      },
+      body: rawBody,
+    });
+    expect(okRes.status).toBe(200);
+  });
 });

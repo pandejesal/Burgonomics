@@ -597,7 +597,15 @@ describe("C03 B7 — verify refuses a second distinct captured payment", () => {
 });
 
 function mockReqRes(payload: any, signature?: string) {
-  const req: any = { headers: signature ? { "x-razorpay-signature": signature } : {}, body: payload };
+  const rawBody = Buffer.from(JSON.stringify(payload), "utf8");
+  const req: any = {
+    headers: {
+      "content-type": "application/json",
+      ...(signature ? { "x-razorpay-signature": signature } : {}),
+    },
+    rawBody,
+    body: payload,
+  };
   let statusCode = 0;
   let body: any = null;
   const res: any = {

@@ -53,6 +53,79 @@ import {
 
 const BORZO_API_VERSION_PATH = "/api/business/1.8";
 
+const DEFAULT_BORZO_ITEM_WEIGHT_KG = 0.5;
+const DEFAULT_BORZO_MIN_WEIGHT_KG = 1;
+const DEFAULT_BORZO_MAX_WEIGHT_KG = 20;
+
+function positiveEnvFloat(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw ?? "");
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Parcel weight & insurance configuration for Borzo Business API 1.8.
+ *
+ * VENDOR-UNVERIFIED NOTICE (L9):
+ *   - `references/delivery_routing.md` does NOT document Borzo's per-vehicle-type
+ *     weight cap (for `vehicle_type_id: 8` / Motorbike) or any parcel insurance
+ *     threshold / wire field name (e.g. `insurance_amount`).
+ *   - Therefore `total_weight_kg` (which IS documented and already in the
+ *     payload) is derived conservatively from basket item quantities with
+ *     env-configurable bounds (`BORZO_ITEM_WEIGHT_KG`, `BORZO_MIN_WEIGHT_KG`,
+ *     `BORZO_MAX_WEIGHT_KG`), and declared insurance remains disabled by default
+ *     (`BORZO_INSURANCE_THRESHOLD_INR=0`) with NO unverified insurance field sent
+ *     on the wire until Borzo confirms the exact field name and thresholds.
+ */
+export function borzoInsuranceConfig(): {
+  thresholdInr: number;
+  enabled: boolean;
+} {
+  const raw = Number(process.env.BORZO_INSURANCE_THRESHOLD_INR ?? "");
+  const thresholdInr = Number.isFinite(raw) && raw > 0 ? raw : 0;
+  return {
+    thresholdInr,
+    enabled: false, // Wire field name is undocumented in references/delivery_routing.md
+  };
+}
+
+/**
+ * Derive Borzo `total_weight_kg` from the order's basket item quantities.
+ * Falls back to `minWeightKg` (default 1 kg) when items or quantities are
+ * missing/empty, and clamps to `[minWeightKg, maxWeightKg]` (rounded to 2
+ * decimal places).
+ */
+export function deriveBorzoTotalWeightKg(order?: Record<string, any>): number {
+  const perItemKg = positiveEnvFloat(
+    process.env.BORZO_ITEM_WEIGHT_KG,
+    DEFAULT_BORZO_ITEM_WEIGHT_KG
+  );
+  const minKg = positiveEnvFloat(
+    process.env.BORZO_MIN_WEIGHT_KG,
+    DEFAULT_BORZO_MIN_WEIGHT_KG
+  );
+  const maxKgRaw = positiveEnvFloat(
+    process.env.BORZO_MAX_WEIGHT_KG,
+    DEFAULT_BORZO_MAX_WEIGHT_KG
+  );
+  const maxKg = Math.max(minKg, maxKgRaw);
+
+  const items = Array.isArray(order?.items) ? order.items : [];
+  let totalQty = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rawQty = item.quantity ?? item.qty;
+    const qty = typeof rawQty === "string" && rawQty.trim() ? Number(rawQty) : rawQty;
+    if (typeof qty === "number" && Number.isFinite(qty) && qty > 0) {
+      totalQty += qty;
+    }
+  }
+
+  if (totalQty <= 0) return Math.round(minKg * 100) / 100;
+  const rawWeightKg = totalQty * perItemKg;
+  const clamped = Math.min(maxKg, Math.max(minKg, rawWeightKg));
+  return Math.round(clamped * 100) / 100;
+}
+
 /**
  * Fail closed on a missing/whitespace token BEFORE any provider call
  * (Shadowfax parity). `isEligible()` checks truthiness only, so "   " would
@@ -433,7 +506,7 @@ function buildOrderPayload(ctx: DispatchQuoteContext, forBooking: boolean): Reco
     type: "standard",
     matter: "Food order delivery",
     vehicle_type_id: 8, // Motorbike — types 1/2/3/5 forbidden for new orders
-    total_weight_kg: 1,
+    total_weight_kg: deriveBorzoTotalWeightKg(ctx.order),
     points: buildPoints(ctx, forBooking, cashDue),
   };
 }
@@ -442,6 +515,49 @@ function buildOrderPayload(ctx: DispatchQuoteContext, forBooking: boolean): Reco
 export function buildBorzoBookingPayload(ctx: DispatchQuoteContext): Record<string, any> {
   assertCourierCodProviderReady(ctx.order, "borzo");
   return buildOrderPayload(ctx, true);
+}
+
+function normalizeBorzoOrderIdValue(value: unknown): string {
+  const s = value === null || value === undefined ? "" : String(value).trim();
+  return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : s;
+}
+
+/**
+ * Pull order details from Borzo Business API 1.8 (`GET /api/business/1.8/orders?order_id=...`)
+ * for scheduled status reconciliation (`borzo.reconcile.ts`). Read-only against
+ * the provider; returns `null` when the order is absent from `orders[]`.
+ */
+export async function getBorzoOrderStatus(providerOrderId: string): Promise<any | null> {
+  assertBorzoCredentials("status");
+  const borzoBase = assertBorzoBaseUrl("status");
+  const trimmedId = String(providerOrderId ?? "").trim();
+  if (!trimmedId) {
+    throw unparseable("borzo", "order id");
+  }
+  const url = `${borzoBase}/orders?order_id=${encodeURIComponent(trimmedId)}`;
+  const res = await fetchProviderJson("borzo", url, {
+    method: "GET",
+    headers: borzoHeaders(),
+  });
+  assertBorzoResponse(res);
+
+  const expectedId = normalizeBorzoOrderIdValue(trimmedId);
+  if (Array.isArray(res.data?.orders)) {
+    const orders = res.data.orders;
+    if (orders.length === 0) return null;
+    const matched = orders.find(
+      (entry: any) => normalizeBorzoOrderIdValue(entry?.order_id) === expectedId
+    );
+    if (matched) return matched;
+    if (orders.length === 1 && orders[0] && orders[0].order_id == null) {
+      return orders[0];
+    }
+    return null;
+  }
+  if (res.data?.order && typeof res.data.order === "object") {
+    return res.data.order;
+  }
+  return null;
 }
 
 export const borzoAdapter: ProviderAdapter = {

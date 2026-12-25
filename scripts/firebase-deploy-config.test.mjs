@@ -849,23 +849,30 @@ const LOCAL_ONLY_DOCS = new Set(["CLIENT_HANDOVER_AND_KEYS.md"]);
 
 /** Root-level *.md, client-handover/**, functions/README.md, docs/** and references/**. */
 function markdownFiles(root) {
+  const tracked = trackedMarkdown(root);
   const found = new Set();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      if (tracked && !tracked.has(entry.name)) continue;
       found.add(path.join(root, entry.name));
     }
   }
-  const walk = (dir) => {
+  const walk = (rel) => {
+    const dir = path.join(root, rel);
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const childRel = path.posix.join(rel, entry.name);
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(".md")) found.add(full);
+      if (entry.isDirectory()) walk(childRel);
+      else if (entry.name.endsWith(".md")) {
+        if (tracked && !tracked.has(childRel)) continue;
+        found.add(full);
+      }
     }
   };
-  walk(path.join(root, "client-handover"));
-  walk(path.join(root, "docs"));
-  walk(path.join(root, "references"));
+  walk("client-handover");
+  walk("docs");
+  walk("references");
   const functionsReadme = path.join(root, "functions/README.md");
   if (existsSync(functionsReadme)) found.add(functionsReadme);
   return [...found].sort();
@@ -1742,9 +1749,11 @@ function chainedCommandProblems(name, text) {
 
 /** Every operator/agent doc the gate instructions live in (shipped tree only). */
 function docChainingDocs(root) {
+  const tracked = trackedMarkdown(root);
   const found = new Set();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      if (tracked && !tracked.has(entry.name)) continue;
       found.add(entry.name);
     }
   }
@@ -1757,6 +1766,7 @@ function docChainingDocs(root) {
         if (entry.name === "node_modules") continue;
         walk(childRel);
       } else if (entry.name.endsWith(".md")) {
+        if (tracked && !tracked.has(childRel)) continue;
         found.add(childRel);
       }
     }
@@ -2244,6 +2254,7 @@ function shippedMarkdown(root) {
  * claim presented as current.
  */
 function clientHandoverMarkdown(root) {
+  const tracked = trackedMarkdown(root);
   const found = [];
   const walk = (rel) => {
     const full = path.join(root, rel);
@@ -2251,7 +2262,10 @@ function clientHandoverMarkdown(root) {
     for (const entry of readdirSync(full, { withFileTypes: true })) {
       const childRel = path.posix.join(rel, entry.name);
       if (entry.isDirectory()) walk(childRel);
-      else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) found.push(childRel);
+      else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+        if (tracked && !tracked.has(childRel)) continue;
+        found.push(childRel);
+      }
     }
   };
   walk("client-handover");
@@ -2260,6 +2274,7 @@ function clientHandoverMarkdown(root) {
 
 /** The tracked `_archive/**\/*.md` records (gitignored subtrees excluded). */
 function archivedMarkdown(root) {
+  const tracked = trackedMarkdown(root);
   const found = [];
   const walk = (dir) => {
     const full = path.join(root, dir);
@@ -2268,7 +2283,10 @@ function archivedMarkdown(root) {
       const rel = path.posix.join(dir, entry.name);
       if (isIgnoredArchive(rel)) continue;
       if (entry.isDirectory()) walk(rel);
-      else if (entry.name.endsWith(".md")) found.push(rel);
+      else if (entry.name.endsWith(".md")) {
+        if (tracked && !tracked.has(rel)) continue;
+        found.push(rel);
+      }
     }
   };
   walk("_archive");
@@ -2651,21 +2669,28 @@ test("REGRESSION: an inclusive-GST prompt/doc line fails the guard", () => {
  * must not return to any operator doc.
  */
 function operatorDocs(root) {
+  const tracked = trackedMarkdown(root);
   const found = new Set();
-  const addMarkdown = (dir) => {
+  const addMarkdown = (rel) => {
+    const dir = path.join(root, rel);
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const childRel = path.posix.join(rel, entry.name);
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) addMarkdown(full);
-      else if (entry.name.endsWith(".md")) found.add(full);
+      if (entry.isDirectory()) addMarkdown(childRel);
+      else if (entry.name.endsWith(".md")) {
+        if (tracked && !tracked.has(childRel)) continue;
+        found.add(full);
+      }
     }
   };
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      if (tracked && !tracked.has(entry.name)) continue;
       found.add(path.join(root, entry.name));
     }
   }
-  for (const dir of ["_config", "references", "client-handover", "docs", "scripts"]) addMarkdown(path.join(root, dir));
+  for (const dir of ["_config", "references", "client-handover", "docs", "scripts"]) addMarkdown(dir);
   const functionsReadme = path.join(root, "functions", "README.md");
   if (existsSync(functionsReadme)) found.add(functionsReadme);
   return [...found].sort();
@@ -2985,6 +3010,7 @@ const STAGE_RETIRED_WORDING =
   /\bPorter\b|Razorpay\s+Route|\bRoute\b\s+(?:linked|splits?|royalt\w*|transfers?|accounts?)|linked\s+account|\bloyalty\b|Grill\s?Coins/i;
 
 function stageContextDocs(root) {
+  const tracked = trackedMarkdown(root);
   const found = [];
   const walk = (dir) => {
     const full = path.join(root, dir);
@@ -2992,7 +3018,10 @@ function stageContextDocs(root) {
     for (const entry of readdirSync(full, { withFileTypes: true })) {
       const rel = path.posix.join(dir, entry.name);
       if (entry.isDirectory()) walk(rel);
-      else if (entry.name === "CONTEXT.md") found.push(rel);
+      else if (entry.name === "CONTEXT.md") {
+        if (tracked && !tracked.has(rel)) continue;
+        found.push(rel);
+      }
     }
   };
   walk("stages");
@@ -3384,6 +3413,15 @@ test("operator markdown carries no absolute developer-machine paths", () => {
       });
   }
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("operator markdown excludes untracked scratch markdown files in git checkouts", () => {
+  const tracked = trackedMarkdown(ROOT);
+  assert.ok(tracked !== null && tracked.size > 0, "expected git ls-files *.md to return tracked files");
+  const files = operatorMarkdown(ROOT);
+  for (const rel of files) {
+    assert.ok(tracked.has(rel), `operatorMarkdown included untracked file: ${rel}`);
+  }
 });
 
 test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {
@@ -6028,8 +6066,10 @@ function seedAdminCommandProblems(name, text) {
 }
 
 test("every documented seed-admin command passes --email and --phone (or the env fallback)", () => {
+  const tracked = trackedMarkdown(ROOT);
   const docs = readdirSync(ROOT, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name))
+    .filter((entry) => !tracked || tracked.has(entry.name))
     .map((entry) => entry.name);
   const results = docs.map((doc) => ({
     doc,

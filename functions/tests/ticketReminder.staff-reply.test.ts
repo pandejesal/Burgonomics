@@ -91,7 +91,7 @@ const { mockDb, savedDocs, state } = vi.hoisted(() => {
 
   const batch = () => {
     const ops: Array<() => void> = [];
-    return {
+    const b: any = {
       update: (ref: any, data: any) => {
         ops.push(() => applyWrite(ref.path, data, true));
         state.batchWrites += 1;
@@ -106,8 +106,7 @@ const { mockDb, savedDocs, state } = vi.hoisted(() => {
         for (const op of ops) op();
       },
     };
-    // eslint-disable-next-line no-unreachable
-    var b: any;
+    return b;
   };
 
   const mockDb: any = {

@@ -60,6 +60,12 @@ describe("long fan-out schedulers declare their own timeout", () => {
     expect(block).toMatch(/timeoutSeconds:\s*540/);
   });
 
+  it("pollActiveBorzoDeliveries sets timeoutSeconds: 540 (sibling parity)", () => {
+    const block = optionsBlockOf("pollActiveBorzoDeliveries");
+    expect(block).toContain('schedule: "*/5 * * * *"');
+    expect(block).toMatch(/timeoutSeconds:\s*540/);
+  });
+
   it("hourlyPetpoojaMenuSync sets timeoutSeconds: 540", () => {
     const block = optionsBlockOf("hourlyPetpoojaMenuSync");
     expect(block).toContain('schedule: "0 * * * *"');
@@ -70,6 +76,7 @@ describe("long fan-out schedulers declare their own timeout", () => {
     for (const name of [
       "pollActivePorterDeliveries",
       "pollActiveShadowfaxDeliveries",
+      "pollActiveBorzoDeliveries",
       "hourlyPetpoojaMenuSync",
       "retryPetpoojaOrders",
     ]) {

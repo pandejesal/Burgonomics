@@ -236,21 +236,31 @@ jobs:
             exit 1
           fi
           # The build steps below also fail closed on these, but the GATE must
-          # not print "required secrets present" after checking only half of them.
-          if [ -z "${MOBILE_PRODUCTION_ENV:-}" ]; then
-            echo "::error::MOBILE_PRODUCTION_ENV (or MOBILE_PRODUCTION_ENV_CUSTOMER) is absent -- prepare-native-config would fail after checkout"
+          # check BOTH Customer and Partner effective secrets before printing OK.
+          if [ -z "${CUSTOMER_MOBILE_PRODUCTION_ENV:-}" ]; then
+            echo "::error::MOBILE_PRODUCTION_ENV_CUSTOMER (or fallback MOBILE_PRODUCTION_ENV) is absent -- customer prepare-native-config would fail after checkout"
             exit 1
           fi
-          if [ -z "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            echo "::error::GOOGLE_SERVICES_JSON_BASE64 (or GOOGLE_SERVICES_JSON_CUSTOMER) is absent -- prepare-native-config would fail"
+          if [ -z "${CUSTOMER_GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON_CUSTOMER (or fallback GOOGLE_SERVICES_JSON_BASE64) is absent -- customer prepare-native-config would fail"
+            exit 1
+          fi
+          if [ -z "${PARTNER_MOBILE_PRODUCTION_ENV:-}" ]; then
+            echo "::error::MOBILE_PRODUCTION_ENV_PARTNER (or fallback MOBILE_PRODUCTION_ENV) is absent -- partner prepare-native-config would fail after checkout"
+            exit 1
+          fi
+          if [ -z "${PARTNER_GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON_PARTNER (or fallback GOOGLE_SERVICES_JSON_BASE64) is absent -- partner prepare-native-config would fail"
             exit 1
           fi
           echo "production hosting gates: required secrets present (values not printed)"
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_CUSTOMER || secrets.MOBILE_PRODUCTION_ENV }}
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_CUSTOMER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          CUSTOMER_MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_CUSTOMER || secrets.MOBILE_PRODUCTION_ENV }}
+          CUSTOMER_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_CUSTOMER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          PARTNER_MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV_PARTNER || secrets.MOBILE_PRODUCTION_ENV }}
+          PARTNER_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_PARTNER || secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Install Firebase CLI (pinned, same as deploy-production.yml)
         run: npm install --global firebase-tools@15.34.2 --ignore-scripts
@@ -271,11 +281,11 @@ jobs:
           node scripts/prepare-native-config.mjs android
           npm run build:mobile
 
-      # The hosting lane publishes dist/mobile; never ship a bundle that grew
-      # past the documented boot budget (same gate as the mobile release lanes).
+      # The hosting lane publishes a production dist/mobile; never ship a bundle
+      # that grew past the production mobile boot budget.
       - name: Release gate -- customer mobile boot budget
         working-directory: burgonomics-foundation-core
-        run: npm run test:budget:mobile
+        run: npm run test:budget:mobile:prod
 
       # Partner publish dir: burgonomics-partner/dist.
       - name: Build partner publish dir (TEAM_ID set for AASA generation)

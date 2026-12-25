@@ -337,4 +337,17 @@ describe("each stack is fetched on demand by its own route", () => {
     });
     expect(h.loaded).toContain("petpooja.testRunner");
   });
+
+  it("M12: POST /customers/adjustCoins fails closed with 409 COIN_REDEMPTION_DISABLED when flag is off", async () => {
+    h.db.collection("users").doc("u_brand").set({ active: true });
+    h.db.collection("admins").doc("u_brand").set({ role: "brand_owner", active: true });
+
+    const response = await post(
+      "/customers/adjustCoins",
+      { customerId: "cust_1", delta: 50, reason: "Support compensation" },
+      "brand-token"
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "COIN_REDEMPTION_DISABLED" });
+  });
 });

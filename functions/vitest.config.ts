@@ -76,6 +76,7 @@ export default defineConfig({
             "tests/rules.registry-branch-scope.emulator.test.ts",
             "tests/rules.petpooja-server-owned.emulator.test.ts",
             "tests/rules.users-pin-server-owned.emulator.test.ts",
+            "tests/rules.coupon-evidence.emulator.test.ts",
           ]),
     ],
   },

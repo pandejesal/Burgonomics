@@ -4,6 +4,7 @@ import { assertLivePaymentsContext, config } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { db as defaultDb } from "../../core/firebase";
 import { isSafeDocId, verifyRazorpayWebhookSignature } from "../../core/security";
+import { isJsonBodyMediaType } from "../../core/jsonMediaType";
 import { SETTLEMENT_PAYMENTS } from "../settlements/settlementService";
 import {
   applyGatewayPayoutEntity,
@@ -86,6 +87,17 @@ export async function handleRazorpayXPayoutWebhook(
     return;
   }
 
+  if (
+    req.headers?.["content-type"] !== undefined &&
+    !isJsonBodyMediaType(req as { headers: Record<string, unknown> })
+  ) {
+    res.status(415).json({
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      error: "Unsupported Media Type: Content-Type must be JSON.",
+    });
+    return;
+  }
+
   const secret = (config.razorpayX.webhookSecret || "").trim();
   if (!secret) {
     console.warn("[RazorpayX Payout Webhook] RAZORPAYX_WEBHOOK_SECRET missing — denying (fail-closed)");
@@ -95,13 +107,21 @@ export async function handleRazorpayXPayoutWebhook(
 
   const rawSignature = req.headers["x-razorpay-signature"];
   const signature = typeof rawSignature === "string" ? rawSignature.trim() : "";
-  const rawBody = (req as any).rawBody
-    ? (req as any).rawBody.toString("utf8")
-    : Buffer.isBuffer(req.body)
-      ? req.body.toString("utf8")
-      : typeof req.body === "string"
-        ? req.body
-        : JSON.stringify(req.body);
+  const rawBodyBuf = (req as any).rawBody;
+  const rawBody = Buffer.isBuffer(rawBodyBuf)
+    ? rawBodyBuf.toString("utf8")
+    : typeof rawBodyBuf === "string"
+      ? rawBodyBuf
+      : Buffer.isBuffer(req.body)
+        ? req.body.toString("utf8")
+        : typeof req.body === "string"
+          ? req.body
+          : null;
+
+  if (rawBody === null) {
+    res.status(400).json({ error: "Missing raw webhook body", code: "MISSING_RAW_BODY" });
+    return;
+  }
 
   if (!verifyRazorpayWebhookSignature(rawBody, signature, secret)) {
     console.warn("[RazorpayX Payout Webhook] Invalid signature received");

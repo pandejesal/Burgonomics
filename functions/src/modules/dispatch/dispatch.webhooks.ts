@@ -113,7 +113,7 @@ const DISPATCH_WEBHOOK_FUTURE_SKEW_MS = 5 * 60 * 1000;
  */
 const TERMINAL_DELIVERY_STATUSES: readonly string[] = ["delivered", "cancelled"];
 
-function terminalDeliveryStatus(d: any): string | null {
+export function terminalDeliveryStatus(d: any): string | null {
   // Cancelled-code shapes FIRST: legacy/string statuses and writers that stamp
   // `{code: "CANCELLED"}` (or kind "cancelled") without `terminal: true` are
   // still final — customerCancel's own terminal predicate reads the code the
@@ -145,7 +145,7 @@ function terminalDeliveryStatus(d: any): string | null {
  * `12`, `"12"` and `"0012"` are the same booking. String ids keep their exact
  * case (Shadowfax ids are case-sensitive); only pure-digit forms normalize.
  */
-function normalizeProviderOrderId(value: unknown): string | null {
+export function normalizeProviderOrderId(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   const s = typeof value === "string" ? value.trim() : String(value);
   if (!s) return null;
@@ -165,7 +165,7 @@ function normalizeProviderOrderId(value: unknown): string | null {
  * staff re-dispatch — a fresh carrier cancel on the new booking still
  * auto-rebooks like before.
  */
-function isContainedManualReview(order: Record<string, any>): boolean {
+export function isContainedManualReview(order: Record<string, any>): boolean {
   if (order?.deliveryStatus === "needs_review") return true;
   return (
     order?.rebookTrigger === "customer_cancelled" ||
@@ -184,7 +184,7 @@ function isContainedManualReview(order: Record<string, any>): boolean {
  * false, trigger null, pre-dispatch order status) is deliberately NOT this:
  * that booking is live and its progression events must still land.
  */
-function isActiveRiderCancelled(order: Record<string, any>): boolean {
+export function isActiveRiderCancelled(order: Record<string, any>): boolean {
   if (order?.deliveryStatus !== "rider_cancelled") return false;
   return (
     order?.needsRebook === true ||
@@ -657,7 +657,7 @@ function definedFields(o: Record<string, any>): Record<string, any> {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 }
 
-function computeWebhookEventPatch(
+export function computeWebhookEventPatch(
   currentOrder: Record<string, any>,
   event: string | null,
   rawEvent: string,
@@ -925,7 +925,7 @@ function computeWebhookEventPatch(
   return { updateData, riderCancelOutcome, ignoredAfter: null };
 }
 
-function riderCancelBranchAlert(
+export function riderCancelBranchAlert(
   orderId: string,
   riderCancelOutcome: "carrier" | "customer" | "returned" | "unverified"
 ): { title: string; body: string; data: Record<string, string> } {

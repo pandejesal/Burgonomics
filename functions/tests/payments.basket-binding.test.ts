@@ -293,6 +293,7 @@ describe("createPaymentOrder — PAY-13/PAY-15: the ORDER DOCUMENT is the cart",
     const gatewayInput = ordersCreate.mock.calls[0][0] as any;
     expect(gatewayInput.amount).toBe(res.amountPaise);
     expect(gatewayInput.notes.orderId).toBe("ord_expensive");
+    expect(gatewayInput.notes).not.toHaveProperty("branchTransferPaise");
     // The stored basket is untouched by the request.
     expect(order.items).toEqual(storedItemsBefore);
   });

@@ -256,6 +256,7 @@ const productWrites = (itemId: string) =>
 
 let prevMock = false;
 let prevStockPush = false;
+let prevStockUrl = "";
 const fetchMock = vi.fn();
 
 beforeEach(() => {
@@ -267,7 +268,9 @@ beforeEach(() => {
   // This suite pins the ENABLED outbound path; stock push is vendor-managed
   // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED).
   prevStockPush = config.petpooja.stockPushEnabled;
+  prevStockUrl = config.petpooja.stockUrl;
   config.petpooja.stockPushEnabled = true;
+  config.petpooja.stockUrl = "https://pos.example.test/V1/stock";
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 
@@ -284,6 +287,7 @@ beforeEach(() => {
 afterEach(() => {
   config.mock.petpoojaPos = prevMock;
   config.petpooja.stockPushEnabled = prevStockPush;
+  config.petpooja.stockUrl = prevStockUrl;
   vi.unstubAllGlobals();
 });
 

@@ -495,3 +495,23 @@ describe("RazorpayX payout guards", () => {
     );
   });
 });
+
+describe("M11 non-prod Petpooja defaults", () => {
+  it("defaults PETPOOJA_STOCK_URL to empty (never forbidden update_item_stock) and PETPOOJA_ORDER_URL to staging host qle1yy2ydc", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "staging",
+        GCLOUD_PROJECT: "burgonomics-7faa8",
+        FIREBASE_PROJECT_ID: "burgonomics-7faa8",
+        PETPOOJA_ORDER_URL: undefined,
+        PETPOOJA_STOCK_URL: undefined,
+      },
+      (env) => {
+        expect(env.config.petpooja.stockUrl).toBe("");
+        expect(env.config.petpooja.orderUrl).toBe(
+          "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order"
+        );
+      }
+    );
+  });
+});

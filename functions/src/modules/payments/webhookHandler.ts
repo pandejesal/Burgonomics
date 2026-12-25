@@ -4,6 +4,7 @@ import * as crypto from "crypto";
 import { db } from "../../core/firebase";
 import { config, assertLivePaymentsContext } from "../../config/env";
 import { verifyRazorpayWebhookSignature, isSafeDocId } from "../../core/security";
+import { isJsonBodyMediaType } from "../../core/jsonMediaType";
 import { captureErrorSnapshot } from "../../core/errors";
 import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
@@ -522,12 +523,28 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
     return;
   }
 
+  if (
+    req.headers?.["content-type"] !== undefined &&
+    !isJsonBodyMediaType(req as { headers: Record<string, unknown> })
+  ) {
+    res.status(415).json({
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      error: "Unsupported Media Type: Content-Type must be JSON.",
+    });
+    return;
+  }
+
   const signature = req.headers["x-razorpay-signature"] as string;
-  const rawBody = (req as any).rawBody
-    ? (req as any).rawBody.toString("utf8")
-    : typeof req.body === "string"
-    ? req.body
-    : JSON.stringify(req.body);
+  const rawBodyBuf = (req as any).rawBody;
+  const rawBody = Buffer.isBuffer(rawBodyBuf)
+    ? rawBodyBuf.toString("utf8")
+    : typeof rawBodyBuf === "string"
+      ? rawBodyBuf
+      : Buffer.isBuffer(req.body)
+        ? req.body.toString("utf8")
+        : typeof req.body === "string"
+          ? req.body
+          : null;
 
   // Fail-closed: without a configured webhook secret there is nothing to
   // verify against — deny instead of checking against a mock/empty secret.
@@ -539,6 +556,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
   }
 
   if (!config.mock.paymentGateway) {
+    if (rawBody === null) {
+      res.status(400).json({ error: "Missing raw webhook body", code: "MISSING_RAW_BODY" });
+      return;
+    }
     const isValid = verifyRazorpayWebhookSignature(
       rawBody,
       signature,
@@ -2493,12 +2514,15 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           releaseOutcome === "released" ||
           releaseOutcome === "already_released" ||
           releaseOutcome === "no_change";
+        const parkCurrency = nonInrRefund ? refundCurrency : refundEntity?.currency || "INR";
         await captureErrorSnapshot({
           source: "payments",
           severity: reservationReleased ? "medium" : "high",
           message: isFailedRefundEntity
             ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}, amount ${amount}) reports gateway status 'failed' — money never moved; reservation released (${releaseOutcome || "not released"})`
-            : `Processed refund ${refundId} (payment ${paymentId || "unknown"}) carries a missing/zero amount — refusing to settle the obligation or promote its records, manual review required`,
+            : nonInrRefund
+              ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}) has non-INR currency ${refundCurrency} — refusing to settle the obligation or promote its records, manual review required`
+              : `Processed refund ${refundId} (payment ${paymentId || "unknown"}) carries a missing/zero amount — refusing to settle the obligation or promote its records, manual review required`,
         });
         await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
           {
@@ -2507,7 +2531,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             razorpayPaymentId: paymentId || null,
             refundId: refundId || null,
             amount,
-            currency: refundEntity?.currency || "INR",
+            currency: parkCurrency,
             gatewayRefundStatus: gatewayRefundStatus || null,
             receivedAt: FieldValue.serverTimestamp(),
             status: reservationReleased ? "released" : "needs_review",
@@ -2515,7 +2539,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ? reservationReleased
                 ? "refund_processed_failed_status_released"
                 : "refund_processed_failed_status"
-              : "refund_processed_missing_or_zero_amount",
+              : nonInrRefund
+                ? "refund_processed_non_inr"
+                : "refund_processed_missing_or_zero_amount",
           },
           { merge: true }
         );

@@ -470,11 +470,15 @@ describe("PETPOOJA_ENABLED=false — outbound stock (86ing) push", () => {
   // This suite pins the OUTBOUND path. Stock push is vendor-managed and OFF by
   // default (PETPOOJA_STOCK_PUSH_ENABLED), which would no-op before the
   // disabled-bridge refusal these cases prove.
+  let prevStockUrl = "";
   beforeEach(() => {
+    prevStockUrl = config.petpooja.stockUrl;
     config.petpooja.stockPushEnabled = true;
+    config.petpooja.stockUrl = "https://pos.example.test/V1/stock";
   });
   afterEach(() => {
     config.petpooja.stockPushEnabled = false;
+    config.petpooja.stockUrl = prevStockUrl;
   });
 
   function seedStockProduct() {

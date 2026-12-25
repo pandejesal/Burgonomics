@@ -266,7 +266,7 @@ import {
   resweepIncompleteErasuresWorker,
 } from "./modules/auth";
 import { adjustCustomerCoins } from "./modules/customers/customerCoins";
-import { PAYOUT_SCHEDULER_CRON } from "./config/env";
+import { config, PAYOUT_SCHEDULER_CRON } from "./config/env";
 import {
   assertScheduledRuntime,
   enforceProductionKeysOnce,
@@ -1193,6 +1193,22 @@ app.use(
     "/settlements/payout",
     "/settlements/payoutStatus",
     "/settlements/payout/releaseStaleClaim",
+    // Privileged Partner & coupon endpoints (M8): all Partner callers attach
+    // X-Firebase-AppCheck via partnerFunctionsApi and Customer coupon callers
+    // attach it via offersService. Enforced only when APP_CHECK_ENFORCEMENT=true.
+    "/branches/bankDetails",
+    "/customers/adjustCoins",
+    "/coupons/quote",
+    "/coupons/available",
+    "/coupons/list",
+    "/coupons/usage",
+    "/coupons/create",
+    "/coupons/active",
+    "/coupons/issue",
+    "/pos-sync/divergences/report",
+    "/pos-sync/divergences/resolve",
+    "/petpooja/testRunner",
+    "/admin/stores/resolveWrite",
   ],
   requireAppCheck
 );
@@ -1253,6 +1269,20 @@ const jsonBodyErrorHandler = (err: any, _req: any, res: any, next: any) => {
 // a list mixing JSON with another type is refused with a typed 415.
 const rawBodyCapture = (req: any, _res: any, buf: Buffer) => {
   req.rawBody = buf;
+};
+const requireJsonWebhookContentType = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (!isJsonBodyMediaType(req)) {
+    res.status(415).json({
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      error: "Unsupported Media Type: Content-Type must be JSON.",
+    });
+    return;
+  }
+  next();
 };
 const apiBodyParsers = express.Router();
 apiBodyParsers.use(normalizeJsonMediaType() as any);
@@ -1522,9 +1552,9 @@ app.post(
   }
 );
 
-app.post("/payments/webhook", handleRazorpayWebhook);
+app.post("/payments/webhook", requireJsonWebhookContentType, handleRazorpayWebhook);
 
-app.post("/payouts/webhook", async (req, res) => {
+app.post("/payouts/webhook", requireJsonWebhookContentType, async (req, res) => {
   const { handleRazorpayXPayoutWebhook } = await loadPayouts();
   await handleRazorpayXPayoutWebhook(req, res);
 });
@@ -2736,7 +2766,7 @@ app.post(
   }
 );
 
-app.post("/dispatch/webhooks/borzo", async (req, res) => {
+app.post("/dispatch/webhooks/borzo", requireJsonWebhookContentType, async (req, res) => {
   try {
     const { handleDispatchWebhook } = await loadDispatch();
     // Official header is X-DV-Signature (HMAC-SHA256 with the Callback Secret
@@ -2745,11 +2775,18 @@ app.post("/dispatch/webhooks/borzo", async (req, res) => {
       (req.headers["x-dv-signature"] as string) ||
       (req.headers["x-borzo-signature"] as string) ||
       "";
-    const rawBody = (req as any).rawBody
-      ? (req as any).rawBody.toString("utf8")
-      : typeof req.body === "string"
-      ? req.body
-      : JSON.stringify(req.body);
+    const rawBodyBuf = (req as any).rawBody;
+    const rawBody = Buffer.isBuffer(rawBodyBuf)
+      ? rawBodyBuf.toString("utf8")
+      : typeof rawBodyBuf === "string"
+        ? rawBodyBuf
+        : typeof req.body === "string"
+          ? req.body
+          : null;
+    if (rawBody === null) {
+      res.status(400).json({ error: "Missing raw webhook body", code: "MISSING_RAW_BODY" });
+      return;
+    }
     await handleDispatchWebhook("borzo", rawBody, signature, req.body);
     res.status(200).json({ status: "success" });
   } catch (err: any) {
@@ -2761,15 +2798,22 @@ app.post("/dispatch/webhooks/borzo", async (req, res) => {
   }
 });
 
-app.post("/dispatch/webhooks/shadowfax", async (req, res) => {
+app.post("/dispatch/webhooks/shadowfax", requireJsonWebhookContentType, async (req, res) => {
   try {
     const { handleDispatchWebhook } = await loadDispatch();
     const signature = (req.headers["x-shadowfax-signature"] as string) || "";
-    const rawBody = (req as any).rawBody
-      ? (req as any).rawBody.toString("utf8")
-      : typeof req.body === "string"
-      ? req.body
-      : JSON.stringify(req.body);
+    const rawBodyBuf = (req as any).rawBody;
+    const rawBody = Buffer.isBuffer(rawBodyBuf)
+      ? rawBodyBuf.toString("utf8")
+      : typeof rawBodyBuf === "string"
+        ? rawBodyBuf
+        : typeof req.body === "string"
+          ? req.body
+          : null;
+    if (rawBody === null) {
+      res.status(400).json({ error: "Missing raw webhook body", code: "MISSING_RAW_BODY" });
+      return;
+    }
     await handleDispatchWebhook("shadowfax", rawBody, signature, req.body);
     res.status(200).json({ status: "success" });
   } catch (err: any) {
@@ -2972,15 +3016,22 @@ app.post(
   }
 );
 
-app.post("/porter/webhook", async (req, res) => {
+app.post("/porter/webhook", requireJsonWebhookContentType, async (req, res) => {
   try {
     const { handlePorterWebhook } = await loadPorter();
     const signature = req.headers["x-porter-signature"] as string;
-    const rawBody = (req as any).rawBody
-      ? (req as any).rawBody.toString("utf8")
-      : typeof req.body === "string"
-      ? req.body
-      : JSON.stringify(req.body);
+    const rawBodyBuf = (req as any).rawBody;
+    const rawBody = Buffer.isBuffer(rawBodyBuf)
+      ? rawBodyBuf.toString("utf8")
+      : typeof rawBodyBuf === "string"
+        ? rawBodyBuf
+        : typeof req.body === "string"
+          ? req.body
+          : null;
+    if (rawBody === null) {
+      res.status(400).json({ error: "Missing raw webhook body", code: "MISSING_RAW_BODY" });
+      return;
+    }
     await handlePorterWebhook(rawBody, signature, req.body);
     res.status(200).json({ status: "success" });
   } catch (err: any) {
@@ -3717,6 +3768,13 @@ app.post(
   requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
   validateBody(adjustCoinsSchema),
   async (req: AuthenticatedRequest, res) => {
+    if (!config.loyalty.redemptionEnabled) {
+      res.status(409).json({
+        code: "COIN_REDEMPTION_DISABLED",
+        error: "Grill-Coins redemption and adjustments are disabled.",
+      });
+      return;
+    }
     try {
       const result = await adjustCustomerCoins(
         req.body,
@@ -4711,6 +4769,10 @@ export const pollActivePorterDeliveries = onSchedule(
   },
   async () => {
     assertScheduledRuntime();
+    if (!config.porter.enabled) {
+      console.log("[Porter Polling Worker] Porter retired (PORTER_ENABLED=false) — skipped");
+      return;
+    }
     const { pollActivePorterOrdersWorker } = await loadPorter();
     const { ran, result } = await withSchedulerLock(
       "poll-active-porter",
@@ -4778,6 +4840,49 @@ export const pollActiveShadowfaxDeliveries = onSchedule(
         `[Shadowfax Cancel Worker] Retried ${cancels.retriedCount} of ${cancels.scanned} pending rider cancellations, ${cancels.deadLetteredCount} dead-lettered`
       );
     }
+  }
+);
+
+// Borzo status-poll reconciliation. Borzo retries webhooks at increasing
+// intervals for up to 24h; GET /api/business/1.8/orders is the documented
+// fallback so missed/unconfigured callbacks do not leave bookings stuck.
+// Lazy-imported so `borzo.adapter` and `dispatch.webhooks` stay off the
+// cold-start graph of unrelated HTTP handlers.
+export const pollActiveBorzoDeliveries = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/5 * * * *", // Every 5 minutes
+    timeZone: "Asia/Kolkata",
+    // Up to 25 stale orders per tick, each a provider GET + a transaction:
+    // match Shadowfax/Porter pollers instead of the 60s v2 default.
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    if (!config.borzo.enabled) {
+      console.log("[Borzo Poll Worker] Borzo disabled (BORZO_ENABLED=false) — skipped");
+      return;
+    }
+    const { pollActiveBorzoOrdersWorker } = await import(
+      "./modules/dispatch/borzo.reconcile"
+    );
+    const { ran, result } = await withSchedulerLock(
+      "poll-active-borzo",
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
+      () => pollActiveBorzoOrdersWorker()
+    );
+    if (!ran) {
+      console.log("[Borzo Poll Worker] previous tick still running — skipped");
+      return;
+    }
+    if (result?.skipped) {
+      console.log(`[Borzo Poll Worker] skipped (${result.skipReason})`);
+      return;
+    }
+    console.log(
+      `[Borzo Poll Worker] Polled ${result!.polledCount} orders, updated ${result!.updatedCount}, parked ${result!.parkedCount}`
+    );
   }
 );
 

@@ -125,7 +125,15 @@ import { config } from "../src/config/env";
 const LIVE_SECRET = "whsec_negative_probe_secret";
 
 function mockReqRes(payload: any, signature?: string) {
-  const req: any = { headers: signature ? { "x-razorpay-signature": signature } : {}, body: payload };
+  const rawBody = Buffer.from(JSON.stringify(payload), "utf8");
+  const req: any = {
+    headers: {
+      "content-type": "application/json",
+      ...(signature ? { "x-razorpay-signature": signature } : {}),
+    },
+    rawBody,
+    body: payload,
+  };
   let statusCode = 0;
   let body: any = null;
   const res: any = {
@@ -137,7 +145,6 @@ function mockReqRes(payload: any, signature?: string) {
   return { req, res, out: () => ({ statusCode, body }) };
 }
 
-// Handler falls back to JSON.stringify(req.body) when req.rawBody is absent.
 const sign = (payload: any, secret: string) =>
   crypto.createHmac("sha256", secret).update(JSON.stringify(payload)).digest("hex");
 
@@ -238,5 +245,32 @@ describe("Razorpay webhook rejection (fail-closed)", () => {
     expect(claim.lateDeliveryAt).toBeTruthy();
     // And the delivery was NOT parked as an untrusted ancient event.
     expect(savedDocs["unmatched_payments/ump_evt_stale_probe_1"]).toBeUndefined();
+  });
+
+  it("rejects non-JSON Content-Type with 415 Unsupported Media Type (M9)", async () => {
+    const payload = capturedPayload("evt_non_json_1");
+    const call = mockReqRes(payload, sign(payload, LIVE_SECRET));
+    call.req.headers["content-type"] = "text/plain";
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(415);
+    expect(call.out().body).toMatchObject({ code: "UNSUPPORTED_MEDIA_TYPE" });
+  });
+
+  it("fails closed with 400 when rawBody is missing in live mode without re-serializing req.body (M9)", async () => {
+    const payload = capturedPayload("evt_no_raw_1");
+    const call = mockReqRes(payload, sign(payload, LIVE_SECRET));
+    delete call.req.rawBody;
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(400);
+    expect(call.out().body).toMatchObject({ code: "MISSING_RAW_BODY" });
+  });
+
+  it("accepts +json media types such as application/cloudevents+json (M9)", async () => {
+    const payload = capturedPayload("evt_plus_json_1");
+    const call = mockReqRes(payload, sign(payload, LIVE_SECRET));
+    call.req.headers["content-type"] = "application/cloudevents+json; charset=utf-8";
+    await handleRazorpayWebhook(call.req, call.res);
+    expect([200, 500]).toContain(call.out().statusCode);
+    expect(savedDocs["payment_audits/aud_evt_evt_plus_json_1"]).toBeTruthy();
   });
 });

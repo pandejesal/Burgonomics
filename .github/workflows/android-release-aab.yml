@@ -345,14 +345,14 @@ jobs:
         run: npm run check:budget
         working-directory: ${{ matrix.path }}
 
-      # Release gate (customer): same idea over dist/mobile, the artifact
-      # cap:sync:android just built (test:budget:mobile = check-boot-budget
-      # --dist=dist/mobile). The customer repo's own android lane runs this
-      # before signing; this lane signs from a fresh checkout too, so it must
-      # not ship an over-budget bundle.
+      # Release gate (customer): same idea over dist/mobile, the production
+      # artifact cap:sync:android just built (test:budget:mobile:prod =
+      # check-boot-budget --dist=dist/mobile --profile=production). The customer
+      # repo's own android lane runs this before signing; this lane signs from
+      # a fresh checkout too, so it must not ship an over-budget bundle.
       - name: Release gate -- customer mobile boot budget
         if: ${{ matrix.app == 'customer' }}
-        run: npm run test:budget:mobile
+        run: npm run test:budget:mobile:prod
         working-directory: ${{ matrix.path }}
 
       # Decode the signing keystore ONLY after all app-repo code has run
