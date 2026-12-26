@@ -5,6 +5,7 @@ import { db } from "../../core/firebase";
 import { config, assertLivePaymentsContext } from "../../config/env";
 import { verifyRazorpayWebhookSignature, isSafeDocId } from "../../core/security";
 import { isJsonBodyMediaType } from "../../core/jsonMediaType";
+import { razorpayWebhookEnvelopeSchema } from "../../core/validation";
 import { captureErrorSnapshot } from "../../core/errors";
 import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
@@ -575,7 +576,23 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
     }
   }
 
-  const payload = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+  let rawPayload: unknown;
+  try {
+    rawPayload = Buffer.isBuffer(req.body)
+      ? JSON.parse(req.body.toString("utf8"))
+      : typeof req.body === "string"
+        ? JSON.parse(req.body)
+        : req.body;
+  } catch {
+    res.status(400).json({ error: "Malformed webhook payload", code: "INVALID_JSON" });
+    return;
+  }
+  const parsedPayload = razorpayWebhookEnvelopeSchema.safeParse(rawPayload);
+  if (!parsedPayload.success) {
+    res.status(400).json({ error: "Invalid webhook payload", code: "INVALID_WEBHOOK_PAYLOAD" });
+    return;
+  }
+  const payload = parsedPayload.data as any;
   const event = payload.event;
   // Fail-closed idempotency key: read official `x-razorpay-event-id` header
   // first, falling back to payload.id. A delivery without a valid event id is

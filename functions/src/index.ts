@@ -345,6 +345,9 @@ import {
   settlementReconcileCaptureMonthSchema,
   settlementRetryCaptureRegenerationSchema,
   settlementReleaseStaleClaimSchema,
+  petpoojaStockWebhookEnvelopeSchema,
+  petpoojaMenuSyncWebhookEnvelopeSchema,
+  petpoojaOrderWebhookEnvelopeSchema,
 } from "./core/validation";
 
 // ---------------------------------------------------------------------------
@@ -1964,16 +1967,31 @@ app.post(
   }
 );
 
+async function rejectInvalidPetpoojaWebhook(
+  res: Response,
+  endpoint: "/petpooja/stockWebhook" | "/petpooja/menu-sync" | "/petpooja/webhook"
+): Promise<void> {
+  await auditPetpoojaWebhook({
+    endpoint,
+    outcome: "error",
+    restId: null,
+    detail: "invalid webhook payload shape",
+  });
+  res.status(400).json({ error: "Invalid webhook payload", code: "INVALID_WEBHOOK_PAYLOAD" });
+}
+
+// F6: a stock toggle that was NOT applied must be answered non-2XX (a
+// version conflict or local write failure used to answer 200: a silent
+// 86ing loss). 503 tells Petpooja to redeliver.
+// Auth is the static Bearer token (verifyPetpoojaAuth): an unauthenticated
+// call never reaches this handler at all — it is answered 401 at the gate,
+// so it cannot 86 an item or leave a hint row. The flag is still forwarded
+// strict-boolean so a future wiring change stays default-deny.
 app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
-  const p = req.body || {};
+  const parsed = petpoojaStockWebhookEnvelopeSchema.safeParse(req.body === undefined ? {} : req.body);
+  if (!parsed.success) { await rejectInvalidPetpoojaWebhook(res, "/petpooja/stockWebhook"); return; }
+  const p = parsed.data as any;
   try {
-    // F6: a stock toggle that was NOT applied must be answered non-2XX (a
-    // version conflict or local write failure used to answer 200: a silent
-    // 86ing loss). 503 tells Petpooja to redeliver.
-    // Auth is the static Bearer token (verifyPetpoojaAuth): an unauthenticated
-    // call never reaches this handler at all — it is answered 401 at the gate,
-    // so it cannot 86 an item or leave a hint row. The flag is still forwarded
-    // strict-boolean so a future wiring change stays default-deny.
     const result = await handlePetpoojaStockWebhook(p, {
       authenticated: (req as any).petpoojaAuthenticated === true,
     });
@@ -2025,7 +2043,9 @@ app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, guardPetpoojaReplay, asyn
 // unauthenticated menu-sync trigger is answered 401 at the gate and can never
 // fan out catalog pulls.
 app.post("/petpooja/menu-sync", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
-  const p = req.body || {};
+  const parsed = petpoojaMenuSyncWebhookEnvelopeSchema.safeParse(req.body === undefined ? {} : req.body);
+  if (!parsed.success) { await rejectInvalidPetpoojaWebhook(res, "/petpooja/menu-sync"); return; }
+  const p = parsed.data as any;
   try {
     const result = await handlePetpoojaMenuWebhook(p);
     // A menu PUSH nests the outlet code in `restaurants[0].details.menusharingcode`,
@@ -2080,18 +2100,20 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, guardPetpoojaReplay, async (
   }
 });
 
+// `petpoojaAuthenticated` is set by verifyPetpoojaAuth: true only for a
+// caller that presented the matching static Bearer token. The ONE
+// credential-less admission is the documented bare `{restID}` Get Store
+// Status read, which is marked false and stays read-only. The handler is
+// default-deny, so an absent flag must never read as trusted.
+//
+// The handler answers the documented Get/Update Store Status callbacks
+// itself and hands back that reply, so this route sends the vendor's
+// documented body instead of a bare {"status":"success"}.
 app.post("/petpooja/webhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
-  const p = req.body || {};
+  const parsed = petpoojaOrderWebhookEnvelopeSchema.safeParse(req.body === undefined ? {} : req.body);
+  if (!parsed.success) { await rejectInvalidPetpoojaWebhook(res, "/petpooja/webhook"); return; }
+  const p = parsed.data as any;
   try {
-    // `petpoojaAuthenticated` is set by verifyPetpoojaAuth: true only for a
-    // caller that presented the matching static Bearer token. The ONE
-    // credential-less admission is the documented bare `{restID}` Get Store
-    // Status read, which is marked false and stays read-only. The handler is
-    // default-deny, so an absent flag must never read as trusted.
-    //
-    // The handler answers the documented Get/Update Store Status callbacks
-    // itself and hands back that reply, so this route sends the vendor's
-    // documented body instead of a bare {"status":"success"}.
     const detailed = await handlePetpoojaWebhookDetailed(p, {
       authenticated: (req as any).petpoojaAuthenticated === true,
     });

@@ -4,6 +4,10 @@ import type { DocumentReference } from "firebase-admin/firestore";
 import { config, isDeclaredProduction } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { computeHmacSha256, isSafeDocId, timingSafeEqual } from "../../core/security";
+import {
+  borzoWebhookEnvelopeSchema,
+  shadowfaxWebhookEnvelopeSchema,
+} from "../../core/validation";
 import { db } from "../../core/firebase";
 import { dispatchFCM } from "../notifications/fcm.service";
 import {
@@ -1115,6 +1119,17 @@ export async function handleDispatchWebhook(
     authErr.statusCode = 401;
     throw authErr;
   }
+
+  const envelopeSchema =
+    provider === "borzo" ? borzoWebhookEnvelopeSchema : shadowfaxWebhookEnvelopeSchema;
+  const parsedPayload = envelopeSchema.safeParse(payload);
+  if (!parsedPayload.success) {
+    const badPayloadErr: any = new Error(`Invalid ${provider} webhook payload`);
+    badPayloadErr.statusCode = 400;
+    badPayloadErr.code = "INVALID_WEBHOOK_PAYLOAD";
+    throw badPayloadErr;
+  }
+  payload = parsedPayload.data;
 
   // ---- Provider-aware extraction (real doc payload shapes) ----
   let rawEvent = "";

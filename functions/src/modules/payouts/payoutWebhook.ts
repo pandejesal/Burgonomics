@@ -5,6 +5,7 @@ import { captureErrorSnapshot } from "../../core/errors";
 import { db as defaultDb } from "../../core/firebase";
 import { isSafeDocId, verifyRazorpayWebhookSignature } from "../../core/security";
 import { isJsonBodyMediaType } from "../../core/jsonMediaType";
+import { razorpayXPayoutWebhookEnvelopeSchema } from "../../core/validation";
 import { SETTLEMENT_PAYMENTS } from "../settlements/settlementService";
 import {
   applyGatewayPayoutEntity,
@@ -129,9 +130,9 @@ export async function handleRazorpayXPayoutWebhook(
     return;
   }
 
-  let payload: any;
+  let rawPayload: unknown;
   try {
-    payload = Buffer.isBuffer(req.body)
+    rawPayload = Buffer.isBuffer(req.body)
       ? JSON.parse(req.body.toString("utf8"))
       : typeof req.body === "string"
         ? JSON.parse(req.body)
@@ -140,10 +141,12 @@ export async function handleRazorpayXPayoutWebhook(
     res.status(400).json({ error: "Malformed webhook payload" });
     return;
   }
-  if (!payload || typeof payload !== "object") {
-    res.status(400).json({ error: "Invalid webhook payload" });
+  const parsedPayload = razorpayXPayoutWebhookEnvelopeSchema.safeParse(rawPayload);
+  if (!parsedPayload.success) {
+    res.status(400).json({ error: "Invalid webhook payload", code: "INVALID_WEBHOOK_PAYLOAD" });
     return;
   }
+  const payload = parsedPayload.data as any;
 
   const event = typeof payload.event === "string" ? payload.event.trim() : "";
   const headerEvtId = req.headers["x-razorpay-event-id"];

@@ -1025,6 +1025,145 @@ export const settlementReleaseStaleClaimSchema = z
   })
   .passthrough();
 
+// ---------------------------------------------------------------------------
+// Inbound provider webhook envelope schemas (post-auth / post-HMAC boundary).
+//
+// Each schema rejects non-plain-object JSON values (null, arrays, primitives,
+// class instances) and validates the types of the known envelope keys read by
+// each handler while preserving vendor extensions via `.passthrough()`. No
+// undocumented vendor fields are invented or required here.
+// ---------------------------------------------------------------------------
+
+function isPlainWebhookObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function webhookEnvelopeSchema<T extends z.ZodRawShape>(shape: T) {
+  return z
+    .unknown()
+    .refine(isPlainWebhookObject, "Webhook payload must be a JSON object")
+    .pipe(z.object(shape).passthrough());
+}
+
+const webhookIdScalarSchema = z.union([z.string().max(256), z.number().finite()]);
+const webhookTimestampSchema = z.union([z.number().finite(), z.string().max(64)]);
+const webhookStatusScalarSchema = z.union([
+  z.string().max(128),
+  z.number().finite(),
+  z.boolean(),
+]);
+const webhookCoordScalarSchema = z.union([z.number().finite(), z.string().max(64)]);
+const webhookRecordSchema = z.record(z.string(), z.unknown());
+
+export const razorpayWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  event: z.string().trim().min(1).max(128),
+  id: z.string().max(256).optional(),
+  created_at: webhookTimestampSchema.optional(),
+  payload: webhookRecordSchema.optional(),
+});
+
+// `event` stays optional on RazorpayX payouts so missing/unknown events keep
+// hitting the handler's idempotent `200 { status: "ignored" }` ack path.
+export const razorpayXPayoutWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  event: z.string().max(128).optional(),
+  id: z.string().max(256).optional(),
+  created_at: webhookTimestampSchema.optional(),
+  payload: webhookRecordSchema.optional(),
+});
+
+export const petpoojaStockWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  rest_id: webhookIdScalarSchema.nullable().optional(),
+  restId: webhookIdScalarSchema.nullable().optional(),
+  restID: webhookIdScalarSchema.nullable().optional(),
+  restaurantid: webhookIdScalarSchema.nullable().optional(),
+  item_id: z.union([webhookIdScalarSchema, z.array(z.unknown())]).nullable().optional(),
+  itemID: z.union([webhookIdScalarSchema, z.array(z.unknown())]).nullable().optional(),
+  itemId: z.union([webhookIdScalarSchema, z.array(z.unknown())]).nullable().optional(),
+  in_stock: webhookStatusScalarSchema.nullable().optional(),
+  inStock: webhookStatusScalarSchema.nullable().optional(),
+  type: z.string().max(64).nullable().optional(),
+});
+
+export const petpoojaMenuSyncWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  rest_id: webhookIdScalarSchema.nullable().optional(),
+  restId: webhookIdScalarSchema.nullable().optional(),
+  restID: webhookIdScalarSchema.nullable().optional(),
+  restaurantid: webhookIdScalarSchema.nullable().optional(),
+  restaurantId: webhookIdScalarSchema.nullable().optional(),
+  restaurant_id: webhookIdScalarSchema.nullable().optional(),
+  restaurants: z.array(z.unknown()).nullable().optional(),
+  items: z.array(z.unknown()).nullable().optional(),
+  success: webhookStatusScalarSchema.nullable().optional(),
+  status: webhookStatusScalarSchema.nullable().optional(),
+  message: z.string().max(1000).nullable().optional(),
+});
+
+export const petpoojaOrderWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  rest_id: webhookIdScalarSchema.nullable().optional(),
+  restId: webhookIdScalarSchema.nullable().optional(),
+  restID: webhookIdScalarSchema.nullable().optional(),
+  restaurantid: webhookIdScalarSchema.nullable().optional(),
+  order_id: webhookIdScalarSchema.nullable().optional(),
+  orderID: webhookIdScalarSchema.nullable().optional(),
+  clientOrderID: webhookIdScalarSchema.nullable().optional(),
+  client_order_id: webhookIdScalarSchema.nullable().optional(),
+  petpooja_order_id: webhookIdScalarSchema.nullable().optional(),
+  status: webhookStatusScalarSchema.nullable().optional(),
+  order_status: webhookStatusScalarSchema.nullable().optional(),
+  store_status: webhookStatusScalarSchema.nullable().optional(),
+  storeStatus: webhookStatusScalarSchema.nullable().optional(),
+  cancel_reason: z.string().max(1000).nullable().optional(),
+});
+
+export const borzoWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  event: z.string().max(128).nullable().optional(),
+  event_type: z.string().max(128).nullable().optional(),
+  type: z.string().max(128).nullable().optional(),
+  status: z.string().max(128).nullable().optional(),
+  event_datetime: webhookTimestampSchema.nullable().optional(),
+  order: webhookRecordSchema.nullable().optional(),
+  delivery: webhookRecordSchema.nullable().optional(),
+  order_id: webhookIdScalarSchema.nullable().optional(),
+  provider_order_id: webhookIdScalarSchema.nullable().optional(),
+  delivery_id: webhookIdScalarSchema.nullable().optional(),
+  client_order_id: webhookIdScalarSchema.nullable().optional(),
+  request_id: webhookIdScalarSchema.nullable().optional(),
+  merchant_order_id: webhookIdScalarSchema.nullable().optional(),
+  order_ref: webhookIdScalarSchema.nullable().optional(),
+  correlation_id: webhookIdScalarSchema.nullable().optional(),
+});
+
+export const shadowfaxWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  order_status: z.string().max(128).nullable().optional(),
+  event: z.string().max(128).nullable().optional(),
+  event_type: z.string().max(128).nullable().optional(),
+  type: z.string().max(128).nullable().optional(),
+  status: z.string().max(128).nullable().optional(),
+  timestamp: webhookTimestampSchema.nullable().optional(),
+  sfx_order_id: webhookIdScalarSchema.nullable().optional(),
+  order_id: webhookIdScalarSchema.nullable().optional(),
+  provider_order_id: webhookIdScalarSchema.nullable().optional(),
+  delivery_id: webhookIdScalarSchema.nullable().optional(),
+  client_order_id: webhookIdScalarSchema.nullable().optional(),
+  COID: webhookIdScalarSchema.nullable().optional(),
+  request_id: webhookIdScalarSchema.nullable().optional(),
+  merchant_order_id: webhookIdScalarSchema.nullable().optional(),
+  order_ref: webhookIdScalarSchema.nullable().optional(),
+  rider_latitude: webhookCoordScalarSchema.nullable().optional(),
+  rider_longitude: webhookCoordScalarSchema.nullable().optional(),
+});
+
+export const porterWebhookEnvelopeSchema = webhookEnvelopeSchema({
+  event: z.string().max(128).nullable().optional(),
+  order_id: webhookIdScalarSchema.nullable().optional(),
+  request_id: z.string().max(256).nullable().optional(),
+  driver_details: webhookRecordSchema.nullable().optional(),
+  driver: webhookRecordSchema.nullable().optional(),
+  rider: webhookRecordSchema.nullable().optional(),
+});
+
 export function validateBody<T>(schema: z.ZodType<T>) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const parsed = schema.safeParse(req.body);

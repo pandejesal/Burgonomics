@@ -17,6 +17,7 @@ import {
   isSafeDocId,
 } from "../../core/security";
 import { captureErrorSnapshot } from "../../core/errors";
+import { porterWebhookEnvelopeSchema } from "../../core/validation";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
 import { assertOnlineOrderPaid } from "../orders/paymentGate";
 import { isCourierCashDelivery } from "../dispatch/providers/cashCollection";
@@ -1408,6 +1409,15 @@ export async function handlePorterWebhook(
     authErr.statusCode = 401;
     throw authErr;
   }
+
+  const parsedPayload = porterWebhookEnvelopeSchema.safeParse(payload);
+  if (!parsedPayload.success) {
+    const badPayloadErr: any = new Error("Invalid Porter webhook payload");
+    badPayloadErr.statusCode = 400;
+    badPayloadErr.code = "INVALID_WEBHOOK_PAYLOAD";
+    throw badPayloadErr;
+  }
+  payload = parsedPayload.data;
 
   const rawEvent = payload.event;
   const event = normalizePorterEvent(rawEvent);
