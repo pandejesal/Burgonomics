@@ -1077,5 +1077,42 @@ describe("legacy tax-model classification (transition)", () => {
       new Set([false])
     );
   });
+
+  it("rounds sub-paise amounts half-up via decimal strings (parity with taxAmounts)", () => {
+    const item = (amount: string) => ({
+      final_price: "1.005",
+      quantity: "1",
+      gst_liability: "restaurant" as const,
+      item_tax: [{ id: "11", amount }],
+    });
+    expect(restaurantLiableItemTax([item("1.005")], "11")).toBe(1.01);
+    const result = petpoojaFinancials({
+      items: [item("1.005")],
+      discount: 0,
+      packagingFee: 0,
+      deliveryFee: 0,
+      customerTotal: 2.02,
+      isDelivery: false,
+      restaurantDelivery: false,
+      paymentType: "COD",
+      taxIncluded: false,
+      chargeTax: 1.005,
+    });
+    expect(result.taxTotal).toBe("2.02");
+    expect(result.total).toBe("3.03");
+    expect(result.collect_cash).toBe("3.03");
+  });
+
+  it.each(["", "   ", "-1", "abc", true, null])(
+    "refuses invalid financial input %j with BLOCKED_CONFIGURATION",
+    (bad) => {
+      expect(() =>
+        restaurantLiableItemTax(
+          [{ final_price: "1.00", quantity: "1", item_tax: [{ id: "11", amount: bad as any }] }],
+          "11"
+        )
+      ).toThrow(/BLOCKED_CONFIGURATION: invalid item tax/);
+    }
+  );
 });
 

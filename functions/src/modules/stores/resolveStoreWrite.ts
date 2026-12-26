@@ -358,7 +358,8 @@ export interface ResolveStoreWriteResult {
 export async function resolveStoreWrite(
   storeId: string,
   publicDoc: unknown,
-  actorUid: string
+  actorUid: string,
+  actorEmail?: string | null
 ): Promise<ResolveStoreWriteResult> {
   if (typeof storeId !== "string" || !storeId.trim()) {
     throw new ResolveStoreWriteError(400, "INVALID_STORE_ID", "A store id is required.");
@@ -506,6 +507,24 @@ export async function resolveStoreWrite(
       "STORE_WRITE_UNAVAILABLE",
       "Store write could not be made atomically — nothing was saved."
     );
+  }
+  // Best-effort audit mirroring storeStatus.ts (`store_status_changed`): the
+  // committed storefront replacement stays committed if audit storage fails.
+  try {
+    const { writeAuditLog } = await import("../audit/auditLog");
+    await writeAuditLog({
+      actorUid,
+      actorEmail: actorEmail ?? null,
+      action: "store_write_resolved",
+      targetType: "store",
+      targetId: cleanStoreId,
+      metadata: {
+        branchId: result.branchId,
+        closurePreserved: result.closurePreserved,
+      },
+    });
+  } catch (err: any) {
+    console.warn("[Stores] resolveWrite audit write failed (non-blocking):", err?.message || err);
   }
   return result;
 }

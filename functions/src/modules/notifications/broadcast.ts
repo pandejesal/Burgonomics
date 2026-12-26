@@ -123,8 +123,14 @@ export interface BroadcastResult {
   consentUnresolved: number;
   /** Devices withheld because their canonical device_prefs read failed. */
   prefsUnreadableSuppressedCount: number;
+  /** Ownerless legacy devices withheld because marketing consent cannot be proven or withdrawn. */
+  ownerlessSuppressedCount: number;
   /** Non-PII reason when the wave was suppressed instead of sent. */
-  blockedReason?: "marketing_consent_withdrawn" | "consent_unreadable" | "prefs_unreadable";
+  blockedReason?:
+    | "marketing_consent_withdrawn"
+    | "consent_unreadable"
+    | "prefs_unreadable"
+    | "ownerless_device";
   legacyUnresolved: number;
   /** Raw resume cursor — response-only, so the caller can start the next wave. Never persist it. */
   nextCursor: string | null;
@@ -306,15 +312,22 @@ export async function broadcastToDevices(
   let consentSuppressedCount = 0;
   let consentUnreadableSuppressedCount = 0;
   let prefsUnreadableSuppressedCount = 0;
+  let ownerlessSuppressedCount = 0;
   let legacyUnresolved = 0;
   let customerEligible = 0;
   let staffDevices = 0;
 
   for (const device of waveDevices) {
     if (device.staff) staffDevices += 1;
-    const decision = device.uid
-      ? consentByUid.get(device.uid) ?? "absent"
-      : "absent";
+    if (!device.uid) {
+      // Ownerless legacy tokens have no account owner, so DPDP marketing
+      // consent (users/{uid}/consent_state/marketing) cannot be checked or
+      // withdrawn. Fail closed for promotional broadcasts.
+      ownerlessSuppressedCount += 1;
+      suppressedCount += 1;
+      continue;
+    }
+    const decision = consentByUid.get(device.uid) ?? "absent";
     const consentWithdrawn = blocksSend(decision);
     const consentUnreadable = blocksPromotionalSend(decision) && !consentWithdrawn;
     if (consentWithdrawn || consentUnreadable) {
@@ -352,10 +365,16 @@ export async function broadcastToDevices(
     if (consentUnreadableSuppressedCount > 0) blockedReason = "consent_unreadable";
     else if (prefsUnreadableSuppressedCount > 0) blockedReason = "prefs_unreadable";
     else if (consentSuppressedCount > 0) blockedReason = "marketing_consent_withdrawn";
+    else if (ownerlessSuppressedCount > 0) blockedReason = "ownerless_device";
   }
   if (consentUnresolved > 0 || prefsReadFailedKeys.size > 0) {
     console.warn(
       `[Broadcast] promotional fail-closed: ${consentUnresolved} consent state read(s) unreadable, ${prefsReadFailedKeys.size} device prefs read(s) unreadable`
+    );
+  }
+  if (ownerlessSuppressedCount > 0) {
+    console.warn(
+      `[Broadcast] promotional fail-closed: ${ownerlessSuppressedCount} ownerless legacy device token(s) suppressed`
     );
   }
 
@@ -466,6 +485,7 @@ export async function broadcastToDevices(
     consentUnreadableSuppressedCount,
     consentUnresolved,
     prefsUnreadableSuppressedCount,
+    ownerlessSuppressedCount,
     ...(blockedReason ? { blockedReason } : {}),
     legacyUnresolved,
   };

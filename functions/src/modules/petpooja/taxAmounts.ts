@@ -47,7 +47,7 @@ export class InvalidPetpoojaTaxAmountError extends BlockedConfigurationError {
  * half-up. Float multiplication would send 1.005 to 100 paise (100.4999...),
  * and adding Number.EPSILON cannot recover the lost half-paise.
  */
-function taxAmountToPaise(amount: unknown): number {
+export function taxAmountToPaise(amount: unknown): number {
   let representation: string;
   if (typeof amount === "number") {
     if (!Number.isFinite(amount) || amount < 0) throw new InvalidPetpoojaTaxAmountError(amount);

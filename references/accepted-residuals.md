@@ -471,3 +471,65 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   exceeded by ~277 B.
 - **Next step / owner:** optional recalibration after owner supplies production
   mobile env; no launch blocker.
+
+## 29. Wave C7 residual triage — P-79/P-82/P-83/P-84/P-85 (2026-12-27)
+
+Records which items from the five residual ledger rows were fixed in code on
+2026-12-27 and which stay deliberately accepted pending product, vendor, schema,
+or live-deploy decisions (no invented vendor facts, no unapproved schema/index
+changes, no authz weakening):
+
+- **P-79 (Notifications):**
+  - **Fixed in code:** direct staff sends no longer ship a phantom `unread+1`
+    APNs/webpush badge when `persistInboxDoc` fails (`fcm.service.ts`);
+    ownerless legacy `device_tokens` rows (no `userId`) now fail closed on
+    promotional broadcasts (`broadcast.ts`, `ownerlessSuppressedCount`,
+    `blockedReason: "ownerless_device"`).
+  - **Accepted residuals:** staff topic broadcasts write no inbox rows (needs
+    fan-out design, §4 above); no broadcast request `idempotencyKey` (needs
+    idempotency ledger + TTL/replay policy); 25k-doc `device_tokens` ledger walk
+    cap (`BROADCAST_MAX_PAGES = 50 * 500`, logs warning); `markNotificationsRead`
+    helper has no HTTP route/caller; direct multicast triggers in `triggers.ts`
+    omit APNs `badge` (would add extra `.count()` reads + mock churn across
+    trigger tests).
+- **P-82 (Petpooja webhook/stock):**
+  - **Fixed in code:** `financials.paise()` now delegates to exported
+    `taxAmountToPaise` (`taxAmounts.ts`) for exact decimal-string half-up
+    conversion (`1.005` → `101` paise), preserving `BlockedConfigurationError`
+    messages. (`payments/pricing.engine.ts` was left untouched to preserve its
+    pinned checkout/snapshot parity test.)
+  - **Accepted residuals:** no replay/ordering guard on stock/86ing (no vendor
+    sequence field exists); permanent stock parks still answer 503 (deliberate
+    test-pinned trade-off); crashed replay claims still hold 409 up to 30 min
+    (vendor-visible lease semantics); missing-order callback still ACKs 200 with
+    best-effort audit row. Verify live behavior on HL Road site day.
+- **P-83 (Dispatch):**
+  - **Accepted residuals:** legacy id-only `dispatch_order_map` is still written
+    alongside `dispatch_order_map_provider/{provider}_{id}` for older readers
+    (new readers prefer the qualified row); `branches.servicedRadiusKm` stays
+    unused (`DEFAULT_SERVICED_RADIUS_KM = 8.0`, product decision); out-of-order
+    events have no in-app recovery UI (feature decision); ready-signal DLQ
+    alerts ops only, not branch FCM (policy/UX decision); Borzo weight cap and
+    insurance field remain vendor-unconfirmed (`enabled: false`).
+- **P-84 (App/backend low residuals):**
+  - **Fixed in code:** `/admin/stores/resolveWrite` now writes a best-effort
+    `store_write_resolved` row to `admin_audit_logs` (`actorUid`, `actorEmail`,
+    `targetId`, `branchId`, `closurePreserved`), mirroring `store_status_changed`
+    (`resolveStoreWrite.ts` / `resolveStoreWriteRoute.ts`).
+  - **Accepted residuals:** regional `chats` `where('branchId','in',...)`
+    collection list stays 403 by Firestore list-rule semantics (needs a
+    per-branch directory/index design + emulator proof); Partner branch board
+    reads `createdAt`-only (`placedAt`-only lane requires an owner-approved
+    composite index deploy); KDS scope-switch arrival-cue race (deliberately
+    primes first owned snapshot silently so scope switches never re-chime
+    pre-existing tickets; alarm count still arms); 6 candidate unused composite
+    indexes require owner console review; staging `str_001` `hours: null` is
+    staging data, not code.
+- **P-85 (Legacy Netlify & superseded docs):**
+  - **Verified clean (doc updated):** `PRODUCTION_RUNBOOK.md:732` updated to
+    reflect that 0 tracked `*netlify*` files exist in root,
+    `burgonomics-foundation-core`, or `burgonomics-partner`; legacy code remains
+    only in gitignored `_archive/netlify-legacy/` (not deployed). Both
+    `CLIENT_HANDOVER_AND_KEYS.md` (gitignored, listed in `LOCAL_ONLY_DOCS`) and
+    `client-handover/ANDROID_APK_HANDOVER.md` (tracked) already carry explicit
+    do-not-send superseded headers.

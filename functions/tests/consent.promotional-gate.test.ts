@@ -307,6 +307,44 @@ describe("broadcast: a recorded marketing withdrawal suppresses the account", ()
       status: "no_eligible_devices",
     });
   });
+
+  it("fails closed for ownerless legacy tokens on promotional broadcasts", async () => {
+    h.devices.push({ token: "tok_ownerless" });
+    const result = await broadcastToDevices(
+      { title: "Offer", body: "Today only", purpose: "offers" },
+      CALLER
+    );
+    expect(h.sendMulticastFcm).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "no_eligible_devices",
+      eligible: 0,
+      suppressedCount: 1,
+      suppressedAll: true,
+      ownerlessSuppressedCount: 1,
+      consentSuppressedCount: 0,
+      consentUnresolved: 0,
+      blockedReason: "ownerless_device",
+    });
+  });
+
+  it("delivers to owned devices while withholding ownerless legacy tokens", async () => {
+    h.devices.push(
+      { token: "tok_ownerless" },
+      { token: "tok_owned", userId: "cust_owned" }
+    );
+    const result = await broadcastToDevices(
+      { title: "Offer", body: "Today only", purpose: "offers" },
+      CALLER
+    );
+    expect(h.sends).toHaveLength(1);
+    expect(h.sends[0].tokens).toEqual(["tok_owned"]);
+    expect(result).toMatchObject({
+      targeted: 2,
+      eligible: 1,
+      suppressedCount: 1,
+      ownerlessSuppressedCount: 1,
+    });
+  });
 });
 
 describe("send gate: a direct promotional send honours the withdrawal too", () => {

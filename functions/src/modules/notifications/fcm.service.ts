@@ -215,16 +215,17 @@ export async function dispatchFCMWithReport(
   // counted), else count the recipient inbox now, else legacy 1. System sends
   // are badge-0 ONLY (contract §2) — never derive or accept a nonzero badge.
   const isSystem = approved.kind === "system";
+  let countedUnread: number | undefined;
   let effectiveBadge: number | undefined = isSystem
     ? 0
     : typeof badge === "number"
       ? badge
       : undefined;
   if (!isSystem && typeof badge !== "number" && approved.recipientUid) {
-    const counted = await getUnreadCount(approved.recipientUid);
+    countedUnread = await getUnreadCount(approved.recipientUid);
     // +1: this dispatch writes its inbox doc below, so count the doc about
     // to land (capped at 99 like getUnreadCount).
-    effectiveBadge = Math.min(counted + 1, 99);
+    effectiveBadge = Math.min(countedUnread + 1, 99);
   }
 
   const basePayload = {
@@ -340,8 +341,20 @@ export async function dispatchFCMWithReport(
           })
         : null;
 
+    // If the inbox row did not persist, drop the speculative +1 so the device
+    // badge stays aligned with the unread rows that actually exist.
+    const staffPayload =
+      typeof badge !== "number" && typeof countedUnread === "number" && inbox && !inbox.persisted
+        ? {
+            ...basePayload,
+            ...buildParityExtras(title, safeBody, {
+              badge: Math.min(countedUnread, 99),
+            }),
+          }
+        : basePayload;
+
     const delivered = await sendFcmMessage(
-      { ...basePayload, token },
+      { ...staffPayload, token },
       {
         purpose: STAFF_PURPOSE,
         actor: params.actor,

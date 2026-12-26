@@ -262,7 +262,8 @@ export async function handleResolveStoreWrite(
     const result = await resolveStoreWrite(
       typeof body?.storeId === "string" ? body.storeId : "",
       body?.publicDoc,
-      req.user?.uid ?? ""
+      req.user?.uid ?? "",
+      req.user?.email ?? null
     );
     res.status(200).json(result);
   } catch (error: unknown) {

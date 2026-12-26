@@ -47,6 +47,7 @@
 
 import { BlockedConfigurationError } from "./blockedConfiguration";
 import { GST_RATE } from "../payments/taxRates";
+import { taxAmountToPaise } from "./taxAmounts";
 
 export { BlockedConfigurationError };
 
@@ -178,12 +179,14 @@ function paise(value: number | string, field: string): number {
   if (value === "" || typeof value === "boolean" || value == null) {
     throw new BlockedConfigurationError(`BLOCKED_CONFIGURATION: invalid ${field}`);
   }
-  const amount = Number(value);
-  const minor = Math.round(amount * 100);
-  if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(minor)) {
+  if (typeof value !== "number" && typeof value !== "string") {
     throw new BlockedConfigurationError(`BLOCKED_CONFIGURATION: invalid ${field}`);
   }
-  return minor;
+  try {
+    return taxAmountToPaise(value);
+  } catch {
+    throw new BlockedConfigurationError(`BLOCKED_CONFIGURATION: invalid ${field}`);
+  }
 }
 
 export interface FinancialItem {

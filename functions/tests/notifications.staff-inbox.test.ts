@@ -397,6 +397,20 @@ describe("a failed inbox write is honest, never fatal", () => {
     // no-op that would make the assertions above vacuous.
     expect(h.inboxAttempts()).toBe(1);
   });
+
+  it("drops the speculative +1 APNs badge when the inbox write fails", async () => {
+    h.setUnreadCount(3);
+    const okReport = await dispatchFCMWithReport(directStaffParams());
+    expect(okReport.inboxPersisted).toBe(true);
+    expect((h.send.mock.calls[0] as unknown as Array<any>)[0]?.apns?.payload?.aps?.badge).toBe(4);
+
+    h.send.mockClear();
+    h.setFailInboxWrite(true);
+    const failReport = await dispatchFCMWithReport(directStaffParams());
+    expect(failReport.delivered).toBe(true);
+    expect(failReport.inboxPersisted).toBe(false);
+    expect((h.send.mock.calls[0] as unknown as Array<any>)[0]?.apns?.payload?.aps?.badge).toBe(3);
+  });
 });
 
 describe("direct staff send re-proves token ownership before transport", () => {

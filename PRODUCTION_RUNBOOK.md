@@ -729,7 +729,7 @@ secret/variable names are in `client-handover/HL_ROAD_LAUNCH_RUNBOOK.md` §2.6.
    call): `orders` create-rule field mask (requires clients to stop sending
    `totals` first), `device_tokens` ownership binding, App Check native
    (Play Integrity plugin), web-push topic subscription for ticket alerts.
-3. Remove `*/netlify/functions` once Firebase Functions serve all traffic.
+3. ~~Remove `*/netlify/functions` once Firebase Functions serve all traffic.~~ **Archived (verified 2026-12-27):** 0 tracked `*netlify*` files remain in root, `burgonomics-foundation-core`, or `burgonomics-partner`; legacy code sits only in gitignored `_archive/netlify-legacy/` (not deployed).
 4. App Check enforcement, web-push client, branch-topic subscriptions (FCM gaps).
 5. Blaze app: not started (§1).
 

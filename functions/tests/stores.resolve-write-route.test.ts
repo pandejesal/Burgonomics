@@ -18,7 +18,8 @@ const OWNER = "owner_uid";
 const harness = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const writes: Array<{ path: string; data: any }> = [];
-  const authState: { uid?: string } = { uid: undefined };
+  const auditWrites: Array<{ collection: string; data: any }> = [];
+  const authState: { uid?: string; email?: string } = { uid: undefined, email: undefined };
   const clone = (value: any) =>
     value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const refs = new Map<string, any>();
@@ -53,7 +54,13 @@ const harness = vi.hoisted(() => {
   };
 
   const mockDb: any = {
-    collection: (collection: string) => ({ doc: (id: string) => docRef(collection, id) }),
+    collection: (collection: string) => ({
+      doc: (id: string) => docRef(collection, id),
+      add: vi.fn(async (data: any) => {
+        auditWrites.push({ collection, data: clone(data) });
+        return { id: `audit_${auditWrites.length}` };
+      }),
+    }),
     runTransaction: vi.fn(async (fn: any) => fn(tx)),
   };
 
@@ -63,7 +70,7 @@ const harness = vi.hoisted(() => {
   // activation read (stores.resolve-write.test.ts).
   const requireRole = vi.fn((_roles: string[]) => (_req: any, _res: any, next: any) => next());
 
-  return { savedDocs, writes, authState, mockDb, tx, requireRole };
+  return { savedDocs, writes, auditWrites, authState, mockDb, tx, requireRole };
 });
 
 vi.mock("firebase-admin", () => {
@@ -105,7 +112,12 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 // Firebase Auth, so the route guard and the service's own checks are the subjects.
 vi.mock("../src/core/middleware", () => ({
   requireAuth: (req: any, _res: any, next: any) => {
-    if (harness.authState.uid) req.user = { uid: harness.authState.uid };
+    if (harness.authState.uid) {
+      req.user = {
+        uid: harness.authState.uid,
+        ...(harness.authState.email ? { email: harness.authState.email } : {}),
+      };
+    }
     next();
   },
   requireRole: harness.requireRole,
@@ -237,7 +249,9 @@ async function dispatch(route: RegisteredRoute, requestBody: unknown = body) {
 beforeEach(() => {
   for (const key of Object.keys(harness.savedDocs)) delete harness.savedDocs[key];
   harness.writes.length = 0;
+  harness.auditWrites.length = 0;
   harness.authState.uid = undefined;
+  harness.authState.email = undefined;
   harness.tx.get.mockClear();
   harness.tx.set.mockClear();
   seed();
@@ -277,6 +291,7 @@ describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
   it("lets the authorized brand owner reach the service and commit one write", async () => {
     const route = register();
     harness.authState.uid = OWNER;
+    harness.authState.email = "owner@burgonomics.in";
     const { req, res } = await dispatch(route);
     expect(req.user?.uid).toBe(OWNER);
     expect(res.statusCode).toBe(200);
@@ -292,6 +307,18 @@ describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
     expect(publicWrites).toHaveLength(1);
     expect(publicWrites[0].data.isOpen).toBe(false);
     expect(harness.writes.map((w) => w.path)).toContain(`admin_stores_private/${STORE}`);
+    expect(harness.auditWrites).toHaveLength(1);
+    expect(harness.auditWrites[0]).toMatchObject({
+      collection: "admin_audit_logs",
+      data: {
+        actorUid: OWNER,
+        actorEmail: "owner@burgonomics.in",
+        action: "store_write_resolved",
+        targetType: "store",
+        targetId: STORE,
+        metadata: { branchId: BRANCH, closurePreserved: true },
+      },
+    });
   });
 });
 

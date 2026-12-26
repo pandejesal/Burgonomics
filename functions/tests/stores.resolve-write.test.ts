@@ -22,7 +22,8 @@ const harness = vi.hoisted(() => {
   const txReads: string[] = [];
   const directReads: string[] = [];
   const writes: Array<{ path: string; data: any }> = [];
-  const counters = { transactions: 0 };
+  const auditWrites: Array<{ collection: string; data: any }> = [];
+  const counters = { transactions: 0, failAudit: false };
 
   const clone = (value: any) =>
     value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -65,14 +66,21 @@ const harness = vi.hoisted(() => {
   };
 
   const mockDb: any = {
-    collection: (collection: string) => ({ doc: (id: string) => docRef(collection, id) }),
+    collection: (collection: string) => ({
+      doc: (id: string) => docRef(collection, id),
+      add: vi.fn(async (data: any) => {
+        if (counters.failAudit) throw new Error("audit store unavailable");
+        auditWrites.push({ collection, data: clone(data) });
+        return { id: `audit_${auditWrites.length}` };
+      }),
+    }),
     runTransaction: vi.fn(async (fn: any) => {
       counters.transactions += 1;
       return fn(tx);
     }),
   };
 
-  return { mockDb, savedDocs, txReads, directReads, writes, counters, tx };
+  return { mockDb, savedDocs, txReads, directReads, writes, auditWrites, counters, tx };
 });
 
 vi.mock("firebase-admin", () => {
@@ -212,7 +220,9 @@ beforeEach(() => {
   harness.txReads.length = 0;
   harness.directReads.length = 0;
   harness.writes.length = 0;
+  harness.auditWrites.length = 0;
   harness.counters.transactions = 0;
+  harness.counters.failAudit = false;
   harness.tx.get.mockClear();
   harness.tx.set.mockClear();
   seedClosedOutlet();
@@ -590,5 +600,44 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
       })
     ).toBe(false);
     expect(reopened.isOpen).toBe(true);
+  });
+
+  it("writes a store_write_resolved audit row with actor and closure metadata", async () => {
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER, "owner@burgonomics.in");
+    expect(result.closurePreserved).toBe(true);
+    expect(harness.auditWrites).toHaveLength(1);
+    expect(harness.auditWrites[0]).toMatchObject({
+      collection: "admin_audit_logs",
+      data: {
+        actorUid: OWNER,
+        actorEmail: "owner@burgonomics.in",
+        action: "store_write_resolved",
+        targetType: "store",
+        targetId: STORE,
+        metadata: { branchId: BRANCH, closurePreserved: true },
+      },
+    });
+  });
+
+  it("does not fail the committed store write when audit storage throws", async () => {
+    harness.counters.failAudit = true;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const result = await resolveStoreWrite(STORE, publicEdit(), OWNER, "owner@burgonomics.in");
+      expect(result.success).toBe(true);
+      expect(publicWrite().data.isOpen).toBe(false);
+      expect(harness.auditWrites).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("writes no audit row when resolveStoreWrite refuses the caller", async () => {
+    await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit(), OTHER_OWNER, "other@burgonomics.in"),
+      403,
+      "FORBIDDEN"
+    );
+    expect(harness.auditWrites).toEqual([]);
   });
 });
