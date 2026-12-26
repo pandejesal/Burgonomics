@@ -141,8 +141,39 @@ STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
 Production is a separate opt-in in every mode: `BACKFIRE_PROJECT=burgonomics-prod`
 AND `BACKFILL_PROD_CONFIRM=yes`; any other project id is refused before a
 Firebase app or client is created. The CLI uses the named app
-`admin-stores-pii-backfill-<project>`, never the default app. Do NOT run this
-against production without reviewing the plan output first.
+`admin-stores-pii-backfill-<project>`, never the default app. Also runnable via
+`npm --prefix functions run backfill:admin-stores-pii`. Existing keys on
+`admin_stores_private` (including explicit `[]`/`null`) are preserved and
+never overwritten by stale legacy public values. Do NOT run this against
+production without reviewing the plan output first.
+
+## Product margin fields out of `products` (`productsCostPriceMigration.ts`)
+
+One-off, reviewed move of `costPrice` off the anonymously-readable
+`products/*` documents into the brand-only `products_private/*`, then
+`FieldValue.delete()` of `costPrice` from `products`. Re-reads both public and
+private docs at apply time so a newer value already stored on
+`products_private` (including explicit `null`) is never overwritten, and
+rollback restores into `products_private` ONLY — never back onto `products`.
+Legacy `menu/{branchId}/items` and `menu_items` docs are rules-blocked from
+new/modified `costPrice` writes, but are NOT migrated by this script (inspect
+separately during rollout).
+
+```bash
+# Dry run (default; zero writes, field NAMES only — never values)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=plan npm --prefix functions run backfill:products-cost-price
+
+# Reviewed apply (receipt with removed VALUES written BEFORE the first write)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./products-cost-price-receipt.json \
+  npm --prefix functions run backfill:products-cost-price
+
+# Rollback (restores copied fields into products_private ONLY)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./products-cost-price-receipt.json \
+  npm --prefix functions run backfill:products-cost-price
+```
 
 ## Retired capture refunds: ops side (`retireRefundedCaptureOps.ts`)
 

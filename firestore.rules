@@ -856,6 +856,21 @@ service cloud.firestore {
 
     // Canonical menu (both apps read; branch staff 86-ing writes).
     // Staff may only touch availability fields — never prices or identity.
+    // P-57: margin data (`costPrice`) must never be planted or updated on any
+    // world-readable menu document — even by brand roles. Existing legacy
+    // values remain readable for emergency non-cost edits (e.g. 86ing) and
+    // can be deleted (via FieldValue.delete() or full replacement omitting the
+    // key) until `scripts/backfill/productsCostPriceMigration.ts` runs. The
+    // brand-only home is `products_private/{productId}`.
+    function costPriceAbsentOnCreate() {
+      return !('costPrice' in request.resource.data);
+    }
+
+    function costPriceNotWrittenOrRemoved() {
+      return !('costPrice' in request.resource.data)
+        || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['costPrice']);
+    }
+
     match /products/{productId} {
       allow read: if true;
       // Branch-owner create keeps price/name/description/category fields
@@ -868,8 +883,9 @@ service cloud.firestore {
       // discountPercentage), or a fabricated petpoojaItemId — the combo
       // builder itself refuses to fabricate one because a fake id in the
       // shared id space could 86 an unrelated POS item (see its Loop-6
-      // comment). Brand-owner creates are unrestricted (catalog imports).
-      allow create: if isBrandOwner() || (
+      // comment). Brand-owner creates are unrestricted except `costPrice`
+      // (which belongs in `products_private/{productId}`).
+      allow create: if (isBrandOwner() && costPriceAbsentOnCreate()) || (
         // Only an outlet OWNER (not branch_staff) may mint a product: the
         // combo builder creates client-priced products, and branch_staff must
         // not be able to plant a cheap sellable combo. Staff keep 86/stock
@@ -928,7 +944,7 @@ service cloud.firestore {
           'delistedFromPos', 'delistedAt'
         ])
       );
-      allow update: if isBrandOwner() || (
+      allow update: if (isBrandOwner() && costPriceNotWrittenOrRemoved()) || (
         isBranchOwner() &&
         ownsBranch(resource.data.branchId) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -994,9 +1010,21 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // P-57: brand-only half of a product record (margin data such as
+    // `costPrice`). World-readable `products/{productId}` refuses new or
+    // modified `costPrice` for every client role, including brand owners;
+    // guests, customers, and non-brand staff have no access here.
+    // Migration: `scripts/backfill/productsCostPriceMigration.ts` (plan|apply|
+    // rollback, separate production confirm, receipt required to apply).
+    match /products_private/{productId} {
+      allow read, write: if isBrandOwner();
+    }
+
     match /menu_items/{docId} {
       allow read: if true;
-      allow write: if isBrandOwner();
+      allow create: if isBrandOwner() && costPriceAbsentOnCreate();
+      allow update: if isBrandOwner() && costPriceNotWrittenOrRemoved();
+      allow delete: if isBrandOwner();
     }
 
     // Per-branch synced menu (partner app: sync + availability toggles).
@@ -1064,11 +1092,11 @@ service cloud.firestore {
 
     match /menu/{branchId}/items/{itemId} {
       allow read: if true;
-      allow create: if isBrandOwner() || (
+      allow create: if (isBrandOwner() && costPriceAbsentOnCreate()) || (
         ownsBranch(branchId) &&
         !request.resource.data.keys().hasAny(menuItemMaskedKeys())
       );
-      allow update: if isBrandOwner() || (
+      allow update: if (isBrandOwner() && costPriceNotWrittenOrRemoved()) || (
         ownsBranch(branchId) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(menuItemMaskedKeys())
       );

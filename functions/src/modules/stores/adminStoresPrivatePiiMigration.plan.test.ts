@@ -1,13 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import {
+  PRIVATE_COLLECTION,
   PRIVATE_FIELDS,
   PRODUCTION_PROJECT,
+  SOURCE_COLLECTION,
   STAGING_PROJECT,
+  applyAdminStoresPrivatePiiMigration,
   assertMigrationTarget,
   mode,
   planAdminStorePiiMigration,
   planAdminStoresPrivatePiiMigration,
   publicPlan,
+  rollbackAdminStoresPrivatePiiMigration,
 } from "../../../../scripts/backfill/adminStoresPrivatePiiMigration";
 
 /**
@@ -163,5 +170,88 @@ describe("target guard + mode", () => {
     expect(mode({})).toBe("plan");
     expect(mode({ BACKFILL_MODE: "apply" })).toBe("apply");
     expect(() => mode({ BACKFILL_MODE: "destroy" })).toThrow(/unknown BACKFILL_MODE/);
+  });
+});
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("apply/rollback preserve existing private values", () => {
+  it("copies only missing private fields, writes receipt before mutating, and restores private-only", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "burg-admin-stores-pii-"));
+    tempDirs.push(dir);
+    const receiptPath = path.join(dir, "receipt.json");
+    const docs: Record<string, Record<string, unknown>> = {
+      [`${SOURCE_COLLECTION}/store_1`]: { ...LEGACY_DOC },
+      [`${PRIVATE_COLLECTION}/store_1`]: { staff: [] },
+    };
+    const writes: Array<{ op: string; path: string; receiptReady: boolean }> = [];
+    const db: any = {
+      collection: (col: string) => ({
+        doc: (id: string) => {
+          const key = `${col}/${id}`;
+          return {
+            get: async () => ({ exists: key in docs, data: () => (docs[key] ? { ...docs[key] } : undefined) }),
+            set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+              writes.push({ op: "set", path: key, receiptReady: fs.existsSync(receiptPath) });
+              docs[key] = opts?.merge ? { ...(docs[key] ?? {}), ...data } : { ...data };
+            },
+            update: async (patch: Record<string, unknown>) => {
+              writes.push({ op: "update", path: key, receiptReady: fs.existsSync(receiptPath) });
+              const next = { ...(docs[key] ?? {}) };
+              for (const [k, v] of Object.entries(patch)) {
+                if (v && typeof v === "object" && (v as any).constructor?.name === "DeleteTransform") {
+                  delete next[k];
+                } else {
+                  next[k] = v;
+                }
+              }
+              docs[key] = next;
+            },
+          };
+        },
+      }),
+    };
+
+    const plan = planAdminStorePiiMigration("store_1", LEGACY_DOC);
+    const applied = await applyAdminStoresPrivatePiiMigration(db, [plan], receiptPath);
+    expect(applied.written).toBe(1);
+    expect(writes.map((w) => `${w.op}:${w.path}`)).toEqual([
+      `set:${PRIVATE_COLLECTION}/store_1`,
+      `update:${SOURCE_COLLECTION}/store_1`,
+    ]);
+    expect(writes.every((w) => w.receiptReady)).toBe(true);
+    // Intentional empty roster already on admin_stores_private must NOT be resurrected.
+    expect(docs[`${PRIVATE_COLLECTION}/store_1`].staff).toEqual([]);
+    expect(docs[`${PRIVATE_COLLECTION}/store_1`].managerPhone).toBe("+919999999999");
+    expect("staff" in docs[`${SOURCE_COLLECTION}/store_1`]).toBe(false);
+    expect("managerPhone" in docs[`${SOURCE_COLLECTION}/store_1`]).toBe(false);
+    expect(docs[`${SOURCE_COLLECTION}/store_1`].title).toBe("Surat Adajan");
+    expect(applied.receipt[0].copiedFields).not.toContain("staff");
+    expect(applied.receipt[0].copiedFields).toContain("managerPhone");
+
+    const rollbackDocs: Record<string, Record<string, unknown>> = {
+      [`${SOURCE_COLLECTION}/store_1`]: { title: "Clean" },
+      [`${PRIVATE_COLLECTION}/store_1`]: { staff: [] },
+    };
+    const rollbackDb: any = {
+      collection: (col: string) => ({
+        doc: (id: string) => ({
+          set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+            const key = `${col}/${id}`;
+            rollbackDocs[key] = opts?.merge ? { ...(rollbackDocs[key] ?? {}), ...data } : { ...data };
+          },
+        }),
+      }),
+    };
+    const reverted = await rollbackAdminStoresPrivatePiiMigration(rollbackDb, applied.receipt);
+    expect(reverted).toBe(1);
+    expect(rollbackDocs[`${PRIVATE_COLLECTION}/store_1`].staff).toEqual([]);
+    expect(rollbackDocs[`${PRIVATE_COLLECTION}/store_1`].managerPhone).toBe("+919999999999");
+    expect(rollbackDocs[`${SOURCE_COLLECTION}/store_1`]).toEqual({ title: "Clean" });
   });
 });

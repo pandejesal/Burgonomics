@@ -32,6 +32,8 @@
     "backfill:branch-secrets": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs branchSecretsMigration.js",
     "backfill:seed-admin": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs seedFirstAdmin.js",
     "backfill:outlet-ids": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs moveOutletIdsPrivate.js",
+    "backfill:admin-stores-pii": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs adminStoresPrivatePiiMigration.js",
+    "backfill:products-cost-price": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs productsCostPriceMigration.js",
     "backfill:capture-ops": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs retireRefundedCaptureOps.js",
     "backfill:settlement-refs": "tsc -p ../scripts/backfill/tsconfig.json && node ../scripts/backfill/run.mjs settlementPaymentReferences.js",
     "test:firestore-rules:capture": "firebase emulators:exec --config ../firebase.json --only firestore --project demo-burgonomics-settlement-rules \"npx vitest run tests/capture.recovery.rules.emulator.test.ts --hookTimeout=120000\"",

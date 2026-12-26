@@ -150,6 +150,11 @@ export interface AdminStorePiiReceiptEntry {
   storeId: string;
   /** Exactly the private fields removed, with their VALUES, for rollback. */
   removed: Record<string, unknown>;
+  /**
+   * Fields actually copied into `admin_stores_private/{storeId}` (keys not
+   * already present there). Optional so legacy receipts still roll back.
+   */
+  copiedFields?: string[];
   unknownFields: string[];
   /** Set once the public fields were deleted. */
   applied?: boolean;
@@ -314,29 +319,45 @@ export async function applyAdminStoresPrivatePiiMigration(
       result.skipped += 1;
       continue;
     }
+    const privateSnap = await db.collection(PRIVATE_COLLECTION).doc(plan.storeId).get();
+    const existingPrivate =
+      privateSnap?.exists && isRecord(privateSnap.data?.()) ? privateSnap.data() : {};
+    // Preserve any value already stored on `admin_stores_private` (including
+    // explicit empty arrays/null — the `in` check, not truthiness, decides).
+    const copiedFields = current.fields.filter((field) => !(field in existingPrivate));
     result.receipt.push({
       storeId: plan.storeId,
       removed: { ...current.privateDoc },
+      copiedFields,
       unknownFields: current.unknownFields,
     });
   }
   writeReceipt(receiptPath, result.receipt);
 
-  // Phase 2: private copy first, then delete from the public document.
+  // Phase 2: private copy first (missing keys only), then delete from public.
   for (const entry of result.receipt) {
     const fields = PRIVATE_FIELDS.filter((field) => field in entry.removed);
     if (fields.length === 0) {
       result.skipped += 1;
       continue;
     }
-    await db.collection(PRIVATE_COLLECTION).doc(entry.storeId).set(
-      {
-        ...entry.removed,
-        migratedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    const allowed = Array.isArray(entry.copiedFields)
+      ? new Set(entry.copiedFields)
+      : null;
+    const toCopy: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (!allowed || allowed.has(field)) toCopy[field] = entry.removed[field];
+    }
+    if (Object.keys(toCopy).length > 0) {
+      await db.collection(PRIVATE_COLLECTION).doc(entry.storeId).set(
+        {
+          ...toCopy,
+          migratedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
     const strip: Record<string, unknown> = {};
     for (const field of fields) strip[field] = FieldValue.delete();
     await db.collection(SOURCE_COLLECTION).doc(entry.storeId).update(strip);
@@ -361,9 +382,14 @@ export async function rollbackAdminStoresPrivatePiiMigration(
   const entries = Array.isArray(receipt) ? receipt : receipt.receipt ?? [];
   let reverted = 0;
   for (const entry of entries) {
+    const allowed = Array.isArray(entry.copiedFields)
+      ? new Set(entry.copiedFields)
+      : null;
     const restore: Record<string, unknown> = {};
     for (const field of PRIVATE_FIELDS) {
-      if (field in (entry.removed || {})) restore[field] = entry.removed[field];
+      if (field in (entry.removed || {}) && (!allowed || allowed.has(field))) {
+        restore[field] = entry.removed[field];
+      }
     }
     if (Object.keys(restore).length === 0) continue;
     await db.collection(PRIVATE_COLLECTION).doc(entry.storeId).set(

@@ -157,6 +157,18 @@ beforeAll(async () => {
       petpoojaGstType: str("goods"),
       lastPetpoojaSync: str("2026-12-20T00:00:00Z"),
     }),
+    seed("products/prod_legacy_cost", {
+      id: str("prod_legacy_cost"),
+      name: str("Legacy Cost Burger"),
+      branchId: str("branch_one"),
+      categoryId: str("cat_1"),
+      price: int(190),
+      costPrice: int(55),
+      inStock: bool(true),
+    }),
+    seed("products_private/prod_legacy_cost", {
+      costPrice: int(55),
+    }),
     seed("menu/branch_one/items/item_one", {
       name: str("Paneer Burger"),
       price: int(180),
@@ -165,6 +177,16 @@ beforeAll(async () => {
       isVeg: bool(true),
       restId: str("rest_one"),
       imageUrl: str("https://example.test/burger.jpg"),
+    }),
+    seed("menu/branch_one/items/item_legacy_cost", {
+      name: str("Legacy Menu Burger"),
+      price: int(190),
+      costPrice: int(55),
+      inStock: bool(true),
+    }),
+    seed("menu_items/mi_one", {
+      name: str("Legacy Flat Item"),
+      price: int(150),
     }),
   ]);
 }, 30_000);
@@ -326,5 +348,150 @@ describe("legacy menu items: identity/dietary/image/combo/delist/tax fields are 
         TOKENS.brand
       )
     ).toBe(200);
+  });
+});
+
+describe("P-57: costPrice is blocked on public menu docs; products_private is brand-only", () => {
+  async function clientGet(path: string, token?: string): Promise<Response> {
+    return fetch(`${BASE}/${path}`, {
+      headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  async function clientList(collectionId: string, token?: string): Promise<number> {
+    const res = await fetch(`${BASE}:runQuery`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+      },
+      body: JSON.stringify({ structuredQuery: { from: [{ collectionId }] } }),
+    });
+    return res.status;
+  }
+
+  async function clientDeleteField(path: string, field: string, token: string): Promise<number> {
+    const res = await fetch(
+      `${BASE}/${path}?updateMask.fieldPaths=${encodeURIComponent(field)}`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ fields: {} }),
+      }
+    );
+    return res.status;
+  }
+
+  it("denies anonymous, customer, branch_staff and branch_owner access to products_private", async () => {
+    const customerToken = tokenFor("uid_pso_customer");
+    expect((await clientGet("products_private/prod_legacy_cost")).status).toBe(403);
+    expect(await clientList("products_private")).toBe(403);
+    expect((await clientGet("products_private/prod_legacy_cost", customerToken)).status).toBe(403);
+    expect(await clientList("products_private", customerToken)).toBe(403);
+    expect((await clientGet("products_private/prod_legacy_cost", TOKENS.staff)).status).toBe(403);
+    expect((await clientGet("products_private/prod_legacy_cost", TOKENS.owner)).status).toBe(403);
+    expect(
+      await clientPatch("products_private/prod_legacy_cost", { costPrice: int(1) }, TOKENS.owner)
+    ).toBe(403);
+    expect(
+      await clientCreate(
+        "products_private",
+        "prod_injected",
+        { costPrice: int(1) },
+        TOKENS.staff
+      )
+    ).toBe(403);
+  });
+
+  it("keeps full products_private access working for brand_owner", async () => {
+    expect((await clientGet("products_private/prod_legacy_cost", TOKENS.brand)).status).toBe(200);
+    expect(await clientList("products_private", TOKENS.brand)).toBe(200);
+    expect(
+      await clientCreate(
+        "products_private",
+        "prod_brand_cost",
+        { costPrice: int(70) },
+        TOKENS.brand
+      )
+    ).toBe(200);
+    expect(
+      await clientPatch("products_private/prod_brand_cost", { costPrice: int(75) }, TOKENS.brand)
+    ).toBe(200);
+    expect(await clientDelete("products_private/prod_brand_cost", TOKENS.brand)).toBe(200);
+  });
+
+  it("blocks brand_owner planting or modifying costPrice on products while allowing non-cost edits and field deletion", async () => {
+    expect(
+      await clientCreate(
+        "products",
+        "prod_brand_with_cost",
+        { name: str("Bad"), price: int(100), costPrice: int(30) },
+        TOKENS.brand
+      )
+    ).toBe(403);
+    expect(
+      await clientCreate(
+        "products",
+        "prod_brand_clean",
+        { name: str("Clean"), price: int(100) },
+        TOKENS.brand
+      )
+    ).toBe(200);
+    expect(
+      await clientPatch("products/prod_brand_clean", { costPrice: int(30) }, TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch("products/prod_legacy_cost", { costPrice: int(60) }, TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch(
+        "products/prod_legacy_cost",
+        { costPrice: { nullValue: null } },
+        TOKENS.brand
+      )
+    ).toBe(403);
+    expect(
+      await clientPatch("products/prod_legacy_cost", { inStock: bool(false) }, TOKENS.brand)
+    ).toBe(200);
+    expect(await clientDeleteField("products/prod_legacy_cost", "costPrice", TOKENS.brand)).toBe(
+      200
+    );
+    const after = await (await clientGet("products/prod_legacy_cost")).json();
+    expect(after.fields?.costPrice).toBeUndefined();
+  });
+
+  it("blocks brand_owner planting or modifying costPrice on legacy menu/{branchId}/items and menu_items", async () => {
+    expect(
+      await clientCreate(
+        "menu/branch_one/items",
+        "item_brand_with_cost",
+        { name: str("Bad"), price: int(100), costPrice: int(30) },
+        TOKENS.brand
+      )
+    ).toBe(403);
+    expect(
+      await clientPatch("menu/branch_one/items/item_one", { costPrice: int(30) }, TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientDeleteField("menu/branch_one/items/item_legacy_cost", "costPrice", TOKENS.brand)
+    ).toBe(200);
+    expect(
+      await clientCreate(
+        "menu_items",
+        "mi_brand_with_cost",
+        { name: str("Bad"), price: int(100), costPrice: int(30) },
+        TOKENS.brand
+      )
+    ).toBe(403);
+    expect(
+      await clientCreate(
+        "menu_items",
+        "mi_brand_clean",
+        { name: str("Clean"), price: int(100) },
+        TOKENS.brand
+      )
+    ).toBe(200);
+    expect(await clientPatch("menu_items/mi_one", { costPrice: int(30) }, TOKENS.brand)).toBe(403);
+    expect(await clientDelete("menu_items/mi_brand_clean", TOKENS.brand)).toBe(200);
   });
 });
