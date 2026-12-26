@@ -10,8 +10,8 @@
 | Status | Count |
 | :--- | ---: |
 | **DELIVERED** | 30 |
-| **PARTIAL** | 23 |
-| **MISSING** | 8 |
+| **PARTIAL** | 24 |
+| **MISSING** | 7 |
 | **OWNER-ONLY** | 24 |
 | **WON'T-DO** | 17 |
 | **Total Promises Tracked (`P-01`–`P-102`)** | **102** |
@@ -111,7 +111,7 @@
 | P-66 | Feature | `references/scaling_architecture.md:1-19`; `firestore.rules:2362-2374` | Customer-facing Franchise Leads intake writing `franchise_leads/{id}`. | MISSING | Rules allow both `franchise_leads` and `franchise_inquiries`; `franchiseLeadSchema` exists unused in `validation.ts:931`; Partner reads `franchise_inquiries` (`burgonomics-partner/src/hooks/useFranchiseLeads.ts:163` explicitly has no `createLead` — corrected 2026-12-26 Wave A2). Zero customer-app form and zero `/franchise` HTTP endpoint exist. |
 | P-67 | Feature | `references/known_issues.md:521,591`; `agy_audit_2026-12-24.md:129` | Customer redacted browser error beacon route `POST /api/error-report`. | MISSING | Customer sends error beacon to `/api/error-report`; no deployed route exists in `functions/src/index.ts`. |
 | P-68 | Feature | `references/known_issues.md:577,591`; `agy_audit_2026-12-24.md:129` | Native Android/iOS thermal print bridge in Partner app. | MISSING | Honestly reports `native-unsupported` ("use Copy ASCII / a browser"). |
-| P-69 | Feature | `burgonomics-foundation-core/src/features/profile/services/profileService.ts:92-96` | Customer phone-number change flow (`requestPhoneChange`). | MISSING | Stub returning `NOT_IMPLEMENTED` ("Phone changes require verification. Coming soon."); no UI caller. |
+| P-69 | Feature | `burgonomics-foundation-core/src/features/profile/services/profileService.ts:154-275`; `functions/src/modules/auth/phoneChange.ts` | Customer phone-number change flow (`requestPhoneChange` / `confirmPhoneChange`). | PARTIAL | **Wave B3 (2026-12-26):** replaced stub with fail-closed `POST /auth/phoneChange/request` (`503 PHONE_CHANGE_PROVIDER_UNCONFIGURED`, no SMS vendor/DLT configured) + complete idempotent, atomically audited `POST /auth/phoneChange/confirm` (5m `auth_time`, signed token + `auth.getUser(uid)` phone match, `phone_change_requests` SHA-256 ledger, masked `admin_audit_logs` row with 730d `expiresAt`), App Check-enrolled & rate-limited; locked `users/{uid}.{phone,phoneVerifiedAt}` on update and `phone_change_requests` server-only in `firestore.rules` (3-way match `A332E52D...D490`); `EditProfileForm.tsx` stays read-only. **BLOCKED-OWNER:** choose SMS OTP vendor + TRAI DLT credentials/templates, or approve Firebase Phone Auth `updatePhoneNumber` UI + physical-device live SMS verification (`P-07`); deploy updated rules/functions & optional `phone_change_requests.expiresAt` TTL. |
 | P-70 | Feature | `burgonomics-partner/src/core/auth/pinHelpers.ts:103-113` | Partner staff PIN sign-in (`exchangePinForCustomToken`). | MISSING | Fail-closed stub throwing `'PIN sign-in is disabled: server PIN exchange is not configured.'` |
 | P-71 | Feature | `burgonomics-partner/src/admin/pages/system/SystemSettingsTab.tsx`, `SystemDashboardTab.tsx`, `System{Cache,Database,FeatureFlags,Queue}Tab.tsx` | Live admin system settings persistence, CPU/mem/DB/cache/provider telemetry, cache/queue/feature-flag consoles. | PARTIAL | Honestly labeled read-only / "no backend connected" / `"unmonitored"` / "Standby" — no live server backend exists for these ops tabs. |
 | P-72 | Feature | `burgonomics-partner/src/pages/admin/AdminRoutes.tsx:383-390`; `SettlementIssuesPage.tsx:140-142` | Web settlement capture recovery page (`/admin/settlement-issues`). | DELIVERED | Deliberately web-only (`!Capacitor.isNativePlatform()`); native brand operators redirect cleanly to `/admin`. |

@@ -203,6 +203,7 @@ import { registerOutletLinkRoutes } from "./modules/stores/outletLinkRoutes";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { registerConsentRoutes } from "./modules/consent/consentRoutes";
 import { registerFranchiseLeadRoutes } from "./modules/franchise/franchiseLeadRoute";
+import { registerPhoneChangeRoutes } from "./modules/auth/phoneChangeRoute";
 import {
   ERROR_REPORT_PATH,
   ERROR_REPORT_RATE_LIMIT_MAX,
@@ -790,6 +791,10 @@ const notificationsBroadcastLimiter = routeRateLimiter("notifications-broadcast"
 const staffInviteLimiter = routeRateLimiter("staff-invite");
 const authAssignRoleLimiter = routeRateLimiter("auth-assign-role");
 const authSetClaimsLimiter = routeRateLimiter("auth-set-claims");
+const authPhoneChangeLimiter = routeRateLimiter(
+  "auth-phone-change",
+  "Too many phone change attempts, please try again later"
+);
 const couponListLimiter = routeRateLimiter("coupons-list", "Too many coupon requests, please try again later");
 const couponUsageLimiter = routeRateLimiter("coupons-usage", "Too many coupon requests, please try again later");
 
@@ -1214,6 +1219,8 @@ app.use(
     "/auth/migrateGuest",
     "/auth/verifyBonusEligibility",
     "/auth/deleteAccount",
+    "/auth/phoneChange/request",
+    "/auth/phoneChange/confirm",
     // Franchise settlement routes: the only client is the Partner app's
     // partnerFunctionsApi, which attaches X-Firebase-AppCheck on every call.
     "/settlements/generate",
@@ -4568,6 +4575,11 @@ registerConsentRoutes(app);
 // Customer-facing franchise-lead intake (franchiseLeadSchema, server-owned
 // status/requestId/timestamps, customerId bound to verified token uid).
 registerFranchiseLeadRoutes(app);
+
+// Customer phone-change routes (P-69): request fails closed (503) while no
+// server-side SMS OTP provider is configured; confirm syncs only when a fresh
+// ID token AND Firebase Auth record agree on the verified new phone number.
+registerPhoneChangeRoutes(app, authPhoneChangeLimiter);
 
 // Unauthenticated, redacted browser-error beacon (log-only, 2 KiB cap, IP-limited).
 registerErrorReportRoute(app);

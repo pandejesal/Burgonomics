@@ -25,7 +25,7 @@ export interface AuditLogInput {
  * (`refund_reversed`, `role_...`, `*_bank_details_*`) fail closed too.
  */
 const SENSITIVE_ACTION_PATTERN =
-  /refund|role|permission|bank|payout|settlement|coin|return_completed|staff_invited|suspend|anonym|deletion|broadcast|admin_sends|walkin_created/;
+  /refund|role|permission|bank|payout|settlement|coin|return_completed|staff_invited|suspend|anonym|deletion|broadcast|admin_sends|walkin_created|phone_change/;
 
 /**
  * The canonical `expiresAt` stamp for every `admin_audit_logs` row:

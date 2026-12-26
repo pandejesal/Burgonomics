@@ -856,6 +856,23 @@ export const deleteAccountSchema = z.object({
   confirm: z.literal(true),
 });
 
+// Auth: customer phone-change flow (P-69).
+// `request` validates and fails closed while no server-side SMS OTP provider is
+// configured; `confirm` requires a fresh Firebase ID token + Auth user record
+// whose verified `phone_number` already equals `newPhone`.
+export const phoneChangeRequestSchema = z
+  .object({
+    newPhone: z.string().trim().min(6).max(20),
+  })
+  .strict();
+
+export const phoneChangeConfirmSchema = z
+  .object({
+    newPhone: z.string().trim().min(6).max(20),
+    idempotencyKey: idempotencyKeySchema,
+  })
+  .strict();
+
 // Ops: legal hold on one admin_audit_logs row (brand-only route). The case id
 // is mandatory because a hold without a case reference cannot be released or
 // defended later; free-text reason is optional and capped.
