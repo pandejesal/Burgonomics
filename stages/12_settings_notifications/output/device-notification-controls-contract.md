@@ -1,14 +1,14 @@
-# Device Notification Controls — Contract (FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4)
+# Device Notification Controls — Contract (Implemented in Code; Live Device Proof Pending)
 
-- **Status**: FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4. Docs only — no code/tests/config/rules/CI/children/commits/pushes/`.env`/FCM/device. Nothing implemented or run.
-- **Supersedes**: REV3 (216 lines). Main plan/summary and other owners' files untouched.
+- **Status (updated 2026-12-26, Wave C3 / P-55)**: Implemented in code across `functions/`, `firestore.rules`, and `burgonomics-foundation-core/` with unit/route/rules tests. **Live FCM/APNs/VAPID/physical-device/Safari proof remains unverified (`OWNER-ONLY`, `P-47`)**, and the 9 accepted notification residuals remain tracked under `P-79` (`references/known_issues.md:624`).
+- **History**: Drafted 2026-10-25 as `FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4` (docs-only design spec). Current code deviations/clarifications are noted inline below so this contract matches what ships rather than stale REV4 wording.
 - **Preserved**: DEC-02/05/06/08/16/17/18/19; rejections of shared-install toggles, deliver-unknown-type, automatic security bypass. Delivery stays Firebase standard OS background, generic previews, no data-only native.
-- **Design-only**: `installationId` and `device_prefs` still have zero matches in `functions/src`.
 - **REV4 scope**: B2 retry token source, B3a inbox persistence for every account send, B3b real tap routes, plus five non-blocking corrections. B1 and F4–F6 are closed and unchanged.
 
 ---
 
-## 1. Citation hygiene (tree-specific)
+## 1. Historical citation hygiene (2026-10-25 draft snapshot)
+The table below records the 2026-10-25 draft worktree comparison. In current code (`2026-12-26`), logout unlink runs with a tighter **2 s** race (`DEVICE_UNLINK_TIMEOUT_MS = 2_000` in `burgonomics-foundation-core/src/features/auth/state/authStore.ts:292`) and `pendingUnlink.ts` replay (`__root.tsx:214`, `pushNotifications.ts:366,468`), `public/firebase-messaging-sw.js` is the sanitized 179-line worker, and `firestore.rules:2315-2326` denies client access to `device_prefs`, `notification_quarantine`, and `notification_dispatch` (3-way mirrored).
 | Claim | Worktree `polish-core-20261025` (target) | Root `burgonomics-foundation-core` (dirty main) |
 |---|---|---|
 | Logout unlink | awaited 3 s: `authStore.ts:109-136`,`:342` | fire-and-forget `:264` (306 lines) |
@@ -62,8 +62,8 @@ Audit row: actor uid, purpose, target class, token prefix — never the full tok
 ---
 
 ## 4. F3 — logout unlink: retry that actually has a token (B2)
-- Target tree already awaits a 3 s race (`authStore.ts:109-136`,`:342`); root still fire-and-forgets (`:264`). No regression.
-- Helper returns `"ok" | "timeout" | "failed"` (today `void`), because `unlinkUserFromDeviceToken` logs `!res.ok` and returns `ok(null)` (`notificationsService.ts:192-205`, `:226`); the service must return failure on non-2xx/exception.
+- Shipped behavior uses a **2 s** race cap (`DEVICE_UNLINK_TIMEOUT_MS = 2_000` in `authStore.ts:292`, tighter than the 3 s draft) and `DeviceUnlinkOutcome = "ok" | "failed"` from `notificationsService.unlinkUserFromDeviceToken` (the race timer supplies `"timeout"` inside `authStore.ts`, written as `reason: "timeout"` in `pendingUnlink.ts`).
+- Service returns `"failed"` on non-2xx/exception (no longer `ok(null)`); `__root.tsx:214` replays `retryPendingUnlinkOnBoot` and `pushNotifications.ts:366,468` calls `reconcilePendingUnlinkOnRegistration` before `registerDeviceToken`.
 - **Retry token source**: on failure write
   `pendingUnlink = { uid, tokenHash, attempts, at, reason }` plus a **retry-only copy of the token in the existing secure-storage adapter** (`shared/services/secureStorage.ts`, the same adapter described at `authStore.ts:64-68`). The operational cache is cleared immediately; the secure copy is readable **only** by the retry routine — registration never reads it.
 - Retry triggers, both bounded:
@@ -144,8 +144,11 @@ NEW `functions/src/modules/tickets/supportNotifications.ts`: reply, escalation, 
 
 ## 12. Client fixes folded in
 - Categories: extend to `"offer"|"order"|"general"|"support"` (`notificationsStore.ts:10`); map `supportReplies→support`, `orderUpdates→order`, `offers→offer`, `announcements→general`; `LifeBuoy` icon (`NotificationRow.tsx:10-14`).
+- Wave C3 (2026-12-26) closed the remaining customer UI gaps: `profile.settings.tsx` now renders the `Support replies` toggle, binds `NotificationSyncNotice` / `NotificationPushStatusNotice` to live `getPushStatusSnapshot` + `subscribePushStatus` (replacing hardcoded `pushUnavailable={false}`), and exposes the per-UID legacy migration prompt when `legacyDecision === "pending"`; `profile.notifications.tsx` now includes the `Support` filter tab.
 - Web permission: split "listener attached" from "permission decided" (`pushNotifications.ts:240`,`:244`,`:290`); boot with `default` → toggle ON ⇒ prompt.
 - Logout/SDK coherence: token deleted or rotated; operational cache cleared.
+- Note on direct staff sends: `fcm.service.ts` also persists an inbox row for **direct** staff token sends (topic broadcasts still write zero inbox rows and read zero prefs; `P-79`).
+- Note on `/notifications/dispatch`: `functions/src/index.ts:3953` reads `branchIds` from token claims (fail-closed empty when omitted).
 
 ---
 
@@ -204,4 +207,4 @@ NEW `functions/src/modules/tickets/supportNotifications.ts`: reply, escalation, 
 ---
 
 ## 16. Readback
-`.swarm-worktrees\polish-plan-20261025\stages\12_settings_notifications\output\device-notification-controls-contract.md` — FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4. Docs only; no code, tests, or commits.
+`stages/12_settings_notifications/output/device-notification-controls-contract.md` — aligned with shipped code on 2026-12-26 (Wave C3 / P-55). Live FCM/APNs/VAPID/device/Safari proof stays owner-only (`P-47`); open notification residuals stay tracked in `P-79` (`references/known_issues.md:624`).
