@@ -934,6 +934,7 @@ export const franchiseLeadSchema = z.object({
   phone: z.string().trim().min(6).max(20),
   city: z.string().trim().min(1).max(120),
   message: z.string().trim().max(2000).optional(),
+  idempotencyKey: idempotencyKeySchema,
 });
 
 // Staff open/close for an outlet (owner rule C, fix wave 2026-11-20).

@@ -202,6 +202,7 @@ import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWri
 import { registerOutletLinkRoutes } from "./modules/stores/outletLinkRoutes";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { registerConsentRoutes } from "./modules/consent/consentRoutes";
+import { registerFranchiseLeadRoutes } from "./modules/franchise/franchiseLeadRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
 import {
@@ -1166,6 +1167,7 @@ app.use(
     "/tickets/resolveNote",
     "/tickets/escalate",
     "/support/feedback",
+    "/franchise/leads",
     "/notifications/dispatch",
     "/notifications/subscribe",
     "/notifications/unsubscribe",
@@ -4516,6 +4518,10 @@ registerRatingsReadRoute(app);
 
 // DPDP consent evidence: server-owned, append-only, uid from the verified token.
 registerConsentRoutes(app);
+
+// Customer-facing franchise-lead intake (franchiseLeadSchema, server-owned
+// status/requestId/timestamps, customerId bound to verified token uid).
+registerFranchiseLeadRoutes(app);
 
 registerResolveStoreWriteRoute(app);
 

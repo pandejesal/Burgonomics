@@ -2359,13 +2359,35 @@ service cloud.firestore {
       ];
     }
 
+    function validFranchiseLeadCreateData(d) {
+      return d.keys().hasOnly(franchiseLeadApplicantKeys())
+        && (!('status' in d) || d.status == 'new')
+        && ('name' in d)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
+        && d.name.matches('(?s).*\\S.*')
+        && ('phone' in d)
+        && d.phone is string && d.phone.size() >= 6 && d.phone.size() <= 20
+        && d.phone.matches('(?s).*\\S.*')
+        && (!('applicantName' in d) || (d.applicantName is string && d.applicantName.size() >= 1 && d.applicantName.size() <= 120))
+        && (!('email' in d) || (d.email is string && d.email.size() >= 3 && d.email.size() <= 254))
+        && (!('city' in d) || (d.city is string && d.city.size() >= 1 && d.city.size() <= 120 && d.city.matches('(?s).*\\S.*')))
+        && (!('message' in d) || (d.message is string && d.message.size() <= 2000))
+        && (!('notes' in d) || (d.notes is string && d.notes.size() <= 2000))
+        && (!('budget' in d) || (d.budget is string && d.budget.size() >= 1 && d.budget.size() <= 64))
+        && (!('investmentBudget' in d) || d.investmentBudget in ['25L-50L', '50L-1Cr', '1Cr+'])
+        && (!('commercialSpace' in d) || d.commercialSpace in ['owned', 'rented', 'searching'])
+        && (!('spaceAreaSqFt' in d) || (d.spaceAreaSqFt is number && d.spaceAreaSqFt >= 0 && d.spaceAreaSqFt <= 1000000))
+        && (!('foodExperienceYears' in d) || (d.foodExperienceYears is number && d.foodExperienceYears >= 0 && d.foodExperienceYears <= 100))
+        && (!('preferredLocation' in d) || (d.preferredLocation is string && d.preferredLocation.size() <= 200))
+        && (!('createdAt' in d) || d.createdAt == request.time)
+        && (!('updatedAt' in d) || d.updatedAt == request.time);
+    }
+
     match /franchise_leads/{leadId} {
       allow read: if isBrandOwner();
       allow create: if isAuthenticated()
         && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.keys().hasOnly(franchiseLeadApplicantKeys())
-        && (!('status' in request.resource.data)
-          || request.resource.data.status == 'new');
+        && validFranchiseLeadCreateData(request.resource.data);
       allow update: if isBrandOwner();
       allow delete: if isBrandOwner();
     }
@@ -2375,9 +2397,7 @@ service cloud.firestore {
       allow read: if isBrandOwner();
       allow create: if isAuthenticated()
         && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.keys().hasOnly(franchiseLeadApplicantKeys())
-        && (!('status' in request.resource.data)
-          || request.resource.data.status == 'new');
+        && validFranchiseLeadCreateData(request.resource.data);
       allow update: if isBrandOwner();
       allow delete: if isBrandOwner();
     }
