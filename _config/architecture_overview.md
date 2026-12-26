@@ -21,7 +21,7 @@ flowchart TD
             F_PR["dispatch: quote / bookRider / webhooks / rebook (Borzo + Shadowfax, Porter legacy only)"]
             F_TICKETS["tickets: createTicket / resolveTicket / escalateTicket / reminderCron"]
             F_FCM["notifications: dispatchFCM / audioAlarmTrigger"]
-            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest (loyalty verifyBonusEligibility retired)"]
+            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest / verifyBonusEligibility (read-only; minter retired)"]
         end
 
         subgraph DB["Cloud Firestore (Single Source of Truth)"]
