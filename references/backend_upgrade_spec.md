@@ -22,7 +22,7 @@ flowchart TD
             F_PR["porter (RETIRED, opt-in): getQuote / bookRider / porterWebhook / rebookRider — cold unless PORTER_ENABLED='true'"]
             F_TICKETS["tickets: createTicket / resolveTicket / escalateTicket / reminderCron"]
             F_FCM["notifications: dispatchFCM / audioAlarmTrigger"]
-            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest / verifyBonusEligibility"]
+            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest (loyalty verifyBonusEligibility retired)"]
         end
 
         subgraph DB["Cloud Firestore (Real-time NoSQL)"]
@@ -90,9 +90,9 @@ flowchart TD
 | **Franchise Commission** | **5% + GST brand commission (monthly statement)** | Owner decision 2026-11-30, confirmed 2026-12-06: all outlets are franchise-owned and all online money is collected centrally by Panchtatva Foods. The brand retains 5% of the pre-GST net food value plus 18% GST on that commission, and keeps the customer-paid courier fee; the remainder is the net payable to the franchise in the month-end statement. Counter cash stays at the outlet and is informational only. The flat monthly fee was retired 2026-11-30; Razorpay Route per-order transfers are retired — payouts are manual, recorded in `settlement_payments`, and require the franchise's bank details. See §3.1. |
 | **Ticketing System** | **Customer Ticket Raiser + 3-Tier Escalator** | Customer raises ticket (auto-assigned to Branch Manager). Branch Manager resolves with full/partial refunds or coupons, or manually escalates to **Brand Owner**, **Support Team**, or **Developer Team**. 60-minute inactivity re-ping alert for branches. |
 | **Dev Diagnostics** | **Error Snapshots + Dev Console** | Dev Team tickets automatically capture failed API payloads, Razorpay IDs, provider dispatch status, and Petpooja response codes with optional Slack/Discord webhook alerts for P0 bugs. |
-| **Petpooja POS** | **Event Push + Instant 86ing Webhook + Staff-Approved Refund Requests** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection/cancellation post-checkout never auto-refunds: it parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`) and sets `payment.refundStatus: PENDING_APPROVAL` for staff approval (recorded 2026-09-23 decision; `order_flow.md` §3). |
+| **Petpooja POS** | **Event Push + Instant 86ing Webhook + Staff-Approved Refund Requests** | Pushes orders on payment confirmation with exponential backoff retries (5m, 10m, 20m, 40m; max 4 attempts in `retryBackoff.ts`, superseding the earlier 1m/5m/30m draft). Item out-of-stock webhooks instantly disable items. Kitchen item rejection/cancellation post-checkout never auto-refunds: it parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`) and sets `payment.refundStatus: PENDING_APPROVAL` for staff approval (recorded 2026-09-23 decision; `order_flow.md` §3). |
 | **Delivery Dispatch** | **Borzo / Shadowfax multi-provider router + restaurant in-house riders** | Customer pays the best serviceable Borzo/Shadowfax quote at checkout (parallel quote fan-out, cheapest serviceable wins - see `delivery_routing.md`; Borzo has a configured production profile and a read-only production quote verified 2026-12-21, with live booking/callback use pending wallet funding and the full rollout; Shadowfax stays out of the fan-out until `SHADOWFAX_CONTRACT_VERIFIED=true`, `SHADOWFAX_HMAC_CONFIRMED=true` and a production webhook secret). Staff dispatch from the Partner dispatch panel; if no provider is serviceable or staff prefers it, the restaurant assigns its **own rider** via `POST /orders/manualDispatch` (`deliveryStatus: dispatched`, `dispatchType: "manual_branch_terminal"`) — that is a restaurant-driven delivery, never customer pickup. **Porter is retired: quotes, paid booking and rebooking only exist when the operator explicitly sets `PORTER_ENABLED="true"`; there is no history-only mode.** Rider-cancellation alerts carry a 1-click rebook / restaurant in-house delivery path; fare drift is staff-confirmed per the router. |
-| **Payments** | **Razorpay Dual Verification + COD + Auto-Refunds** | Server-created Razorpay orders, HMAC signature verification, idempotent webhooks (`order.paid`), full & partial refund support, and native COD handling. |
+| **Payments** | **Razorpay Dual Verification + Counter Cash + Staff-Approved Refunds** | Server-created Razorpay orders, HMAC signature verification, idempotent webhooks (`payment.captured`/`order.paid`), full & partial refund support (human-approved, never automatic on POS cancel), and counter-only cash/UPI for takeaway & dine-in (delivery is online-only; courier COD returns `409 COURIER_COD_DISABLED`). |
 | **Push Notifications** | **FCM + Firestore Notifications + Loud POS Audio** | High-priority native push notifications, in-app notification center, and looping audio alarm on Partner POS for new orders. |
 | **Auth & RBAC** | **Firebase Phone OTP (Customer) + Registry RBAC (Partner)** | Secure SMS OTP for buyers; the `admins/{uid}` registry is the sole role and scope authority for POS & strict Firestore security rules, using the 8 canonical role strings `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer`. The same strings are mirrored into custom claims for display only; claims are never consulted for Firestore or Express authorization. Older assign-time spellings (`branch_manager`, `cashier`, `kitchen_staff`, `superadmin`, `support_agent`) are normalized to those roles at claim-assignment time, never stored as claims. |
 | **Sandbox & Secrets** | **dotenv-injected env (`functions/.env`) + fail-closed boot** | The Firebase CLI injects `functions/.env` as plain environment variables at deploy time and the code reads `process.env` (no `defineSecret`/`runWith({ secrets })`); production boot refuses mock or missing gateway keys instead of falling back. |
@@ -270,7 +270,7 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
    - Pushes KOT to the Petpooja Save Order API (`POST …/V1/save_order`, nested `orderinfo`; see `references/petpooja_save_order_api.md`) upon payment confirmation.
    - If Petpooja API returns an error or times out:
      - Sets `orders/{orderId}.petpoojaStatus = "pending_retry"`.
-     - Cloud Scheduler retry worker retries at 1m, 5m, 30m.
+     - Cloud Scheduler retry worker retries at 5m, 10m, 20m, and 40m (max 4 retry attempts per `retryBackoff.ts`).
      - Partner POS displays an urgent "Retry Petpooja Push" button for manual submission.
 
 4. **Kitchen Item Rejection & Staff-Approved Refund Request**:
@@ -437,7 +437,7 @@ MOCK_SHADOWFAX_DISPATCH=false
 ### Stage 4: Petpooja POS Integration & Stock Hardening
 - [x] Implement Cloud Scheduler hourly `syncPetpoojaMenu` and on-demand sync endpoint.
 - [x] Implement `/petpooja/stockWebhook` for instant 86ing (Out-of-Stock) item synchronization.
-- [x] Implement `pushOrderToPetpooja` upon payment confirmation with retry queue (1m, 5m, 30m).
+- [x] Implement `pushOrderToPetpooja` upon payment confirmation with retry queue (implemented at 5m, 10m, 20m, 40m; max 4 attempts in `retryBackoff.ts`).
 - [x] Implement `petpoojaWebhook` for real-time kitchen state transitions (`accepted`, `food_ready`, `cancelled`) and the staff-approved refund request park (no auto-refund).
 
 ### Stage 5: Delivery Logistics & Partner 'Book Rider' Panel (historical record)

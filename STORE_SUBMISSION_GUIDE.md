@@ -632,7 +632,7 @@ only to `burgonomics-prod`.
 | Temp-patch leak check | ✅ `cruncherEnabled` absent from `build.gradle`; byte-exact restore |
 
 ### 10.4 New defects found (relayed to orchestrator)
-1. 🔴 **Corrupt `android/app/src/main/res/drawable/splash.png` (partner, 69 bytes, PIL-unparseable; core's is 14 KB)** — release builds PNG-crunch → reproducible AAPT2 crash at `mergeReleaseResources` → **release AAB cannot build on a clean checkout** until replaced (debug doesn't crunch — why Phase 2 gates passed). UI asset → not mine to replace.
+1. 🔴 **Corrupt `android/app/src/main/res/drawable/splash.png` (partner, 69 bytes, PIL-unparseable; core's is 14 KB)** — **RESOLVED (re-verified 2026-12-26):** both `burgonomics-partner` and `burgonomics-foundation-core` now ship valid **14,008-byte PNGs** (`89 50 4E 47 0D 0A 1A 0A`). Original 2026-10-09 finding retained for history.
 2. 🟠 iOS `GoogleService-Info.plist` absent for both apps — iOS push is dead until iOS apps are registered in Firebase.
 3. 🟡 Accepted/known: legacy core iOS simulator job fails on Xcode 15.4 (out of scope this phase); `|| 'ci_build_keystore_pass'` env fallbacks in core job are pre-existing and fail-closed against the real keystore. (Corrected 2026-12-22: customer `Info.plist` `WKAppBoundDomains` currently lists 8 production hosts and does not include `burgonomics.netlify.app`; see the app's `scripts/validate-release-pipeline.test.cjs`.)
 

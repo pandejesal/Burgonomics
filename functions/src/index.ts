@@ -332,6 +332,12 @@ import {
   settlementMarkPaidSchema,
   settlementPayoutSchema,
   settlementResolveReferenceConflictSchema,
+  petpoojaStatusSchema,
+  settlementResolveCaptureSchema,
+  settlementResolveNotCapturedSchema,
+  settlementReconcileCaptureMonthSchema,
+  settlementRetryCaptureRegenerationSchema,
+  settlementReleaseStaleClaimSchema,
 } from "./core/validation";
 
 // ---------------------------------------------------------------------------
@@ -1842,11 +1848,12 @@ app.post(
     "branch_staff",
   ]),
   async (req: AuthenticatedRequest, res) => {
-    const branchId = String((req.body as any)?.branchId || "").trim();
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(branchId)) {
+    const parsed = petpoojaStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
       res.status(400).json({ error: "branchId is required" });
       return;
     }
+    const { branchId } = parsed.data;
     const user: any = req.user;
     const isBrand =
       user?.isBrandAdmin === true || user?.role === "brand_owner" || user?.role === "developer";
@@ -3221,21 +3228,6 @@ app.post(
   }
 );
 
-const recoveryOrderId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
-const recoveryReason = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 500;
-/** `YYYY-MM`, calendar months only — the same key shape every settlement doc stores. */
-const recoveryMonthKey = (value: unknown): value is string =>
-  typeof value === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
-// A provider capture is a PAST instant. A small forward buffer absorbs clock
-// skew between the caller and this process; NaN/Infinity/negative/fractional
-// values are refused at the boundary instead of being coerced by istMonthKey().
-const RECOVERY_FUTURE_BUFFER_MS = 5 * 60 * 1000;
-const recoveryCapturedAtMs = (value: unknown): value is number =>
-  typeof value === "number" &&
-  Number.isSafeInteger(value) &&
-  value >= 0 &&
-  value <= Date.now() + RECOVERY_FUTURE_BUFFER_MS;
-
 app.get(
   "/settlements/captureIssues",
   requireAuth,
@@ -3262,11 +3254,11 @@ app.post(
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "resolve a capture manually");
-      const { orderId, razorpayPaymentId, capturedAtMs, reason, istMonthKey } = req.body ?? {};
-      if (!recoveryOrderId(orderId) || typeof razorpayPaymentId !== "string" || !/^pay_[A-Za-z0-9_-]{1,100}$/.test(razorpayPaymentId) ||
-          !recoveryCapturedAtMs(capturedAtMs) || !recoveryReason(reason) || (istMonthKey !== undefined && !recoveryMonthKey(istMonthKey))) {
+      const parsed = settlementResolveCaptureSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
         return void res.status(400).json({ code: "invalid_request" });
       }
+      const { orderId, razorpayPaymentId, capturedAtMs, reason, istMonthKey } = parsed.data;
       const result = await resolveCaptureManually({
         orderId, paymentId: razorpayPaymentId, capturedAtMs, istMonthKey, reason: reason.trim(), caller: caller!,
       });
@@ -3286,10 +3278,11 @@ app.post(
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "close a payment the provider did not capture");
-      const { orderId, razorpayPaymentId, reason } = req.body ?? {};
-      if (!recoveryOrderId(orderId) || typeof razorpayPaymentId !== "string" || !/^pay_[A-Za-z0-9_-]{1,100}$/.test(razorpayPaymentId) || !recoveryReason(reason)) {
+      const parsed = settlementResolveNotCapturedSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
         return void res.status(400).json({ code: "invalid_request" });
       }
+      const { orderId, razorpayPaymentId, reason } = parsed.data;
       const result = await resolveCaptureNotCaptured({ orderId, paymentId: razorpayPaymentId, reason: reason.trim(), caller: caller! });
       res.status(result.ok ? 200 : result.status ?? 400).json(result);
     } catch (err: any) { const { status, body } = settlementErrorResponse(err); res.status(status).json(body); }
@@ -3307,10 +3300,11 @@ app.post(
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "reconcile a capture month");
-      const { orderId, keepMonth, reason } = req.body ?? {};
-      if (!recoveryOrderId(orderId) || typeof keepMonth !== "string" || !recoveryMonthKey(keepMonth) || !recoveryReason(reason)) {
+      const parsed = settlementReconcileCaptureMonthSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
         return void res.status(400).json({ code: "invalid_request" });
       }
+      const { orderId, keepMonth, reason } = parsed.data;
       const result = await reconcileCaptureMonth({ orderId, keepMonth, reason: reason.trim(), caller: caller! });
       res.status(result.ok ? (result.regenerationPending ? 202 : 200) : result.status ?? 400).json(result);
     } catch (err: any) { const { status, body } = settlementErrorResponse(err); res.status(status).json(body); }
@@ -3328,8 +3322,9 @@ app.post(
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "retry capture regeneration");
-      if (!recoveryOrderId(req.body?.orderId)) return void res.status(400).json({ code: "invalid_request" });
-      const result = await retryCaptureRegeneration(req.body.orderId, caller!);
+      const parsed = settlementRetryCaptureRegenerationSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return void res.status(400).json({ code: "invalid_request" });
+      const result = await retryCaptureRegeneration(parsed.data.orderId, caller!);
       res.status(result.ok ? (result.regenerationPending ? 202 : 200) : result.status ?? 400).json(result);
     } catch (err: any) { const { status, body } = settlementErrorResponse(err); res.status(status).json(body); }
   }
@@ -3443,12 +3438,15 @@ app.post(
     const { releaseStaleSettlementPayoutClaim, payoutErrorResponse } = await loadPayouts();
     const { settlementCaller } = await loadSettlementRoutes();
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const parsed = settlementReleaseStaleClaimSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return void res.status(400).json({ error: "Invalid request body" });
+      }
       const result = await releaseStaleSettlementPayoutClaim({
         caller: await settlementCaller(req.user),
-        payoutId: typeof body.payoutId === "string" ? body.payoutId : undefined,
-        payoutRecordId: typeof body.payoutRecordId === "string" ? body.payoutRecordId : undefined,
-        confirm: body.confirm,
+        payoutId: parsed.data.payoutId,
+        payoutRecordId: parsed.data.payoutRecordId,
+        confirm: parsed.data.confirm,
       });
       res.status(200).json(result);
     } catch (err: any) {

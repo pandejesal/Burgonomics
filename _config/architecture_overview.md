@@ -21,7 +21,7 @@ flowchart TD
             F_PR["dispatch: quote / bookRider / webhooks / rebook (Borzo + Shadowfax, Porter legacy only)"]
             F_TICKETS["tickets: createTicket / resolveTicket / escalateTicket / reminderCron"]
             F_FCM["notifications: dispatchFCM / audioAlarmTrigger"]
-            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest / verifyBonusEligibility"]
+            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest (loyalty verifyBonusEligibility retired)"]
         end
 
         subgraph DB["Cloud Firestore (Single Source of Truth)"]
@@ -59,7 +59,7 @@ flowchart TD
     PA -->|Live Operations & Dev Logs| DB
 
     %% Backend Integrations
-    F_RP <-->|Verify HMAC / Refund / Reversal| GW_RP
+    F_RP <-->|Verify HMAC / Refund| GW_RP
     F_PP <-->|Hourly Ingestion / KOT Push / 86ing| GW_PP
     F_PR <-->|Fare Quotes & Rider Dispatch| GW_PR
     F_TICKETS -->|Alert Dev Team on Tech Failures| GW_DEV
@@ -82,4 +82,4 @@ flowchart TD
 3. **Payments, no Route**: Razorpay PG captures the full order amount to the brand account and refunds go back to the original method. Razorpay Route, linked accounts and per-order royalty splits are retired (owner decision 2026-11-30): franchise payout is one month-end settlement statement per branch (`settlement_payments` records the manual payout reference and moves no money by default; the optional RazorpayX worker is disabled unless `RAZORPAYX_PAYOUTS_ENABLED` / `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED` are set true, fail-closed — see `functions/ASSUMPTIONS.md`).
 4. **Dispatch (Borzo / Shadowfax / in-house)**: real-time quotes at checkout from the configured provider, a partner dispatch screen with manual booking, webhook-driven delivery status, and rebook or in-house fallback on provider failure. Porter is retired; it participates only when explicitly re-armed (`PORTER_ENABLED="true"` restores full dispatch, with no history-only mode).
 5. **Ticketing Escalator**: 3-tier escalation (Customer → Branch Manager → Brand Owner / Support / Developer) with automated 60-minute inactivity reminders and developer error snapshots.
-6. **Unified Combos & Offers**: All burgers and sides are pre-configured (no modifier builder). Combos are created via Partner POS (Branch Owner for branch-only; Brand Owner/Support/Dev for all branches).
+6. **Unified Combos & Offers**: Burgers and sides open the product customizer only for product-declared modifier groups (matching `_config/design_system.md` and `stages/08_menu/CONTEXT.md`; no ad-hoc modifier builder). Combos are created via Partner POS (Branch Owner for branch-only; Brand Owner/Support/Dev for all branches).

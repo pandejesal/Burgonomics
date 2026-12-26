@@ -7,7 +7,7 @@
 ## 1. Inputs
 - **Layer 3 (Reference)**: `../../references/order_flow.md`
 - **Layer 3 (Reference)**: `../../references/petpooja_pos.md`
-- **Layer 3 (Reference)**: `../../references/delivery_porter.md`
+- **Layer 3 (Reference)**: `../../references/delivery_routing.md` (`delivery_porter.md` is retired-Porter history only)
 - **Layer 3 (Reference)**: `../../_config/design_system.md`
 - **Authoritative Backend Spec**: `../../references/backend_upgrade_spec.md`
 - **Authoritative UI/UX Spec**: `../../references/ui_ux_spec.md`

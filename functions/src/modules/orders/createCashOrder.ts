@@ -43,8 +43,9 @@ import { posSyncQueueFields } from "../payments/posSyncQueue";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 
 /**
- * COD / pay-at-counter order creation (owner decision 2026-11-20: cash on
- * delivery is in the launch scope).
+ * Counter-cash / pay-at-counter order creation (takeaway & dine-in only;
+ * owner policy 2026-11-26 disables courier cash-on-delivery for delivery
+ * orders with HTTP 409 `COURIER_COD_DISABLED` — see `branchPricing.ts`).
  *
  * WHY THE SERVER CREATES THIS DOCUMENT
  * An online order is created by the customer app and only *priced* by the

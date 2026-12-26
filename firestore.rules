@@ -602,7 +602,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isUser(userId) || isAdmin();
       allow create: if isUser(userId)
-        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
+        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
         // First token link is server-stamped by POST /notifications/registerToken.
         && !request.resource.data.keys().hasAny(['fcmTokens'])
         && profileNamesAreNotReserved(request.resource.data);
@@ -618,7 +618,7 @@ service cloud.firestore {
       // client-asserted `pinSet`/`hashedPin` must never be writable.
       allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin']) && profileUpdatedNamesAreNotReserved()) || (
         isUser(userId)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
         && fcmTokensRemovalOnly()
         && profileUpdatedNamesAreNotReserved()
       );

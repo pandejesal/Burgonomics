@@ -82,15 +82,11 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 7. Customer app has no self-serve refund request
 
-- **Status:** UNCHANGED 2026-12-04.
-- **Severity:** Product gap
-- **Impact:** The customer app has no self-serve refund request; support-ticket
-  resolution can refund, but the refund-policy page describes a flow the
-  customer cannot start.
-- **Why deferred:** Refund path exists via support tickets; adding a
-  customer-initiated flow is a product decision, not a bug fix.
-- **Next step / owner:** Product — either add the self-serve flow or align
-  the refund-policy copy with the ticket path.
+- **Status:** COPY ALIGNED (re-verified 2026-12-26). `burgonomics-foundation-core/src/features/legal/content/legalContent.ts` (`REFUND_POLICY`) already describes the exact server behavior: 60-second self-serve cancel window, unpaid-order cancel on Order Details, and human-reviewed refunds via support tickets (5–7 business days via Razorpay after store review; counter cash refunded at counter) — no unbuilt self-serve refund request is promised.
+- **Severity:** Product decision (optional future UX)
+- **Impact:** The customer app has no self-serve refund request button; refunds are handled via cancellation/support tickets, and the refund policy copy matches that flow.
+- **Why deferred:** Refund path exists via support tickets; adding a customer-initiated refund-request button is a product decision, not a launch blocker.
+- **Next step / owner:** None for launch; re-open only if Product wants a self-serve refund button.
 
 ## 8. `@grpc/grpc-js` < 1.13.6 via the Firebase SDK has no upstream fix (PARTIALLY RESOLVED 2026-12-22)
 

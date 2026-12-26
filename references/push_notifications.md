@@ -21,7 +21,7 @@ Customer order-status and chat notifications are not topics: they are sent as di
 ---
 
 ## 2. Partner POS Loud Audio Alarms
-- When a new order arrives on `branch_<id>_orders`, the Partner POS web & native app triggers a continuous looping high-urgency audio alarm (`new_order.wav`) until acknowledged by kitchen staff. Android references the raw resource without its extension (`res/raw/new_order`); ticket topics use the default notification sound.
+- When a new order arrives on `branch_<id>_orders`, the Partner native app uses the bundled looping high-urgency audio alarm (`res/raw/new_order.wav`, referenced without its extension as `res/raw/new_order`); the Partner web console synthesizes its looping chime via the Web Audio API (`burgonomics-partner/src/utils/kdsAudio.ts`) so autoplay unlock works without waiting on an audio asset fetch. Ticket topics use the default notification sound.
 - Prevents missed orders during high-velocity lunch and dinner peak rushes.
 
 ---

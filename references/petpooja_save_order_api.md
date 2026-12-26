@@ -1839,7 +1839,11 @@ the Partner app should win over a POS "open" until staff reopen the outlet, i.e.
 an operator override that the POS cannot silently clear. Implementing it needs
 the Partner toggle to write the gate plus an override field the update respects.
 
-**Known gap this branch does NOT close:**
+**Known gap this branch does NOT close — RESOLVED (re-verified 2026-12-26):**
+`AdminStoresPage.tsx` has since been removed; `burgonomics-partner/src/pages/BranchesPage.tsx`
+and `src/hooks/useBranches.ts` now route outlet open/close changes through
+`partnerFunctionsApi.ts` → `POST /stores/setOperatingStatus`, keeping
+`stores/*.isOpen` and `admin_stores` synchronized under Rule C. Original note retained for history:
 `burgonomics-partner/src/admin/pages/AdminStoresPage.tsx`
 (`handleConfirmToggleStoreState` → `saveStores` → `adminStoresService.bulkUpsert`)
 writes ONLY `admin_stores`; no Partner code writes `stores/*.isOpen`. On a

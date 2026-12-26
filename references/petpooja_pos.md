@@ -53,7 +53,7 @@ shape below is kept as historical design only:
 - Triggered immediately upon payment capture (`payment.status == 'paid'`).
 - POSTs to the Orders API **`/save_order`** with the nested V2.1.0 `orderinfo` payload (P1) and the branch's `restId` (P3).
 - **Idempotency (P5)**: Each push carries our order id as `clientOrderID`; re-sends reuse the SAME `clientOrderID` so Petpooja dedupes. A `success == "1"` response stores Petpooja's `orderID` on `orders/{orderId}.petpooja`.
-- **Retry Queue**: In case of temporary Petpooja gateway failure, backoff retries occur at 1 min, 5 mins, and 30 mins (`pending_petpooja_retry`), each re-sending the identical `clientOrderID` so a lost-response success cannot double-print a KOT.
+- **Retry Queue**: In case of temporary Petpooja gateway failure, backoff retries occur at 5m, 10m, 20m, and 40m (max 4 retry attempts per `functions/src/modules/petpooja/retryBackoff.ts`: `PETPOOJA_RETRY_BACKOFF_MS` / `PETPOOJA_MAX_RETRY_ATTEMPTS`), persisting `petpoojaNextRetryAtMs` alongside `petpoojaStatus: "pending_retry"` (supersedes the earlier 1m/5m/30m max-3 proposal). See §6 for the vendor-doc caveat on duplicate suppression.
 - Orders are visible immediately in Partner POS regardless of Petpooja status.
 
 ---

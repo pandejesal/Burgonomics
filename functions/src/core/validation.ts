@@ -950,6 +950,63 @@ export const storeOperatingStatusSchema = z
   })
   .strict();
 
+export const petpoojaStatusSchema = z.object({
+  branchId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/),
+});
+
+// Capture-recovery boundary schemas (preserve the routes' exact 400
+// `{ code: "invalid_request" }` response shape via `.safeParse` in index.ts).
+const RECOVERY_FUTURE_BUFFER_MS = 5 * 60 * 1000;
+const recoveryOrderIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const recoveryPaymentIdSchema = z.string().regex(/^pay_[A-Za-z0-9_-]{1,100}$/);
+const recoveryMonthKeySchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+const recoveryReasonSchema = z
+  .string()
+  .max(500)
+  .refine((v) => v.trim().length > 0, "reason is required");
+const recoveryCapturedAtMsSchema = z
+  .number()
+  .int()
+  .min(0)
+  .refine(
+    (v) => Number.isSafeInteger(v) && v <= Date.now() + RECOVERY_FUTURE_BUFFER_MS,
+    "capturedAtMs out of range"
+  );
+
+export const settlementResolveCaptureSchema = z.object({
+  orderId: recoveryOrderIdSchema,
+  razorpayPaymentId: recoveryPaymentIdSchema,
+  capturedAtMs: recoveryCapturedAtMsSchema,
+  reason: recoveryReasonSchema,
+  istMonthKey: recoveryMonthKeySchema.optional(),
+});
+
+export const settlementResolveNotCapturedSchema = z.object({
+  orderId: recoveryOrderIdSchema,
+  razorpayPaymentId: recoveryPaymentIdSchema,
+  reason: recoveryReasonSchema,
+});
+
+export const settlementReconcileCaptureMonthSchema = z.object({
+  orderId: recoveryOrderIdSchema,
+  keepMonth: recoveryMonthKeySchema,
+  reason: recoveryReasonSchema,
+});
+
+export const settlementRetryCaptureRegenerationSchema = z.object({
+  orderId: recoveryOrderIdSchema,
+});
+
+// Keep `confirm` open for `releaseStaleSettlementPayoutClaim` so its explicit
+// `PAYOUT_STALE_CLAIM_CONFIRM_REQUIRED` / `PAYOUT_ID_REQUIRED` codes remain intact.
+export const settlementReleaseStaleClaimSchema = z
+  .object({
+    payoutId: z.string().optional(),
+    payoutRecordId: z.string().optional(),
+    confirm: z.unknown().optional(),
+  })
+  .passthrough();
+
 export function validateBody<T>(schema: z.ZodType<T>) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const parsed = schema.safeParse(req.body);
