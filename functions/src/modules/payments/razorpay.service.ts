@@ -24,6 +24,7 @@ import {
 import { COMPLETED_STATUS_CODES, isCancelledOrderStatusCode } from "../orders/orderStatus";
 import { cancelRefundRequestId } from "../orders/cancelRefundObligation";
 import { isOrderOwnedByCanonicalUid } from "../orders/orderOwnership";
+import { assertCustomerAgeAllowed } from "../auth/ageGate";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
 import { orderPricingFieldsOf, refreshedOnlineDraftReceipt } from "./orderPricingFields";
 // Coupon redemption is atomic with the order: reserved in the pricing-stamp
@@ -1597,6 +1598,11 @@ export async function createPaymentOrder(params: CreateOrderParams) {
     ? await assertPayableOrderDoc(params.orderId, params.customerId)
     : null;
   if (!orderData) throw orderDocRequiredError();
+
+  // P-74: fail-closed age gate where `dateOfBirth` exists on users/{uid} or
+  // customers/{uid}. Runs before outlet/intent reuse/gateway calls so an
+  // under-18 or unverifiable profile cannot mint or reuse a payable order.
+  await assertCustomerAgeAllowed(params.customerId);
 
   // PAY-15: the branch comes from the ORDER too. It decides the packaging fee
   // and the Route transfer target, so a request branch must never move money.

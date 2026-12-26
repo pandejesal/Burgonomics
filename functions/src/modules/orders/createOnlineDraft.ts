@@ -36,6 +36,7 @@ import { branchConfigFromDoc } from "./createCashOrder";
 import { planShortCodeReservation } from "./shortCode";
 import { whatsappConsentFields } from "../notifications/whatsappConsent";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
+import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
 
 /**
  * Server-owned online order draft. The client sends only catalogue selections
@@ -480,6 +481,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         );
       }
 
+      // P-74: fail-closed age gate where `dateOfBirth` exists on users/{uid}
+      // or customers/{uid}. Still a read (no writes have run yet) and sits
+      // after replay checks so retries of already-created drafts stay idempotent.
+      await assertCustomerAgeAllowed(actorUid, tx);
+
       let storeData: Record<string, any> | null = null;
       // Canonical store identity comes from the resolved store doc's snapshot
       // id, never from a client-claimed identifier alone.
@@ -706,6 +712,9 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
     });
   } catch (error: unknown) {
     if (error instanceof OnlineDraftError) throw error;
+    if (error instanceof AgeGateError) {
+      throw new OnlineDraftError(error.statusCode, error.code, error.message);
+    }
     if (isCouponRefusal(error)) {
       const refusal = error as Error & { code: string; statusCode: number };
       throw new OnlineDraftError(refusal.statusCode, refusal.code, refusal.message);

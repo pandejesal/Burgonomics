@@ -41,6 +41,7 @@ import {
 } from "../coupons/couponAuthority";
 import { posSyncQueueFields } from "../payments/posSyncQueue";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
+import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
 
 /**
  * Counter-cash / pay-at-counter order creation (takeaway & dine-in only;
@@ -376,6 +377,11 @@ export async function createCashOrder(
           "Tips cannot be added to a cash order. Please remove the tip and retry."
         );
       }
+
+      // P-74: fail-closed age gate where `dateOfBirth` exists on users/{uid}
+      // or customers/{uid}. Still a read (no writes have run yet) and sits
+      // after replay checks so retries of already-placed orders stay idempotent.
+      await assertCustomerAgeAllowed(actorUid, tx);
 
       // 2. The branch comes from the STORE link, and a client branchId must
       // agree with it — a caller cannot point a store's order at another
@@ -878,6 +884,9 @@ export async function createCashOrder(
     });
   } catch (error: unknown) {
     if (error instanceof CashOrderError) throw error;
+    if (error instanceof AgeGateError) {
+      throw new CashOrderError(error.statusCode, error.code, error.message);
+    }
     const statusCode = Number((error as any)?.statusCode);
     const code = String((error as any)?.code || "");
     if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode < 500 && code) {

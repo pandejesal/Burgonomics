@@ -1411,7 +1411,7 @@ app.post("/payments/createPaymentOrder", optionalAuthWithRevocationCheck, valida
     // Pass through service status codes (400 validation, 503 retryable
     // outage — the client retries the SAME idempotencyKey, never a fresh one).
     // A 500 is not a contract: it gets the fixed body (FIX-H1).
-    const status = err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 503 ? err.statusCode : 500;
+    const status = err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 503 ? err.statusCode : 500;
     respondRouteError(res, err, status, {
       scope: "payments/createPaymentOrder",
       message: "Failed to create payment order",

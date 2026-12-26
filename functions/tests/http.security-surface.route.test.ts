@@ -88,18 +88,29 @@ vi.mock("../src/modules/notifications/unregisterToken", () => ({
  */
 const BACKEND_DETAIL = "7 PERMISSION_DENIED: Missing or insufficient permissions";
 
-const serviceStub = vi.hoisted(() => ({ typedPaymentRefusal: false }));
+const serviceStub = vi.hoisted(() => ({
+  typedPaymentRefusal: false as false | "conflict" | "forbidden_age",
+}));
 
 vi.mock("../src/modules/payments/razorpay.service", async () => {
   const actual = await vi.importActual<any>("../src/modules/payments/razorpay.service");
   return {
     ...actual,
     createPaymentOrder: async () => {
-      if (serviceStub.typedPaymentRefusal) {
+      if (serviceStub.typedPaymentRefusal === "conflict") {
         throw Object.assign(new Error("Payment intent already completed"), {
           statusCode: 409,
           code: "PAYMENT_INTENT_COMPLETED",
         });
+      }
+      if (serviceStub.typedPaymentRefusal === "forbidden_age") {
+        throw Object.assign(
+          new Error("Customers under 18 years of age cannot place orders or make payments."),
+          {
+            statusCode: 403,
+            code: "AGE_GATE_UNDER_18",
+          }
+        );
       }
       throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
     },
@@ -389,7 +400,7 @@ describe("conditional 5xx fallbacks never echo the backend (finding FIX-H1)", ()
   it("keeps a TYPED service refusal's message (the 4xx contract is untouched)", async () => {
     // Same route, same module: a typed refusal is answered verbatim, which proves
     // the fixed body is a branch on the resolved status, not a blanket scrub.
-    serviceStub.typedPaymentRefusal = true;
+    serviceStub.typedPaymentRefusal = "conflict";
     try {
       const res = await fetch(`${baseUrl}/payments/createPaymentOrder`, {
         method: "POST",
@@ -406,6 +417,30 @@ describe("conditional 5xx fallbacks never echo the backend (finding FIX-H1)", ()
       expect(await res.json()).toMatchObject({
         error: "Payment intent already completed",
         code: "PAYMENT_INTENT_COMPLETED",
+      });
+    } finally {
+      serviceStub.typedPaymentRefusal = false;
+    }
+  });
+
+  it("passes through 403 AGE_GATE_UNDER_18 on POST /payments/createPaymentOrder", async () => {
+    serviceStub.typedPaymentRefusal = "forbidden_age";
+    try {
+      const res = await fetch(`${baseUrl}/payments/createPaymentOrder`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          orderId: "ord_h1_payment_age_gate",
+          storeId: "store_h1_probe",
+          orderType: "takeaway",
+          items: [{ productId: "prod_h1", price: 199, quantity: 1 }],
+        }),
+      });
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({
+        error: "Customers under 18 years of age cannot place orders or make payments.",
+        code: "AGE_GATE_UNDER_18",
       });
     } finally {
       serviceStub.typedPaymentRefusal = false;
