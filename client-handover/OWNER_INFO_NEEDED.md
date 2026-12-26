@@ -6,8 +6,10 @@
 > software. Consequence for every request in this file: account ownership,
 > funding and contracts belong to the Burgonomics partners; Erowan requests
 > access or a decision, and never treats a vendor credential as its own asset.
-> Production keys are transferred through the agreed secure channel (dashboard /
-> `functions/.env`), never over WhatsApp or email.
+> **Agreed credential channel (owner decision, 2026-12-26): WhatsApp or email.**
+> A key transferred that way is still never committed to the repo, pasted into
+> docs, or bundled into the apps; it is loaded into `functions/.env` / the
+> hosting dashboard and rotated if the thread was shared with anyone else.
 
 One file for everything the Burgonomics team must still supply before production.
 Items below are limited to facts that are **not already recorded** in this
