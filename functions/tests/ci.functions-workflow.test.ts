@@ -280,6 +280,44 @@ describe("Emulator suite coverage", () => {
     expect(dedicatedChatCreate![1]).toContain("tests/rules.chat-create-channel.emulator.test.ts");
     expect(allScript).toContain("tests/rules.chat-create-channel.emulator.test.ts");
   });
+
+  it("excludes every emulator suite on disk from vitest.config.ts when FIRESTORE_EMULATOR_HOST is unset", () => {
+    const vitestConfig = fs
+      .readFileSync(path.resolve(process.cwd(), "vitest.config.ts"), "utf8")
+      .replace(/\/\/.*$/gm, "");
+    const firestoreBranch = vitestConfig.match(
+      /process\.env\.FIRESTORE_EMULATOR_HOST\s*\?\s*\[\s*\]\s*:\s*\[([\s\S]*?)\]/,
+    );
+    expect(firestoreBranch, "FIRESTORE_EMULATOR_HOST exclude branch in vitest.config.ts").toBeTruthy();
+    const excluded = [
+      ...new Set(
+        [...firestoreBranch![1].matchAll(/["'](tests\/[\w.-]+\.emulator\.test\.ts)["']/g)].map(
+          (m) => m[1],
+        ),
+      ),
+    ].sort();
+    const expected = onDisk.map((suite) => `tests/${suite}`).sort();
+    expect(
+      expected.filter((suite) => !excluded.includes(suite)),
+      "emulator suites missing from functions/vitest.config.ts exclude list (M13 regression)",
+    ).toEqual([]);
+    expect(
+      excluded.filter((suite) => !expected.includes(suite)),
+      "stale emulator suites listed in functions/vitest.config.ts exclude list",
+    ).toEqual([]);
+  });
+
+  it("excludes storage.rules.test.ts from vitest.config.ts when STORAGE_EMULATOR_HOST is unset", () => {
+    const vitestConfig = fs
+      .readFileSync(path.resolve(process.cwd(), "vitest.config.ts"), "utf8")
+      .replace(/\/\/.*$/gm, "");
+    const storageBranch = vitestConfig.match(
+      /process\.env\.STORAGE_EMULATOR_HOST\s*\?\s*\[\s*\]\s*:\s*\[([\s\S]*?)\]/,
+    );
+    expect(storageBranch, "STORAGE_EMULATOR_HOST exclude branch in vitest.config.ts").toBeTruthy();
+    expect(storageBranch![1]).toContain('"tests/storage.rules.test.ts"');
+    expect(scripts["test:storage-rules"] ?? "").toContain("tests/storage.rules.test.ts");
+  });
 });
 
 /** Two root workflows installing two different CLIs is how "works on my lane" starts. */

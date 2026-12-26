@@ -874,7 +874,9 @@ function markdownFiles(root) {
   walk("docs");
   walk("references");
   const functionsReadme = path.join(root, "functions/README.md");
-  if (existsSync(functionsReadme)) found.add(functionsReadme);
+  if (existsSync(functionsReadme) && (!tracked || tracked.has("functions/README.md"))) {
+    found.add(functionsReadme);
+  }
   return [...found].sort();
 }
 
@@ -1773,7 +1775,7 @@ function docChainingDocs(root) {
   };
   for (const dir of ["_config", "stages", "references", "docs", "client-handover", "scripts"]) walk(dir);
   for (const doc of ["functions/AGENTS.md", "functions/README.md"]) {
-    if (existsSync(path.join(root, doc))) found.add(doc);
+    if (existsSync(path.join(root, doc)) && (!tracked || tracked.has(doc))) found.add(doc);
   }
   return [...found].sort();
 }
@@ -2364,12 +2366,22 @@ function verificationRecordProblems(name, text) {
   return problems;
 }
 
+function filterTrackedMarkdown(rels, tracked) {
+  return tracked ? rels.filter((rel) => tracked.has(rel)) : rels;
+}
+
 test("verification records are either complete or banner-marked incomplete", () => {
   const dir = path.join(ROOT, "references", "verification");
-  const files = readdirSync(dir).filter((entry) => entry.endsWith(".md"));
+  const tracked = trackedMarkdown(ROOT);
+  const files = filterTrackedMarkdown(
+    readdirSync(dir)
+      .filter((entry) => entry.endsWith(".md"))
+      .map((entry) => `references/verification/${entry}`),
+    tracked,
+  );
   assert.ok(files.length >= 17, `expected the verification records, found ${files.length}`);
-  const problems = files.flatMap((entry) =>
-    verificationRecordProblems(`references/verification/${entry}`, readFileSync(path.join(dir, entry), "utf8")),
+  const problems = files.flatMap((rel) =>
+    verificationRecordProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
   );
   assert.deepEqual(problems, [], problems.join("\n"));
 });
@@ -2427,10 +2439,14 @@ const STAGE_HISTORICAL_BANNER =
   /Historical record[^\n]*\b20\d\d-\d\d-\d\d\b[\s\S]{0,600}?not current verification/i;
 
 test("stage output summaries are banner-marked historical", () => {
-  const stages = readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => `stages/${entry.name}/output/stage_summary.md`)
-    .filter((rel) => existsSync(path.join(ROOT, rel)));
+  const tracked = trackedMarkdown(ROOT);
+  const stages = filterTrackedMarkdown(
+    readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => `stages/${entry.name}/output/stage_summary.md`)
+      .filter((rel) => existsSync(path.join(ROOT, rel))),
+    tracked,
+  );
   assert.ok(stages.length >= 13, `expected every stage summary, found ${stages.length}`);
   const problems = [];
   for (const rel of stages) {
@@ -2493,10 +2509,14 @@ function undatedTestCountProblems(name, text) {
 }
 
 test("stage contracts never state an undated large test count", () => {
-  const stages = readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => `stages/${entry.name}/CONTEXT.md`)
-    .filter((rel) => existsSync(path.join(ROOT, rel)));
+  const tracked = trackedMarkdown(ROOT);
+  const stages = filterTrackedMarkdown(
+    readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => `stages/${entry.name}/CONTEXT.md`)
+      .filter((rel) => existsSync(path.join(ROOT, rel))),
+    tracked,
+  );
   const problems = stages.flatMap((rel) =>
     undatedTestCountProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
   );
@@ -2578,9 +2598,13 @@ function partnerInstallProblems(name, text) {
 }
 
 test("root docs never install the partner app without --ignore-scripts", () => {
-  const docs = readdirSync(ROOT, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
-    .map((entry) => entry.name);
+  const tracked = trackedMarkdown(ROOT);
+  const docs = filterTrackedMarkdown(
+    readdirSync(ROOT, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name))
+      .map((entry) => entry.name),
+    tracked,
+  );
   const problems = docs.flatMap((rel) =>
     partnerInstallProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
   );
@@ -2692,7 +2716,9 @@ function operatorDocs(root) {
   }
   for (const dir of ["_config", "references", "client-handover", "docs", "scripts"]) addMarkdown(dir);
   const functionsReadme = path.join(root, "functions", "README.md");
-  if (existsSync(functionsReadme)) found.add(functionsReadme);
+  if (existsSync(functionsReadme) && (!tracked || tracked.has("functions/README.md"))) {
+    found.add(functionsReadme);
+  }
   return [...found].sort();
 }
 
@@ -3383,11 +3409,12 @@ test("REGRESSION: a phantom packages/ entry in the AGENTS.md tree fails", () => 
  * developer-machine path; pasted terminal output is normalized to `<repo>`.
  */
 function operatorMarkdown(root) {
+  const tracked = trackedMarkdown(root);
   const files = shippedMarkdown(root);
   files.push(...stageContextDocs(root));
   files.push(...clientHandoverMarkdown(root));
   for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
-    if (existsSync(path.join(root, rel))) files.push(rel);
+    if (existsSync(path.join(root, rel)) && (!tracked || tracked.has(rel))) files.push(rel);
   }
   return [...new Set(files)].sort();
 }
@@ -3422,6 +3449,29 @@ test("operator markdown excludes untracked scratch markdown files in git checkou
   for (const rel of files) {
     assert.ok(tracked.has(rel), `operatorMarkdown included untracked file: ${rel}`);
   }
+  const toRel = (file) => (path.isAbsolute(file) ? path.relative(ROOT, file) : file).replace(/\\/g, "/");
+  for (const [name, list] of [
+    ["markdownFiles", markdownFiles(ROOT)],
+    ["docChainingDocs", docChainingDocs(ROOT)],
+    ["shippedMarkdown", shippedMarkdown(ROOT)],
+    ["clientHandoverMarkdown", clientHandoverMarkdown(ROOT)],
+    ["archivedMarkdown", archivedMarkdown(ROOT)],
+    ["operatorDocs", operatorDocs(ROOT)],
+    ["stageContextDocs", stageContextDocs(ROOT)],
+  ]) {
+    for (const file of list) {
+      const rel = toRel(file);
+      assert.ok(tracked.has(rel), `${name} included untracked file: ${rel}`);
+    }
+  }
+  assert.deepEqual(
+    filterTrackedMarkdown(["README.md", "scratch-untracked.md"], new Set(["README.md"])),
+    ["README.md"],
+  );
+  assert.deepEqual(filterTrackedMarkdown(["README.md", "scratch-untracked.md"], null), [
+    "README.md",
+    "scratch-untracked.md",
+  ]);
 });
 
 test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {

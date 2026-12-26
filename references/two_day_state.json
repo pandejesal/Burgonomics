@@ -10,11 +10,12 @@
                       "C1",
                       "C2",
                       "C3",
-                      "C4"
+                      "C4",
+                      "C5"
                   ],
     "blocked":  [
 
                 ],
-    "cycle":  11,
+    "cycle":  12,
     "note":  "A1 (review+commit of the promise-ledger gap batch) is done by the parent session before the driver starts. The driver takes the next pending queue item."
 }
