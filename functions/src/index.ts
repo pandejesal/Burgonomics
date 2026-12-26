@@ -203,6 +203,11 @@ import { registerOutletLinkRoutes } from "./modules/stores/outletLinkRoutes";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { registerConsentRoutes } from "./modules/consent/consentRoutes";
 import { registerFranchiseLeadRoutes } from "./modules/franchise/franchiseLeadRoute";
+import {
+  ERROR_REPORT_PATH,
+  ERROR_REPORT_RATE_LIMIT_MAX,
+  registerErrorReportRoute,
+} from "./modules/ops/errorReportRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
 import {
@@ -452,6 +457,12 @@ const DISPATCH_WEBHOOK_PATH_PREFIX = "/dispatch/webhooks/";
 const PUBLIC_RATE_LIMIT_EXEMPT_PATHS: ReadonlySet<string> = new Set(
   ["/health"].map(normalizedPath)
 );
+const NORMALIZED_ERROR_REPORT_PATH = normalizedPath(ERROR_REPORT_PATH);
+
+/** True for the unauthenticated browser-error beacon endpoint. */
+function isErrorReportPath(path: string): boolean {
+  return normalizedPath(path) === NORMALIZED_ERROR_REPORT_PATH;
+}
 
 /** 15 minutes, shared by both budgets so their windows cannot drift apart. */
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -534,7 +545,11 @@ async function resolveRateLimitIdentity(
   _res: Response,
   next: NextFunction
 ): Promise<void> {
-  if (isWebhookRateLimitedPath(req.path) || isPublicRateLimitExempt(req.path)) {
+  if (
+    isWebhookRateLimitedPath(req.path) ||
+    isPublicRateLimitExempt(req.path) ||
+    isErrorReportPath(req.path)
+  ) {
     next();
     return;
   }
@@ -590,7 +605,10 @@ const limiter = rateLimit({
   // string list: a slash/case variant routes to the webhook handler and must
   // therefore leave the general budget alone, and a new
   // `/dispatch/webhooks/<provider>` route is exempt here the day it exists.
-  skip: (req) => isWebhookRateLimitedPath(req.path) || isPublicRateLimitExempt(req.path),
+  skip: (req) =>
+    isWebhookRateLimitedPath(req.path) ||
+    isPublicRateLimitExempt(req.path) ||
+    isErrorReportPath(req.path),
 });
 
 /**
@@ -774,6 +792,20 @@ const authAssignRoleLimiter = routeRateLimiter("auth-assign-role");
 const authSetClaimsLimiter = routeRateLimiter("auth-set-claims");
 const couponListLimiter = routeRateLimiter("coupons-list", "Too many coupon requests, please try again later");
 const couponUsageLimiter = routeRateLimiter("coupons-usage", "Too many coupon requests, please try again later");
+
+const errorReportLimiter = rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: ERROR_REPORT_RATE_LIMIT_MAX,
+  message: {
+    error: "Too many error reports, please try again later",
+    code: "RATE_LIMITED",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => `error-report:${rateLimitIpKey(req)}`,
+  validate: { forwardedHeader: false },
+  skip: (req) => !isErrorReportPath(req.path),
+});
 
 /**
  * Typed service refusals keep their authored 4xx/503 status; anything else
@@ -1234,6 +1266,10 @@ app.use(limiter);
 // skips exactly those). Placed here — before body parsing and long before any
 // route — so a refused delivery never reaches a parser or a handler.
 app.use(webhookLimiter);
+// Dedicated IP-keyed budget for the unauthenticated browser-error beacon so a
+// crash loop or flood cannot spend the general 100/15-min NAT budget and is
+// refused before any body bytes are buffered.
+app.use(errorReportLimiter);
 
 // NOTE: body parsing is registered once, in `apiBodyParsers` below, BEFORE the
 // route definitions. Do not reintroduce a parser here.
@@ -1292,11 +1328,21 @@ const requireJsonWebhookContentType = (
   }
   next();
 };
+const globalJsonParser = express.json({
+  limit: "2mb",
+  verify: rawBodyCapture,
+  type: isJsonBodyMediaType as any,
+});
 const apiBodyParsers = express.Router();
 apiBodyParsers.use(normalizeJsonMediaType() as any);
-apiBodyParsers.use(
-  express.json({ limit: "2mb", verify: rawBodyCapture, type: isJsonBodyMediaType as any })
-);
+apiBodyParsers.use((req, res, next) => {
+  // `/api/error-report` enforces its own 2 KiB parser (JSON + text/plain).
+  if (isErrorReportPath(req.path)) {
+    next();
+    return;
+  }
+  globalJsonParser(req, res, next);
+});
 apiBodyParsers.use(jsonBodyErrorHandler as any);
 app.use(apiBodyParsers);
 
@@ -4522,6 +4568,9 @@ registerConsentRoutes(app);
 // Customer-facing franchise-lead intake (franchiseLeadSchema, server-owned
 // status/requestId/timestamps, customerId bound to verified token uid).
 registerFranchiseLeadRoutes(app);
+
+// Unauthenticated, redacted browser-error beacon (log-only, 2 KiB cap, IP-limited).
+registerErrorReportRoute(app);
 
 registerResolveStoreWriteRoute(app);
 
