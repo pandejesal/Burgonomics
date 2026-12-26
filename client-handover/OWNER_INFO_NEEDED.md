@@ -1,5 +1,14 @@
 # Burgonomics — Owner / Ops Info Needed
 
+> **WHO IS WHO (confirmed by the agency 2026-12-26).** Burgonomics is owned by its
+> partners **Aditya Dave, Nehh Kakkad and Yash Kakkad** — the client/owner side.
+> **Erowan** (Jesal Pande) is the contracted agency that builds and operates the
+> software. Consequence for every request in this file: account ownership,
+> funding and contracts belong to the Burgonomics partners; Erowan requests
+> access or a decision, and never treats a vendor credential as its own asset.
+> Production keys are transferred through the agreed secure channel (dashboard /
+> `functions/.env`), never over WhatsApp or email.
+
 One file for everything the Burgonomics team must still supply before production.
 Items below are limited to facts that are **not already recorded** in this
 repository; the recorded legal identity is reproduced here so nobody re-asks for
