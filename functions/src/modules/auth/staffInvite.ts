@@ -26,7 +26,7 @@ export const InviteStaffSchema = z
     cityIds: z.array(z.string().min(1)).max(50).optional(),
   })
   // Strict: a client PIN (or any unknown credential) must fail LOUD, never
-  // be silently dropped — staff set their own PIN at first sign-in.
+  // be silently dropped — PIN sign-in is disabled and no server PIN flow exists.
   .strict();
 
 export type InviteStaffInput = z.infer<typeof InviteStaffSchema>;

@@ -607,8 +607,8 @@ export async function setUserCustomClaims(
     claimsUpdatedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
-  // Never persist a raw PIN on users/{uid}: only hashedPin/pinSet may be
-  // stored there. Strip any raw `pin` from the payload before the write.
+  // Never persist a raw PIN on users/{uid}: PIN sign-in is disabled and no
+  // server PIN flow exists. Strip any raw `pin` defensively before write.
   delete (profileFields as { pin?: unknown }).pin;
   const userProfileRef = db.collection("users").doc(targetUid);
   const adminRef = db.collection("admins").doc(targetUid);
