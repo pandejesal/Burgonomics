@@ -702,6 +702,22 @@ describe("autoRefund fail-closed + idempotent (B2-S1)", () => {
     expect(err?.statusCode).toBe(400);
   });
 
+  it("honours legacy dotted payment.capturedAmountPaise in the pre-tx ceiling check", async () => {
+    savedDocs["orders/order_rf_dotted_cap"] = {
+      "payment.razorpayPaymentId": "pay_rf_dotted_cap",
+      "payment.capturedAmountPaise": 25000,
+      pricing: { grandTotal: 100 },
+    };
+    const res: any = await autoRefund({
+      orderId: "order_rf_dotted_cap",
+      razorpayPaymentId: "pay_rf_dotted_cap",
+      amountRupees: 200,
+      reason: "refund up to legacy dotted capture",
+    });
+    expect(res.status).toBe("processed");
+    expect(savedDocs["orders/order_rf_dotted_cap"].refundedTotalPaise).toBe(20000);
+  });
+
   it("refuses COD/unpaid orders loud", async () => {
     savedDocs["orders/order_cod_9"] = { payment: { method: "cod" } };
     const err: any = await autoRefund({

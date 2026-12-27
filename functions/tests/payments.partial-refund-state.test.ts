@@ -683,3 +683,95 @@ describe("refund.processed Grill-Coins restore wiring", () => {
     expect(coins.restoreRedeemedCoins).not.toHaveBeenCalled();
   });
 });
+
+describe("Wave D1 refund ledger + autoRefund coupon settlement", () => {
+  let prevPg = false;
+  let prevPp = false;
+  beforeEach(() => {
+    couponSettle.settleCouponOnTerminalRefund.mockClear();
+    coins.restoreRedeemedCoins.mockClear();
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    prevPg = config.mock.paymentGateway;
+    prevPp = config.mock.petpoojaPos;
+    config.mock.paymentGateway = true;
+    config.mock.petpoojaPos = true;
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevPg;
+    config.mock.petpoojaPos = prevPp;
+  });
+
+  it("autoRefund settles a committed coupon only on a FULL proven refund", async () => {
+    savedDocs["orders/order_ar_cp_partial"] = {
+      id: "order_ar_cp_partial",
+      couponIntentId: "pi_ar_cp_partial",
+      payment: {
+        razorpayPaymentId: "pay_ar_cp_partial",
+        status: "completed",
+        capturedAmountPaise: 30000,
+      },
+      pricing: { grandTotal: 300 },
+    };
+    await autoRefund({
+      orderId: "order_ar_cp_partial",
+      razorpayPaymentId: "pay_ar_cp_partial",
+      amountRupees: 100,
+      reason: "partial",
+    });
+    expect(couponSettle.settleCouponOnTerminalRefund).not.toHaveBeenCalled();
+
+    savedDocs["orders/order_ar_cp_full"] = {
+      id: "order_ar_cp_full",
+      couponIntentId: "pi_ar_cp_full",
+      payment: {
+        razorpayPaymentId: "pay_ar_cp_full",
+        status: "completed",
+        capturedAmountPaise: 30000,
+      },
+      pricing: { grandTotal: 300 },
+    };
+    await autoRefund({
+      orderId: "order_ar_cp_full",
+      razorpayPaymentId: "pay_ar_cp_full",
+      amountRupees: 300,
+      reason: "full",
+    });
+    expect(couponSettle.settleCouponOnTerminalRefund).toHaveBeenCalledTimes(1);
+    expect(couponSettle.settleCouponOnTerminalRefund).toHaveBeenCalledWith(
+      "order_ar_cp_full",
+      "pi_ar_cp_full",
+      expect.any(Number),
+      { refundProven: true }
+    );
+  });
+
+  it("refund.processed raises refundLedger[refundId] monotonically when a pending echo understated it, and never lowers it on replay", async () => {
+    savedDocs["orders/order_wh_echo"] = {
+      id: "order_wh_echo",
+      paymentStatus: "completed",
+      payment: {
+        razorpayPaymentId: "pay_wh_echo",
+        status: "completed",
+        capturedAmountPaise: 30000,
+      },
+      refundStatus: "refund_pending",
+      refundLedger: { rfnd_echo_1: 10000 },
+      refundedTotalPaise: 10000,
+      settlementProcessedRefunds: {},
+    };
+    let call = mockReqRes(refundPayload("evt_wh_echo_up", "rfnd_echo_1", "pay_wh_echo", 30000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_wh_echo"].refundLedger.rfnd_echo_1).toBe(30000);
+    expect(savedDocs["orders/order_wh_echo"].refundedTotalPaise).toBe(30000);
+    expect(savedDocs["orders/order_wh_echo"].settlementProcessedRefunds.rfnd_echo_1).toBe(30000);
+    expect(savedDocs["orders/order_wh_echo"].refundStatus).toBe("refunded");
+
+    // A smaller replayed webhook must never pull refundLedger[refundId] downwards.
+    call = mockReqRes(refundPayload("evt_wh_echo_down", "rfnd_echo_1", "pay_wh_echo", 5000));
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_wh_echo"].refundLedger.rfnd_echo_1).toBe(30000);
+    expect(savedDocs["orders/order_wh_echo"].refundedTotalPaise).toBe(30000);
+  });
+});

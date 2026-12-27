@@ -145,7 +145,12 @@ function isCaptured(order: any): boolean {
 function isTerminalWithoutSale(order: any): boolean {
   if (!order) return false;
   const status = String(order.paymentStatus ?? order.payment?.status ?? "").toLowerCase();
-  const code = String(order.status?.code ?? "").toUpperCase();
+  const rawStatus = order.status;
+  const code = String(
+    typeof rawStatus === "string" ? rawStatus : rawStatus?.code ?? ""
+  )
+    .trim()
+    .toUpperCase();
   const refundStatus = String(order.refundStatus ?? order.payment?.refundStatus ?? "")
     .trim()
     .toLowerCase();

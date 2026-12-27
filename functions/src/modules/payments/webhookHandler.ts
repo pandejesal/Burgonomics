@@ -2674,10 +2674,19 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // the bank declined).
           const gatewayRefundStatus = String(refundEntity?.status || "").toLowerCase();
           const isFailedRefund = gatewayRefundStatus === "failed";
+          const prevLedgerPaise =
+            typeof refundId === "string" && refundId in ledger
+              ? Number(ledger[refundId]) || 0
+              : 0;
           const isNewRefund =
             !isFailedRefund &&
             typeof refundId === "string" && !!refundId && amountPaise > 0 && !(refundId in ledger);
-          if (isNewRefund) {
+          if (
+            !isFailedRefund &&
+            typeof refundId === "string" &&
+            !!refundId &&
+            amountPaise > prevLedgerPaise
+          ) {
             ledger[refundId] = amountPaise;
           }
           // Promote the processed amount EVEN on a replay (isNewRefund false).

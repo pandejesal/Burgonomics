@@ -4414,7 +4414,10 @@ export async function autoRefund(
   // against the PRICED total alone refused a legitimate full-capture refund
   // whenever the priced total sat below the capture (and left no local bound
   // at all when the priced total was missing).
-  const capturedPaiseForCeiling = Number(order.payment?.capturedAmountPaise);
+  const capturedPaiseForCeiling =
+    Number(order.payment?.capturedAmountPaise) ||
+    Number(order["payment.capturedAmountPaise"]) ||
+    0;
   const capturedRupeesForCeiling =
     Number.isFinite(capturedPaiseForCeiling) && capturedPaiseForCeiling > 0
       ? capturedPaiseForCeiling / 100
@@ -6075,12 +6078,42 @@ export async function autoRefund(
     // stay spent (PAY-03).
     const fullyRefunded =
       isFullRequest || (captureAuthority !== null && nextTotal >= captureAuthority);
-    return { nextTotal, fullyRefunded };
+    const couponIntentId =
+      typeof fresh?.couponIntentId === "string" && fresh.couponIntentId
+        ? fresh.couponIntentId
+        : undefined;
+    return { nextTotal, fullyRefunded, couponIntentId };
   });
-  const refundState = refundedTotal as { nextTotal: number; fullyRefunded: boolean };
+  const refundState = refundedTotal as {
+    nextTotal: number;
+    fullyRefunded: boolean;
+    couponIntentId?: string;
+  };
   void refundState.nextTotal;
 
   if (refundState.fullyRefunded) {
+    try {
+      await settleCouponOnTerminalRefund(
+        orderId,
+        refundState.couponIntentId,
+        Date.now(),
+        { refundProven: true }
+      );
+    } catch (err: any) {
+      // A coupon-settlement failure must never fail (or retry) a completed refund.
+      console.warn(
+        `[Payments] coupon settlement failed after full refund for order ${orderId}:`,
+        err?.message || err
+      );
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Coupon settlement failed after full refund for order ${orderId} — usage may stay consumed (${err?.message || err})`,
+        orderId,
+        razorpayPaymentId,
+        errorStack: err?.stack,
+      }).catch(() => undefined);
+    }
     try {
       const { restoreRedeemedCoins } = await import("../customers/customerCoins");
       await restoreRedeemedCoins({

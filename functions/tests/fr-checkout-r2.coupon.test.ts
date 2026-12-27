@@ -243,6 +243,28 @@ describe("M3 â€” durable online obligation is drained; a freed slot cannot 
     expect(h.docs.get(`coupon_stats/${CODE}`)?.committed).toBe(0);
   });
 
+  it("releases a legacy bare-string CANCELLED/REFUNDED obligation instead of committing it", async () => {
+    seedCoupon(2);
+    await reserve("ord_legacy_cancel", "intent_legacy_cancel");
+    h.docs.set("orders/ord_legacy_cancel", {
+      status: "CANCELLED",
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+    });
+    await reserve("ord_legacy_refund", "intent_legacy_refund");
+    h.docs.set("orders/ord_legacy_refund", {
+      status: "REFUNDED",
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+    });
+    const result = await drainCouponObligations();
+    expect(result.committed).toBe(0);
+    expect(result.released).toBe(2);
+    expect((await readCouponRedemption("ord_legacy_cancel"))?.status).toBe("released");
+    expect((await readCouponRedemption("ord_legacy_refund"))?.status).toBe("released");
+    expect(h.docs.get(`coupon_stats/${CODE}`)?.committed).toBe(0);
+  });
+
   it("post-TTL the slot is free, and the old order's late commit fails closed", async () => {
     seedCoupon(1);
     // A REAL reservation — no hand-written expiry, no edited counters.
