@@ -1698,6 +1698,19 @@ export async function handleDispatchWebhook(
               curProviderId &&
               normalizeProviderOrderId(curProviderId) === normalizeProviderOrderId(providerOrderId)
             ) {
+              // F6-sticky parity with applyEvent: a contained manual-review
+              // order must not be overwritten by a late non-DELIVERED callback
+              // (e.g. a generic cancel arming auto-rebook over customer_cancelled).
+              if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
+                return {
+                  alreadyBound: true as const,
+                  ignoredAfter:
+                    typeof freshOrder.deliveryStatus === "string" && freshOrder.deliveryStatus
+                      ? freshOrder.deliveryStatus
+                      : "needs_review",
+                  freshOrder,
+                };
+              }
               const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
               const storedClock = Number(freshOrder.lastProviderEventAtMs);
               if (

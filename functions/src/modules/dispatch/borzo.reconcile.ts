@@ -183,13 +183,22 @@ function buildBorzoPollPayload(borzoOrder: any, deliveryObj: any): Record<string
   };
 }
 
-function pollEventTimestampMs(payload: Record<string, any>, borzoOrder: any): number | null {
+function pollEventTimestampMs(
+  payload: Record<string, any>,
+  borzoOrder: any,
+  event: string | null
+): number | null {
   const primary = eventTimestampMs(payload);
   if (primary !== null) return primary;
+  // Never fall back to booking/creation clocks for later lifecycle transitions
+  // (e.g. parcel_picked_up / canceled), or an older booking timestamp would
+  // permanently wedge the event behind lastProviderEventAtMs.
   const fallbackRaw =
-    borzoOrder?.finished_datetime ??
-    borzoOrder?.courier_assigned_datetime ??
-    borzoOrder?.created_datetime;
+    event === "DELIVERED"
+      ? borzoOrder?.finished_datetime
+      : event === "DRIVER_ALLOCATED"
+        ? borzoOrder?.courier_assigned_datetime
+        : null;
   if (!fallbackRaw) return null;
   return eventTimestampMs({ order: { status_datetime: fallbackRaw } });
 }
@@ -279,9 +288,12 @@ export async function pollActiveBorzoOrdersWorker(): Promise<BorzoPollResult> {
       if (isClosedOrParked(fresh)) return;
 
       const failCount = Number(fresh.borzoPollCount || 0) + 1;
-      const silentFor = now - toMillis(fresh.updatedAt);
+      const lastUpdatedMs = toMillis(fresh.updatedAt);
+      const silentFor = lastUpdatedMs > 0 ? now - lastUpdatedMs : 0;
       const shouldPark =
         failCount >= BORZO_MAX_FAILED_POLLS || silentFor >= BORZO_STALE_MS;
+      // Preserve updatedAt on non-parked failures so the 2h silence clock keeps
+      // its true age; borzoPolledAt throttles the next poll without resetting it.
       await tx.set(
         doc.ref,
         {
@@ -289,12 +301,11 @@ export async function pollActiveBorzoOrdersWorker(): Promise<BorzoPollResult> {
             ? {
                 deliveryStatus: "needs_review",
                 needsRebook: false,
+                updatedAt: nowTs(),
               }
-            : {}),
+            : { borzoPolledAt: nowTs() }),
           borzoPollCount: failCount,
           borzoLastPollError: reason,
-          ...(shouldPark ? {} : { borzoPolledAt: nowTs() }),
-          updatedAt: nowTs(),
         },
         { merge: true }
       );
@@ -445,7 +456,7 @@ export async function pollActiveBorzoOrdersWorker(): Promise<BorzoPollResult> {
       }
 
       const payload = buildBorzoPollPayload(borzoOrder, deliveryObj);
-      const eventTs = pollEventTimestampMs(payload, borzoOrder);
+      const eventTs = pollEventTimestampMs(payload, borzoOrder, event);
       const driver =
         payload?.driver_details ||
         payload?.rider_details ||

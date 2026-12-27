@@ -373,4 +373,32 @@ describe("Shadowfax status poll (missed-webhook recovery)", () => {
     expect(fetchCalls).toHaveLength(0);
     expect(docOf("ord_sfx_poll_unkeyed").deliveryStatus).toBe("dispatched");
   });
+
+  it("preserves updatedAt on non-parked HTTP 500 so the 2h silence clock actually fires, and skips immediate park when updatedAt is missing", async () => {
+    const fortyMinAgo = { toMillis: () => Date.now() - 40 * 60 * 1000 };
+    seedOrder("ord_sfx_clock_keep", { updatedAt: fortyMinAgo });
+    fetchHandler = () => okJson({ detail: "internal error" }, 500);
+
+    const r1 = await pollActiveShadowfaxOrdersWorker();
+    expect(r1.parkedCount).toBe(0);
+    expect(docOf("ord_sfx_clock_keep").updatedAt).toBe(fortyMinAgo);
+    expect(docOf("ord_sfx_clock_keep").shadowfaxPolledAt).toBe("MOCK_TIMESTAMP");
+    expect(docOf("ord_sfx_clock_keep").shadowfaxPollCount).toBe(1);
+
+    delete savedDocs["orders/ord_sfx_clock_keep"];
+    const threeHoursAgo = { toMillis: () => Date.now() - 3 * 60 * 60 * 1000 };
+    seedOrder("ord_sfx_silent_2h", { updatedAt: threeHoursAgo, shadowfaxPollCount: 2 });
+    const r2 = await pollActiveShadowfaxOrdersWorker();
+    expect(r2.parkedCount).toBe(1);
+    expect(docOf("ord_sfx_silent_2h").deliveryStatus).toBe("needs_review");
+    expect(docOf("ord_sfx_silent_2h").needsRebook).toBe(false);
+    expect(docOf("ord_sfx_silent_2h").updatedAt).toBe("MOCK_TIMESTAMP");
+
+    delete savedDocs["orders/ord_sfx_silent_2h"];
+    seedOrder("ord_sfx_no_updated", { updatedAt: undefined });
+    const r3 = await pollActiveShadowfaxOrdersWorker();
+    expect(r3.parkedCount).toBe(0);
+    expect(docOf("ord_sfx_no_updated").deliveryStatus).toBe("dispatched");
+    expect(docOf("ord_sfx_no_updated").shadowfaxPollCount).toBe(1);
+  });
 });

@@ -281,9 +281,7 @@ export function terminalDeliveryStatus(d: any): string | null {
  * delivered one may not.
  */
 function isCancelledOrder(d: any): boolean {
-  if (d?.deliveryStatus === "cancelled") return true;
-  const code = typeof d?.status?.code === "string" ? d.status.code.toUpperCase() : "";
-  return code === "CANCELLED" || d?.status?.kind === "cancelled";
+  return terminalDeliveryStatus(d) === "cancelled";
 }
 
 function inHouseAssignmentError(): Error {
@@ -640,7 +638,12 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
       if (unconfirmedCancel) return { unconfirmedCancel };
       if (isInHouseAssignmentActive(d)) return { inHouse: true as const };
       if (isActiveDispatch(d)) return { reuse: true, data: d };
-      if (isNeedsReconciliation(d)) return { needsReconciliation: true as const };
+      if (
+        isNeedsReconciliation(d) ||
+        (d.dispatchStatus !== "dispatch_pending" && hasPendingCorrelation(d))
+      ) {
+        return { needsReconciliation: true as const };
+      }
       if (busyCheck(d)) return { busy: true };
       // F10: only an EXPIRED pending lease reaches here. If a provider POST was
       // already started, park instead of re-claiming (double-rider guard).
@@ -694,10 +697,8 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
   }
 
   // Fallback for Firestore shims without transactions (tests): same rules.
-  const terminal = terminalDeliveryStatus(order);
-  if (terminal) throw terminalError(terminal);
-  // Payment fence parity: re-read fresh when the ref allows it (the passed
-  // snapshot is the caller's possibly-stale pre-read); fall back to it.
+  // Re-read fresh when the ref allows it (the passed snapshot is the caller's
+  // possibly-stale pre-read) and evaluate every guard against `claimOrder`.
   let claimOrder = order;
   try {
     const freshSnap = await orderDoc.ref.get();
@@ -705,21 +706,29 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
   } catch {
     claimOrder = order;
   }
+  const terminal = terminalDeliveryStatus(claimOrder);
+  if (terminal) throw terminalError(terminal);
   const unpaidError = paymentGateErrorFor(claimOrder);
   if (unpaidError) throw unpaidError;
-  const unconfirmedCancel = pendingCancelBlocking(order);
+  const unconfirmedCancel = pendingCancelBlocking(claimOrder);
   if (unconfirmedCancel) throw dispatchCancelUnconfirmedError(unconfirmedCancel);
-  if (isInHouseAssignmentActive(order)) throw inHouseAssignmentError();
-  if (isActiveDispatch(order)) return storedDispatchSummary(order);
-  if (isNeedsReconciliation(order)) throw dispatchReconciliationRequiredError();
-  if (busyCheck(order)) throw dispatchInProgressError();
+  if (isInHouseAssignmentActive(claimOrder)) throw inHouseAssignmentError();
+  if (isActiveDispatch(claimOrder)) return storedDispatchSummary(claimOrder);
+  if (
+    isNeedsReconciliation(claimOrder) ||
+    (claimOrder.dispatchStatus !== "dispatch_pending" && hasPendingCorrelation(claimOrder))
+  ) {
+    throw dispatchReconciliationRequiredError();
+  }
+  if (busyCheck(claimOrder)) throw dispatchInProgressError();
   // F10 parity for the no-transaction shim: same expired-lease evidence rule.
-  if (await staleClaimMayHoldRemoteBooking(order, (ref) => ref.get())) {
+  if (await staleClaimMayHoldRemoteBooking(claimOrder, (ref) => ref.get())) {
     await orderDoc.ref.set(staleClaimParkWrite(), { merge: true });
     throw dispatchReconciliationRequiredError();
   }
 
-  const currentGen = (typeof order.dispatchGeneration === "number" ? order.dispatchGeneration : 0) + 1;
+  const currentGen =
+    (typeof claimOrder.dispatchGeneration === "number" ? claimOrder.dispatchGeneration : 0) + 1;
   const correlationToken = mintDispatchCorrelationToken(orderDoc.id, currentGen);
 
   const claimWrite = {
@@ -730,7 +739,7 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
       token: correlationToken,
       generation: currentGen,
       orderId: orderDoc.id,
-      branchId: order.branchId || null,
+      branchId: claimOrder.branchId || null,
       claimedAt: Date.now(),
       provider: null,
     },
@@ -740,7 +749,7 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
     {
       orderId: orderDoc.id,
       generation: currentGen,
-      branchId: order.branchId || null,
+      branchId: claimOrder.branchId || null,
       claimedAt: Date.now(),
       status: "pending",
     },
@@ -1888,7 +1897,9 @@ function acceptTimeoutMs(value: any): number {
 function acceptOverdueProviderFor(order: any, nowMs: number): string | null {
   if (!order) return null;
   if (order.dispatchAcceptOverdue === true) return null;
-  if (isCancelledOrder(order) || order.status?.terminal === true) return null;
+  if (terminalDeliveryStatus(order) !== null) return null;
+  if (order.dispatchStatus !== "dispatched") return null;
+  if (order.needsRebook === true) return null;
   if (String(order.deliveryStatus || "") !== "dispatched") return null;
   if (!order.dispatchOrderId) return null;
   // A rider may already have ACCEPTED while deliveryStatus stays "dispatched"
@@ -2095,12 +2106,7 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
     // `status.kind: "cancelled"`. Using it here closes the gap where an order
     // cancelled WITHOUT `terminal: true` (deliveryStatus left at "dispatched")
     // was still walked and re-booked.
-    if (
-      order.deliveryStatus === "delivered" ||
-      isCancelledOrder(order) ||
-      order.status?.terminal === true ||
-      order.status?.code === "DELIVERED"
-    ) {
+    if (terminalDeliveryStatus(order) !== null) {
       result.skipped++;
       await clearRebookFlag(doc);
       continue;

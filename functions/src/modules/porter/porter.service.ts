@@ -8,7 +8,7 @@ import {
   dispatchCancelUnconfirmedError,
   pendingCancelBlocking,
 } from "../dispatch/dispatch.cancelPending";
-import { ACTIVE_SCAN_PAGE, scanActiveDocuments, staleEnough } from "../dispatch/activeScan";
+import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "../dispatch/activeScan";
 import {
   timingSafeEqual,
   verifyPorterWebhookSignature,
@@ -1794,19 +1794,25 @@ export async function handlePorterWebhook(
       return { kind: "terminal" as const, currentDeliveryStatus, customerCancelled };
     }
 
-    // Monotonic per-booking event clock on the fresh snapshot: a delayed
-    // retry whose event time is not NEWER than the last applied event must
-    // not rewind a newer state. Porter events without a timestamp keep
-    // arrival-order behaviour. `eventTs` was computed by the gate above.
-    // DELIVERED is exempt (forward-only completion); the terminal/cancelled
-    // guard above still blocks it on a cancelled/wind-down order.
+    // Monotonic per-booking event clock on the fresh snapshot: scoped to the
+    // active dispatchOrderId (parity with dispatch.webhooks.ts) so a surviving
+    // timestamp from a superseded carrier/booking never rejects this booking's
+    // callbacks as stale. DELIVERED stays exempt (forward-only completion).
+    const clockDispatchOrderId =
+      normBookingId(currentOrder.dispatchOrderId ?? currentOrder.porterOrderId) ||
+      callbackBookingId;
     if (eventTs !== null && event !== "DELIVERED") {
       const storedTs = Number(currentOrder.lastProviderEventAtMs);
-      // Equal timestamps are legitimate (providers stamp whole seconds);
-      // exact redeliveries are deduped by event id/body hash, and
-      // terminal/wind-down states are already fenced above. Only a strictly
-      // older event is stale.
-      if (Number.isFinite(storedTs) && eventTs < storedTs) {
+      const storedScope = normBookingId(currentOrder.lastProviderEventDispatchOrderId);
+      const clockDecides =
+        Number.isFinite(storedTs) &&
+        Boolean(storedScope) &&
+        Boolean(clockDispatchOrderId) &&
+        storedScope === clockDispatchOrderId;
+      if (clockDecides && eventTs < storedTs) {
+        return { kind: "stale" as const, storedTs };
+      }
+      if (!clockDecides && Date.now() - eventTs > PORTER_WEBHOOK_FRESHNESS_MS) {
         return { kind: "stale" as const, storedTs };
       }
     }
@@ -1846,7 +1852,14 @@ export async function handlePorterWebhook(
   const updateData: Record<string, any> = {
     updatedAt: FieldValue.serverTimestamp(),
     porterWebhookEvent: rawEvent,
-    ...(eventTs !== null ? { lastProviderEventAtMs: eventTs } : {}),
+    ...(eventTs !== null
+      ? {
+          lastProviderEventAtMs: eventTs,
+          ...(clockDispatchOrderId
+            ? { lastProviderEventDispatchOrderId: clockDispatchOrderId }
+            : {}),
+        }
+      : {}),
   };
   let cancelAlert: "carrier" | "customer" | "returned" | "unverified" | null = null;
 
@@ -1903,6 +1916,9 @@ export async function handlePorterWebhook(
     }
 
     case "ARRIVED_AT_PICKUP":
+      if (alreadyMoving) {
+        return { kind: "terminal" as const, currentDeliveryStatus, customerCancelled };
+      }
       updateData.riderArrivedAtStore = true;
       updateData.riderArrivedAt = FieldValue.serverTimestamp();
       updateData.delivery = deliveryMirror({
@@ -2366,6 +2382,9 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
     if (d.dispatchStatus === "needs_reconciliation") {
       return { needsReconciliation: true as const };
     }
+    if (d.dispatchPendingCorrelation !== null && d.dispatchPendingCorrelation !== undefined) {
+      return { needsReconciliation: true as const };
+    }
 
     // F6 (integration-truth 2026-11-20, cycle 3): a COD delivery must reach the
     // door with a hand-over code. The paid lane mints its code at confirmation
@@ -2445,7 +2464,9 @@ export async function pollActivePorterOrdersWorker(): Promise<{
         if (!order?.porterOrderId) return false;
         // A row that moved to another carrier belongs to that carrier's poller.
         if (order?.dispatchProvider && order.dispatchProvider !== "porter") return false;
-        return staleEnough(order, now, FIFTEEN_MINUTES_MS);
+        const toMs = (v: any): number => (v?.toMillis ? v.toMillis() : Number(v) || 0);
+        const lastTouch = Math.max(toMs(order?.updatedAt), toMs(order?.lastPolledAt));
+        return now - lastTouch >= FIFTEEN_MINUTES_MS;
       },
       PORTER_POLL_CALL_BUDGET
     );
@@ -2495,9 +2516,14 @@ export async function pollActivePorterOrdersWorker(): Promise<{
         if (fresh.needsRebook === true) return;
         const freshFailCount = Number(fresh.porterPollCount || 0) + 1;
         const freshUpdatedMs =
-          typeof fresh.updatedAt?.toMillis === "function" ? fresh.updatedAt.toMillis() : lastUpdated;
-        const escalated = freshFailCount >= MAX_FAILED_POLLS || now - freshUpdatedMs >= STALE_MS;
+          typeof fresh.updatedAt?.toMillis === "function"
+            ? fresh.updatedAt.toMillis()
+            : Number(fresh.updatedAt) || 0;
+        const silentFor = freshUpdatedMs > 0 ? now - freshUpdatedMs : 0;
+        const escalated = freshFailCount >= MAX_FAILED_POLLS || silentFor >= STALE_MS;
         outcome = { applied: true, escalated, failCount: freshFailCount, branchId: fresh.branchId };
+        // Preserve updatedAt on non-escalated failures so the 2h silence clock
+        // keeps its true age; lastPolledAt throttles the next poll.
         tx.set(
           doc.ref,
           escalated
@@ -2512,7 +2538,6 @@ export async function pollActivePorterOrdersWorker(): Promise<{
                 porterPollCount: freshFailCount,
                 porterLastPollError: reason,
                 lastPolledAt: FieldValue.serverTimestamp(),
-                updatedAt: FieldValue.serverTimestamp(),
               },
           { merge: true }
         );

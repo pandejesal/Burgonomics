@@ -480,4 +480,85 @@ describe("Borzo status poll reconciliation (H9)", () => {
     expect(docOf("ord_brz_rebook_race").deliveryStatus).toBe("dispatched");
     expect(docOf("ord_brz_rebook_race").dispatchProvider).toBe("shadowfax");
   });
+
+  it("preserves updatedAt on non-parked HTTP 500 so the 2h silence clock actually fires", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fortyMinAgo = { toMillis: () => Date.now() - 40 * 60 * 1000 };
+    seedOrder("ord_brz_clock_keep", { updatedAt: fortyMinAgo });
+    fetchHandler = () => okJson({ is_successful: false, errors: ["unexpected_error"] }, 500);
+
+    const res1 = await pollActiveBorzoOrdersWorker();
+    expect(res1.parkedCount).toBe(0);
+    expect(docOf("ord_brz_clock_keep").updatedAt).toBe(fortyMinAgo);
+    expect(docOf("ord_brz_clock_keep").borzoPolledAt).toBe("MOCK_TIMESTAMP");
+    expect(docOf("ord_brz_clock_keep").borzoPollCount).toBe(1);
+
+    // Order silent for >2h parks even with borzoPollCount < 12.
+    delete savedDocs["orders/ord_brz_clock_keep"];
+    const threeHoursAgo = { toMillis: () => Date.now() - 3 * 60 * 60 * 1000 };
+    seedOrder("ord_brz_silent_2h", { updatedAt: threeHoursAgo, borzoPollCount: 2 });
+    const res2 = await pollActiveBorzoOrdersWorker();
+    expect(res2.parkedCount).toBe(1);
+    expect(docOf("ord_brz_silent_2h").deliveryStatus).toBe("needs_review");
+    expect(docOf("ord_brz_silent_2h").needsRebook).toBe(false);
+    expect(docOf("ord_brz_silent_2h").updatedAt).toBe("MOCK_TIMESTAMP");
+    warnSpy.mockRestore();
+  });
+
+  it("does not park on first HTTP 500 when updatedAt is missing", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    seedOrder("ord_brz_no_updated", { updatedAt: undefined });
+    fetchHandler = () => okJson({ is_successful: false, errors: ["unexpected_error"] }, 500);
+
+    const res = await pollActiveBorzoOrdersWorker();
+    expect(res.parkedCount).toBe(0);
+    expect(docOf("ord_brz_no_updated").deliveryStatus).toBe("dispatched");
+    expect(docOf("ord_brz_no_updated").borzoPollCount).toBe(1);
+    warnSpy.mockRestore();
+  });
+
+  it("does not fall back to booking/creation timestamps for timestamp-less parcel_picked_up or canceled polls", async () => {
+    const newerMs = Date.now() - 16 * 60 * 1000;
+    const bookingIso = new Date(newerMs - 30 * 60 * 1000).toISOString();
+    seedOrder("ord_brz_no_ts_pickup", {
+      deliveryStatus: "dispatched",
+      lastProviderEventAtMs: newerMs,
+      lastProviderEventDispatchOrderId: "55001122",
+    });
+    fetchHandler = () =>
+      okJson(
+        borzoOrdersResponse({
+          status: "active",
+          status_datetime: undefined,
+          created_datetime: bookingIso,
+          courier_assigned_datetime: bookingIso,
+          deliveries: [{ delivery_id: 909, status: "parcel_picked_up" }],
+        })
+      );
+
+    const res1 = await pollActiveBorzoOrdersWorker();
+    expect(res1.updatedCount).toBe(1);
+    expect(docOf("ord_brz_no_ts_pickup").deliveryStatus).toBe("in_transit");
+
+    for (const k of Object.keys(savedDocs)) delete savedDocs[k];
+    seedOrder("ord_brz_no_ts_cancel", {
+      deliveryStatus: "in_transit",
+      lastProviderEventAtMs: newerMs,
+      lastProviderEventDispatchOrderId: "55001122",
+    });
+    fetchHandler = () =>
+      okJson(
+        borzoOrdersResponse({
+          status: "canceled",
+          status_datetime: undefined,
+          created_datetime: bookingIso,
+          courier_assigned_datetime: bookingIso,
+        })
+      );
+
+    const res2 = await pollActiveBorzoOrdersWorker();
+    expect(res2.updatedCount).toBe(1);
+    expect(docOf("ord_brz_no_ts_cancel").deliveryStatus).toBe("needs_review");
+    expect(docOf("ord_brz_no_ts_cancel").rebookTrigger).toBe("cancellation_unverified");
+  });
 });

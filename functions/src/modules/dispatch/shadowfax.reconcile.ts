@@ -17,6 +17,7 @@ import {
   type PendingDispatchCancel,
 } from "./dispatch.cancelPending";
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
+import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
 
 /**
@@ -409,8 +410,11 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
       if (isClosedOrParked(fresh)) return;
 
       const failCount = Number(fresh.shadowfaxPollCount || 0) + 1;
-      const silentFor = now - toMillis(fresh.updatedAt);
+      const lastUpdatedMs = toMillis(fresh.updatedAt);
+      const silentFor = lastUpdatedMs > 0 ? now - lastUpdatedMs : 0;
       const shouldPark = failCount >= SHADOWFAX_MAX_FAILED_POLLS || silentFor >= SHADOWFAX_STALE_MS;
+      // Preserve updatedAt on non-parked failures so the 2h silence clock keeps
+      // its true age; shadowfaxPolledAt throttles the next poll without resetting it.
       await tx.set(
         doc.ref,
         {
@@ -420,12 +424,11 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
                 // Never an automatic rebook: a booking we cannot observe may
                 // still have a rider on it. A human decides.
                 needsRebook: false,
+                updatedAt: nowTs(),
               }
-            : {}),
+            : { shadowfaxPolledAt: nowTs() }),
           shadowfaxPollCount: failCount,
           shadowfaxLastPollError: reason,
-          ...(shouldPark ? {} : { shadowfaxPolledAt: nowTs() }),
-          updatedAt: nowTs(),
         },
         { merge: true }
       );
@@ -649,6 +652,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
       // Fresh-binding recheck + write in ONE transaction: a rebook that landed
       // while the pull was in flight must not inherit this carrier's status.
       let applied = false;
+      let statementFlag: any = null;
       const apply = async (tx: any) => {
         const freshSnap = await tx.get(doc.ref);
         const fresh = freshSnap.exists ? freshSnap.data() : undefined;
@@ -691,6 +695,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           );
           if (cashSettlement.applied) {
             finalPatch = { ...patch, ...cashSettlement.patch };
+            statementFlag = cashSettlement.statementFlag;
           }
         }
         await tx.set(doc.ref, finalPatch, { merge: true });
@@ -705,6 +710,9 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           get: (ref: any) => ref.get(),
           set: (ref: any, payload: any, opts?: any) => ref.set(payload, opts),
         });
+      }
+      if (applied && statementFlag) {
+        logCashCompletionAfterStatement(statementFlag);
       }
       return applied ? "updated" : "polled";
     } catch (err: any) {
