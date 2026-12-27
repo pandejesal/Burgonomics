@@ -131,6 +131,11 @@ while ((Get-Date) -lt $Deadline) {
       npm test *>> $log
       if ($LASTEXITCODE -ne 0) { $ok = $false }
     }
+    if ($ok) {
+      "--- gate: partner node guards (inventory pin, workflow contracts)" | Out-File -Append -LiteralPath $log
+      node --test "scripts/*.test.cjs" "scripts/*.test.mjs" "tests/rules-mirror.workflow.test.mjs" *>> $log
+      if ($LASTEXITCODE -ne 0) { $ok = $false }
+    }
     Pop-Location
   }
 
@@ -157,6 +162,13 @@ while ((Get-Date) -lt $Deadline) {
     if ($ok) {
       "--- gate: customer mobile budget" | Out-File -Append -LiteralPath $log
       npm run test:budget:mobile *>> $log
+      if ($LASTEXITCODE -ne 0) { $ok = $false }
+    }
+    if ($ok) {
+      "--- gate: customer Firestore rules (emulator; mirrors are shipped here)" | Out-File -Append -LiteralPath $log
+      $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+      $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+      npm run test:rules *>> $log
       if ($LASTEXITCODE -ne 0) { $ok = $false }
     }
     Pop-Location

@@ -4,7 +4,7 @@
 // firebase.json (firestore config). The authoritative copy lives in the root
 // Burgonomics workspace; the copies in burgonomics-foundation-core/firestore.rules
 // (emulator target of the rules suite, scripts/test-rules.mjs) and
-// burgonomics-partner/firestore.rules (reference mirror only — the partner app
+// burgonomics-partner/firestore.rules (reference mirror only â€” the partner app
 // has no firebase.json deploy target) are MIRRORS kept identical to this copy
 // after line-ending normalisation; scripts/firestore-rules-drift.mjs verifies
 // them and reports any raw byte difference. NEVER edit a mirror: change the
@@ -31,7 +31,7 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
-    // F06 — staff/operator activation. `users/{uid}.active` is the SINGLE
+    // F06 â€” staff/operator activation. `users/{uid}.active` is the SINGLE
     // authoritative suspension state (server-owned; no claim mirror).
     //
     // Read budget: one `exists` + one `get` on the same document (rules cache
@@ -79,7 +79,7 @@ service cloud.firestore {
     // admins-doc holder (branch_staff/support/regional) passed isAdmin(),
     // leaking cross-branch chats, the payment ledger, and customer profiles.
     // Branch/support access now flows ONLY via isStaff()/ownsBranch() on
-    // paths that explicitly grant it — never via isAdmin(). NOTE: a legacy
+    // paths that explicitly grant it â€” never via isAdmin(). NOTE: a legacy
     // admins doc WITHOUT a role field no longer passes (fail-closed); the
     // claims setter mirrors role into the doc on every assignment.
     function isAdmin() {
@@ -163,7 +163,7 @@ service cloud.firestore {
       );
     }
 
-    // C11 round C — rule C, enforced BEFORE commit. `setStaffStoreStatus` (Admin
+    // C11 round C â€” rule C, enforced BEFORE commit. `setStaffStoreStatus` (Admin
     // SDK, exempt from rules) stamps `storeStatusOverride: true` on the
     // storefront and the branch; only its staff REOPEN clears it. A client may
     // still edit ordinary fields while a close is in force, but it may never
@@ -306,7 +306,7 @@ service cloud.firestore {
         );
     }
 
-    // Loop 12: delivery handover needs OTP proof — POST
+    // Loop 12: delivery handover needs OTP proof â€” POST
     // /orders/verifyDeliveryOtp flips to DELIVERED server-side (lockout +
     // timing-safe compare). A direct client status write to DELIVERED on a
     // delivery order bypasses that proof, so staff client updates may never
@@ -403,7 +403,7 @@ service cloud.firestore {
         // feed cash reconciliation, POS financials and customer-facing totals.
         'subtotal', 'tax', 'deliveryFee', 'total', 'tipAmount',
         'promo', 'loyaltyPointsRedeemed', 'paymentMethod', 'deliveryQuoteId',
-        // M8 r3 — receipt money proof. The customer receipt prints the amount
+        // M8 r3 â€” receipt money proof. The customer receipt prints the amount
         // actually moved from these fields; a staff/owner client must never be
         // able to plant or edit them. The literal dotted name is required:
         // diff().affectedKeys() reports leaf paths, so naming only `payment`
@@ -459,7 +459,7 @@ service cloud.firestore {
       return ['notes'];
     }
 
-    // M8 r4 — receipt evidence must stay UNCHANGED on client writes. Staff may
+    // M8 r4 â€” receipt evidence must stay UNCHANGED on client writes. Staff may
     // still edit unrelated order fields (status via the server endpoint, notes,
     // etc.); only the server merge-set that stamps capture/collection may
     // introduce or change these fields. get() resolves dotted paths inside
@@ -658,7 +658,7 @@ service cloud.firestore {
     // Regional scope is derived solely from the authoritative registry, never
     // a stale token or a client-selected outlet. This helper is orders-only.
     // F06: a regional operator is privileged, so the registry row alone is no
-    // longer enough — the account must also be active.
+    // longer enough â€” the account must also be active.
     function regionalOrderRead(branchId) {
       let admin = get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
       return admin.role == 'regional_manager'
@@ -706,7 +706,7 @@ service cloud.firestore {
       ) || (
         isBranchOwner() &&
         ownsBranch(resource.data.branchId) &&
-        // Loop 12: delivery handover needs OTP proof — never direct.
+        // Loop 12: delivery handover needs OTP proof â€” never direct.
         !directDeliveredBypass() &&
         // SEC-04: status moves ONLY through POST /orders/bumpStatus (branch
         // scope check + audit record). No partner client writes an order's
@@ -745,7 +745,7 @@ service cloud.firestore {
     }
 
     // SEC-11 (A3 finding 1, owner-approved split): a branch document is now
-    // DISCOVERY DATA ONLY — name, city, address, phone, coordinates, hours and
+    // DISCOVERY DATA ONLY â€” name, city, address, phone, coordinates, hours and
     // the customer gate. The POS/payment identifiers that used to sit here
     // (`petpooja`, `petpoojaStoreId`, `restIDs`, the retired
     // `razorpayAccountId` and the franchise bank fields) moved to
@@ -753,7 +753,7 @@ service cloud.firestore {
     // mask a field, so the only way a
     // `branch_staff` could learn another outlet's payment routing or POS
     // binding was to keep those keys on a document every operator role can
-    // read — that is what this split removes.
+    // read â€” that is what this split removes.
     //
     // The read grant therefore stays `isStaff()`: the Partner app queries the
     // whole collection for the outlet picker, city-scoped tickets/analytics and
@@ -843,7 +843,7 @@ service cloud.firestore {
       allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 
-    // SEC-11: the brand-only half of an outlet — the Petpooja outlet binding,
+    // SEC-11: the brand-only half of an outlet â€” the Petpooja outlet binding,
     // the vendor credential map, the legacy restID list and the franchise bank
     // details. Nothing outside the brand roles may read OR write it; the
     // customer app has no path to it and branch operators only ever needed the
@@ -855,9 +855,9 @@ service cloud.firestore {
     }
 
     // Canonical menu (both apps read; branch staff 86-ing writes).
-    // Staff may only touch availability fields — never prices or identity.
+    // Staff may only touch availability fields â€” never prices or identity.
     // P-57: margin data (`costPrice`) must never be planted or updated on any
-    // world-readable menu document — even by brand roles. Existing legacy
+    // world-readable menu document â€” even by brand roles. Existing legacy
     // values remain readable for emergency non-cost edits (e.g. 86ing) and
     // can be deleted (via FieldValue.delete() or full replacement omitting the
     // key) until `scripts/backfill/productsCostPriceMigration.ts` runs. The
@@ -875,12 +875,12 @@ service cloud.firestore {
       allow read: if true;
       // Branch-owner create keeps price/name/description/category fields
       // writable: the partner combo builder legitimately creates products
-      // client-side (partner `useBranchMenu.createComboMeal` —
+      // client-side (partner `useBranchMenu.createComboMeal` â€”
       // price/originalPrice/name/
       // description/categoryId/categoryName/branchId/restId are its payload).
       // What a branch operator may NOT plant at birth: margin data
       // (costPrice), discount-manipulation fields (compareAtPrice,
-      // discountPercentage), or a fabricated petpoojaItemId — the combo
+      // discountPercentage), or a fabricated petpoojaItemId â€” the combo
       // builder itself refuses to fabricate one because a fake id in the
       // shared id space could 86 an unrelated POS item (see its Loop-6
       // comment). Brand-owner creates are unrestricted except `costPrice`
@@ -897,8 +897,8 @@ service cloud.firestore {
         // update arm correctly masks price/name/category.
         request.resource.data.isCombo == true &&
         request.resource.data.categoryId == 'cat_combos' &&
-        // A combo must cost at least ₹1. The client drawer enforces this, but
-        // a direct SDK write bypassed it: a ₹0 in-stock combo was orderable
+        // A combo must cost at least â‚¹1. The client drawer enforces this, but
+        // a direct SDK write bypassed it: a â‚¹0 in-stock combo was orderable
         // (free food at the till; fees-only online) because every pricing
         // gate deliberately refuses only NEGATIVE prices.
         'price' in request.resource.data &&
@@ -983,7 +983,7 @@ service cloud.firestore {
       allow delete: if isBrandOwner();
     }
 
-    // POS-stock divergence ledger — SERVER-OWNED, cross-device.
+    // POS-stock divergence ledger â€” SERVER-OWNED, cross-device.
     //
     // A failed Petpooja stock push leaves the app and the physical POS in
     // disagreement (the app 86'd an item the till keeps selling, or re-listed
@@ -992,7 +992,7 @@ service cloud.firestore {
     // the outlet sees the same row and can offer the same retry.
     //
     // READ: staff scoped to their OWN outlet, via the same `ownsBranch` helper
-    // `orders` uses — these roles already read this class of operational state,
+    // `orders` uses â€” these roles already read this class of operational state,
     // and a divergence row (a POS item id and one boolean) is not a secret. The
     // rule keys off `resource.data.branchId`, so a collection query must filter
     // on `branchId ==` (the menu listener does) or it is refused. Regional and
@@ -1113,7 +1113,7 @@ service cloud.firestore {
       allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 
-    // HOME MERCHANDISING — the customer app queries these anonymously at
+    // HOME MERCHANDISING â€” the customer app queries these anonymously at
     // boot (homeService getHome); without public read the home bundle is
     // always empty. Marketing content only; writes stay brand-owned.
     match /banners/{docId} {
@@ -1282,7 +1282,7 @@ service cloud.firestore {
 
     // F17 review round 2: the branch arm keeps its EXACT original 8-key mask and
     // ownership check, but the CHANGED values are now typed. Without this,
-    // `phone: { staff: [...] }` or `name: { … }` from an outlet operator would
+    // `phone: { staff: [...] }` or `name: { â€¦ }` from an outlet operator would
     // still write an anonymous document containing a nested PII map.
     // `updatedAt` accepts a timestamp OR a string so a legacy client write is not
     // broken (the shipped branch callers use `Timestamp.now()`; older importers
@@ -1348,7 +1348,7 @@ service cloud.firestore {
     // file required to apply) copies any PRIVATE_STORE_KEYS still sitting on
     // a pre-split `admin_stores` document into this collection via the Admin
     // SDK and deletes them from the public document. Public read of
-    // `admin_stores` above is unchanged — the migration only removes
+    // `admin_stores` above is unchanged â€” the migration only removes
     // non-public keys, never a storefront field.
     match /admin_stores_private/{storeId} {
       allow read, write: if isBrandOwner();
@@ -1407,11 +1407,11 @@ service cloud.firestore {
     // Global strict rate-limit counters (functions/src/core/rateLimitStore.ts).
     // Server-only via the Admin SDK: the API's second gate consumes one unit
     // per admitted strict-lane request in a single transaction. Document ids
-    // are SHA-256 hashes (first 32 hex chars) of the caller key — never a raw
-    // IP, uid, order id or path — and no client has any lane here. Denied
+    // are SHA-256 hashes (first 32 hex chars) of the caller key â€” never a raw
+    // IP, uid, order id or path â€” and no client has any lane here. Denied
     // explicitly rather than left to the default-deny fallback so a future
     // overlapping allow is a review event. `expiresAt` carries a TTL policy
-    // (Runbook §10) so spent windows delete themselves instead of accumulating.
+    // (Runbook Â§10) so spent windows delete themselves instead of accumulating.
     match /rate_limits/{docId} {
       allow read, write: if false;
     }
@@ -1420,19 +1420,19 @@ service cloud.firestore {
     // addDoc). The companion call posts
     // /notifications/dispatch (partner `partnerFunctionsApi`), and `upcoming_*`
     // topics are NOT in the server's subscribable allowlist
-    // (notifications/topics.ts), so today the fan-out 403s for every role —
+    // (notifications/topics.ts), so today the fan-out 403s for every role â€”
     // the doc write is the public-read audit record, and defacement/attribution
     // of that record is the risk this block bounds.
     // Writes are therefore: BRANCH-SCOPED (the doc carries a caller-stamped
     // branchId/targetTopic pair; an operator of branch_02 used to publish,
-    // rewrite or delete for branch_01 — or aim targetTopic at another branch's
+    // rewrite or delete for branch_01 â€” or aim targetTopic at another branch's
     // subscribers), TOPIC-BOUND (targetTopic == 'upcoming_' + branchId), and
     // SHAPE-BOUNDED to the exact payload the app sends (title/body caps mirror
     // BroadcastSchema; the one `fanoutStatus` value the client may record is the
     // 'sent' it writes after the push was accepted). Global brand/support
     // operators keep their shipped all-branch write; regional_manager was
     // city-clamped upstream, never correct here (UI visibility change is lane
-    // 02's call — posted).
+    // 02's call â€” posted).
     // APPEND-ONLY: no client update/delete path exists in either app (partner
     // only addDoc'ed the record), so the record cannot be rewritten into
     // another branch (or at all) after creation; server moderation goes
@@ -1485,7 +1485,7 @@ service cloud.firestore {
     // SUPPORT TICKETING (support_tickets & tickets)
     // =========================================================================
 
-    // B3-S1 (H-M17/H13): owner direct UPDATE is blocked — status/priority/
+    // B3-S1 (H-M17/H13): owner direct UPDATE is blocked â€” status/priority/
     // assignedTo/resolution are staff-only and the tickets.service.ts
     // transitions own every mutation via Admin SDK. Owner writes flow through
     // POST /tickets/* (functions), never through a client update that could
@@ -1560,7 +1560,7 @@ service cloud.firestore {
     }
 
     // READ arms (both collections): brand, own-branch, customer-own, PLUS the
-    // two operator roles the Partner Tickets pages admit — `/tickets` and
+    // two operator roles the Partner Tickets pages admit â€” `/tickets` and
     // `/tickets/:id` are reachable by `support` and `regional_manager`
     // (partner `useTickets` GLOBAL_ROLES includes support; the regional
     // arm scopes the list to its assigned cities). Without these arms both
@@ -1570,7 +1570,7 @@ service cloud.firestore {
     //   - regional_manager: `regionalOrderRead` is the ONLY regional scope
     //     helper (registry-derived branchIds + staffActive); it already
     //     implies an active staff profile, so it is not wrapped in isStaff()
-    //     — that would only duplicate the admins/users reads. Same arm as the
+    //     â€” that would only duplicate the admins/users reads. Same arm as the
     //     `orders` read above, so a regional operator sees the ticket for a
     //     branch it may see the order for.
     // WRITES are unchanged: support and regional get no client write arm, so
@@ -1606,7 +1606,7 @@ service cloud.firestore {
       // its customer (arm above), so internal note text must never live on it:
       // tickets.service.addTicketMessage writes the text here and only a
       // text-free marker onto the parent timeline, both in one transaction.
-      // W9-R5-F1: the read arms used to be `isStaff()` — brand-wide. Rules can
+      // W9-R5-F1: the read arms used to be `isStaff()` â€” brand-wide. Rules can
       // only see a document's own fields and the note carried no branch, so a
       // branch_owner (or branch_staff) of ANY outlet could read every branch's
       // internal notes, i.e. notes about customers it has no relationship with.
@@ -1614,7 +1614,7 @@ service cloud.firestore {
       // arms below mirror the parent ticket's scope:
       //   - brand_owner/developer: whole estate (they run the brand);
       //   - branch_owner: only notes stamped with a branch it owns, through the
-      //     owner-only scope helper (`ownsBranchAsOwner` — `ownsBranch` also
+      //     owner-only scope helper (`ownsBranchAsOwner` â€” `ownsBranch` also
       //     admits branch_staff, which must never see note text);
       //   - support: brand-wide triage (same as the parent ticket arm);
       //   - regional_manager: only through `regionalOrderRead(branchId)`, the
@@ -1624,7 +1624,7 @@ service cloud.firestore {
       // and an unattributable note must not be readable by a branch role.
       // No client ever writes - the Admin SDK bypasses these rules.
       //
-      // W10-R5-F1 — LIST QUERIES (rules are not filters): every branch-scoped
+      // W10-R5-F1 â€” LIST QUERIES (rules are not filters): every branch-scoped
       // arm below is a `resource.data.branchId` predicate, so Firestore can only
       // prove a LIST when the query itself carries the matching constraint. The
       // Partner thread reader therefore lists this subcollection with a
@@ -1656,7 +1656,7 @@ service cloud.firestore {
       // Review-5 finding 3: same server-only creation contract as
       // support_tickets above (legacy collection, same threat model).
       allow create: if false;
-      // Same helper, legacy mirror — the masks are mechanically identical.
+      // Same helper, legacy mirror â€” the masks are mechanically identical.
       allow update: if (isBrandOwner() && ticketWorkflowUpdateOnly()) || (
         isBranchOwner() && ownsBranch(resource.data.branchId) &&
         ticketWorkflowUpdateOnly()
@@ -1668,7 +1668,7 @@ service cloud.firestore {
     // PAYMENT AUDIT TRAIL & DEVELOPER ERROR SNAPSHOTS (Append-only / Admin read)
     // =========================================================================
 
-    // Server-only append collections — Admin SDK bypasses rules; block all client direct writes
+    // Server-only append collections â€” Admin SDK bypasses rules; block all client direct writes
     match /payment_audits/{auditId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
@@ -1679,7 +1679,7 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Razorpay webhook unmatched parking (webhookHandler.ts) — server-only
+    // Razorpay webhook unmatched parking (webhookHandler.ts) â€” server-only
     match /unmatched_payments/{docId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
@@ -1700,19 +1700,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Porter webhook unmatched parking (porter.service.ts) — server-only
+    // Porter webhook unmatched parking (porter.service.ts) â€” server-only
     match /unmatched_porter_events/{docId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
     }
 
-    // Route transfer event log (webhookHandler.ts) — server-only
+    // Route transfer event log (webhookHandler.ts) â€” server-only
     match /route_transfer_events/{docId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
     }
 
-    // Refund request identity receipts (razorpay.service.ts autoRefund) —
+    // Refund request identity receipts (razorpay.service.ts autoRefund) â€”
     // server-only. Denied explicitly rather than left to the default-deny
     // fallback: the document id is a hash of order/payment/request ids and
     // carries money state, so no client lane may read or write it.
@@ -1722,7 +1722,7 @@ service cloud.firestore {
     }
 
     // Dispatch pending-bind correlation tokens (dispatch.router.ts claim tx)
-    // — server-only. Keep correlation metadata out of client reads/writes;
+    // â€” server-only. Keep correlation metadata out of client reads/writes;
     // callbacks must still pass the provider authentication and binding checks.
     match /dispatch_correlation_map/{docId} {
       allow read, write: if false;
@@ -1745,7 +1745,7 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Payment ledger — partner admin app reads payments and manages refunds/discrepancies
+    // Payment ledger â€” partner admin app reads payments and manages refunds/discrepancies
     match /payments/{docId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false; // server-only via Admin SDK
@@ -1772,7 +1772,7 @@ service cloud.firestore {
     // Chat identity pin: a claimed display name is accepted only when it is the
     // caller's OWN stored profile name (users/{uid} or admins/{uid}, in
     // name/fullName/displayName). A caller with NO stored name may use only its
-    // exact role fallback label — never free text, an email prefix, or another
+    // exact role fallback label â€” never free text, an email prefix, or another
     // actor's name such as "Burgonomics Support". getAdminDoc() and
     // staffProfile() are the helpers the role/activation arms already read, so
     // no new unique document paths are added to the evaluation budget.
@@ -1922,7 +1922,7 @@ service cloud.firestore {
         : true;
     }
 
-    // Chat thread metadata — participants may read/update their own threads
+    // Chat thread metadata â€” participants may read/update their own threads
     match /chats/{chatId} {
       // CREATE identity/field mask: a participant must not mint an
       // official-looking room or impersonate staff at birth. Every field
@@ -1992,7 +1992,7 @@ service cloud.firestore {
                 && !names.get(request.auth.uid, null).lower().matches('.*burgonomics support.*')
                 // The caller's own entry must be THEIR name: a stored profile
                 // name, or the exact role fallback ("Customer" for a
-                // profile-less customer, "Staff Member" for branch staff, …).
+                // profile-less customer, "Staff Member" for branch staff, â€¦).
                 // A blanket reserved-label blocklist rejected the documented
                 // profile-less customer fallback and broke every DM create.
                 && chatSenderNameIsOwn(names.get(request.auth.uid, null))
@@ -2070,7 +2070,7 @@ service cloud.firestore {
             && chatChannelParticipantsArePinned(request.resource.data.get('branchId', null))
           )
         );
-      // Field mask (audit): thread metadata is NOT freely updatable —
+      // Field mask (audit): thread metadata is NOT freely updatable â€”
       // participantIds/participantNames (membership) and identity fields
       // may not be REWRITTEN by a participant. The only legit client update
       // is the reply metadata written by partner `chatService.sendMessage`.
@@ -2124,7 +2124,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Message reads are participant- or brand-scoped — the old admin-only
+    // Message reads are participant- or brand-scoped â€” the old admin-only
     // rule let ANY branch staffer (all admins) read EVERY branch's chats.
     // Writers must stamp participantIds on the parent thread doc.
     function chatParticipantIds(pairId) {
@@ -2133,7 +2133,7 @@ service cloud.firestore {
 
     // Branch channel scope for message reads/creates. The parent thread doc
     // carries `branchId` on branch channels (chats/channel_<branchId>) and
-    // omits it on direct DMs. One `get` on the already-cached parent doc —
+    // omits it on direct DMs. One `get` on the already-cached parent doc â€”
     // the same single-document read chatParticipantIds() performs, so the
     // per-evaluation budget stays at three unique documents
     // (admins/{uid}, users/{uid}, chats/{pairId}).
@@ -2236,7 +2236,7 @@ service cloud.firestore {
         // active support registry entry, the marker pins the room to a support
         // channel (DMs without it stay denied), and chatMessageShapeIsOwn()
         // pins senderId to the caller and senderRole to their registry role
-        // ('support') — a forged senderRole is still an impersonation deny.
+        // ('support') â€” a forged senderRole is still an impersonation deny.
         hasRole(['support']) &&
         'support_team' in chatParticipantIds(pairId) &&
         request.resource.data.chatId == pairId &&
@@ -2262,7 +2262,7 @@ service cloud.firestore {
     // ADMINS & APP SETTINGS
     // =========================================================================
 
-    // ROLE REGISTRY — READ is self/brand; WRITE is server-only (review-5
+    // ROLE REGISTRY â€” READ is self/brand; WRITE is server-only (review-5
     // finding 2). A brand client could previously `setDoc(admins/{uid})`
     // directly, which skipped every guard `setUserCustomClaims` owns: role
     // validation, the audit row, the claims mirror, and refresh-token
@@ -2287,7 +2287,7 @@ service cloud.firestore {
 
     // Top-level notifications (partner useNotifications reads/updates own by userId)
     // B3-S1 (batch-1 queued field mask): read-receipts ONLY, for the owner AND
-    // for brand authority — body/userId/priority rewrites are server-owned via
+    // for brand authority â€” body/userId/priority rewrites are server-owned via
     // dispatchFCM. The brand arm used to be an unmasked grant over every
     // customer's inbox row; it now carries the same mask as the user-scoped
     // copy at users/{uid}/notifications.
@@ -2336,7 +2336,7 @@ service cloud.firestore {
     //     unmatched_dispatch_events (parked, unverified payloads).
     // These paths leak which device belongs to which account (and its
     // category toggles), forensic send state and raw provider receipt lanes:
-    // NO client role — brand_owner/developer included — may read or write
+    // NO client role â€” brand_owner/developer included â€” may read or write
     // them. All writes stay Admin SDK (bypasses rules). Overlapping `if false`
     // guards are reviewable tripwires; the real guarantee is the ABSENCE of
     // any overlapping allow statement.
@@ -2409,8 +2409,12 @@ service cloud.firestore {
         && (!('spaceAreaSqFt' in d) || (d.spaceAreaSqFt is number && d.spaceAreaSqFt >= 0 && d.spaceAreaSqFt <= 1000000))
         && (!('foodExperienceYears' in d) || (d.foodExperienceYears is number && d.foodExperienceYears >= 0 && d.foodExperienceYears <= 100))
         && (!('preferredLocation' in d) || (d.preferredLocation is string && d.preferredLocation.size() <= 200))
-        && (!('createdAt' in d) || d.createdAt == request.time)
-        && (!('updatedAt' in d) || d.updatedAt == request.time);
+        && (!('createdAt' in d) || (d.createdAt is timestamp
+          && d.createdAt.toMillis() >= request.time.toMillis() - 300000
+          && d.createdAt.toMillis() <= request.time.toMillis() + 300000))
+        && (!('updatedAt' in d) || (d.updatedAt is timestamp
+          && d.updatedAt.toMillis() >= request.time.toMillis() - 300000
+          && d.updatedAt.toMillis() <= request.time.toMillis() + 300000));
     }
 
     match /franchise_leads/{leadId} {
@@ -2422,7 +2426,7 @@ service cloud.firestore {
       allow delete: if isBrandOwner();
     }
 
-    // Partner app uses 'franchise_inquiries' (useFranchiseLeads) — mirror franchise_leads
+    // Partner app uses 'franchise_inquiries' (useFranchiseLeads) â€” mirror franchise_leads
     match /franchise_inquiries/{leadId} {
       allow read: if isBrandOwner();
       allow create: if isAuthenticated()
@@ -2433,7 +2437,7 @@ service cloud.firestore {
     }
 
     // F4/F9: the monthly-fee HOLD ledger used by the payment lane (first
-    // ₹2,500 of a branch's Razorpay earnings each month). This is NOT the
+    // â‚¹2,500 of a branch's Razorpay earnings each month). This is NOT the
     // retired settlement "flat fee" (owner decision 2026-11-30): settlement
     // statements are commission-only and never charge it. Server-only writes; a
     // brand owner may read any branch's statement, a branch owner only its own.
@@ -2465,7 +2469,7 @@ service cloud.firestore {
     }
 
     // sec/rules-branch-customer-gate tripwire: the settlement PAYMENT ledger
-    // (settlement_payments, one doc per branch+month — `settlementService`).
+    // (settlement_payments, one doc per branch+month â€” `settlementService`).
     // It carries the money a branch was actually paid from, so it gets the
     // strictest shape in this file: no client read at ANY role, brand included
     // (the Partner settlement screens read the projected statements above
@@ -2479,14 +2483,14 @@ service cloud.firestore {
     // `markSettlementPaid`'s transaction, next to the payment row it protects.
     // Strictest shape like its ledger: no client read at any role (the Partner
     // screens use the projected statements through the authenticated API) and
-    // no client write — default deny made explicit so a future wildcard cannot
+    // no client write â€” default deny made explicit so a future wildcard cannot
     // quietly open it.
     match /settlement_payment_references/{docId} {
       allow read, write: if false;
     }
 
     // COUPON AUTHORITY (audit 2026-11-20 sec 1.6). The server is the ONLY writer,
-    // and — after this wave — the only READER too: the customer app asks
+    // and â€” after this wave â€” the only READER too: the customer app asks
     // POST /coupons/quote and GET /coupons/available, so no client needs the raw
     // documents. The previous `allow read: if true` let any scraper enumerate
     // every code, discount and cap, which is exactly what
@@ -2559,19 +2563,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Admin audit trail — immutable append-only
+    // Admin audit trail â€” immutable append-only
     match /admin_audit_logs/{logId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false; // server-only via Admin SDK
     }
 
-    // Customer phone-change idempotency ledger — server-only via Admin SDK.
+    // Customer phone-change idempotency ledger â€” server-only via Admin SDK.
     match /phone_change_requests/{requestId} {
       allow read, write: if false;
     }
 
     // Readiness-8: broadcast history written by POST /notifications/broadcast.
-    // Brand-owner read (UI history source); client writes denied — rows are
+    // Brand-owner read (UI history source); client writes denied â€” rows are
     // server-measured sends, never client claims.
     match /broadcasts/{broadcastId} {
       allow read: if isBrandOwner();
