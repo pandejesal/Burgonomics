@@ -1,26 +1,10 @@
 ﻿{
-    "completed":  [
-                      "A1",
-                      "A2",
-                      "B1",
-                      "B2",
-                      "B3",
-                      "B4",
-                      "B5",
-                      "C1",
-                      "C2",
-                      "C3",
-                      "C4",
-                      "C5",
-                      "C6",
-                      "C7",
-                      "C8",
-                      "D3",
-                      "D1"
-                  ],
-    "blocked":  [
-                    "D2"
-                ],
-    "cycle":  18,
-    "note":  "C8 build-hygiene changes were finished and reviewed by the parent session (lint fix, franchise mapping fix, rules timestamp window). Remaining queue: D3, D1, D2, D4, D5, E1."
+  "completed": [
+    "A1", "A2", "B1", "B2", "B3", "B4", "B5",
+    "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8",
+    "D3", "D1", "D2"
+  ],
+  "blocked": [],
+  "cycle": 18,
+  "note": "D2 cleared by the parent session after fixing a customer type error and two agycli-found payments authz holes. Remaining queue: D4 (app honesty), D5 (docs truth), E1 (close-out)."
 }
