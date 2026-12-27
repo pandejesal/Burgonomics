@@ -41,6 +41,7 @@ Do NOT edit product code, do NOT run git add/commit/push, do NOT run production 
 4. Ask the aistudio MCP (free Gemini) for a second opinion on the single riskiest diff, and the gemini MCP for a one-paragraph sanity check of your conclusions. Cite what they said.
 5. Append a compact section to references\two_day_reviews.md titled Review cycle $cycle with: verdict, up to 5 findings (severity, file:line, why, smallest fix), and explicit no-new-defects if that is the truth.
 End with one line: REVIEW-DONE.
+Never write absolute Windows paths (C:\Users\...): use repo-relative paths only, because the root guard fails a tracked markdown file that leaks a developer-machine path.
 "@
 
   & opencode run --model $model --agent general --format default $prompt *>> $log
