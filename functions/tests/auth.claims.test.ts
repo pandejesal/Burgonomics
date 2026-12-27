@@ -208,6 +208,23 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       ).not.toThrow();
     });
 
+    it("vetoes contradictory role and isBrandAdmin signals", () => {
+      expect(() =>
+        assertCallerCanAssignRole({
+          uid: "staff_1",
+          role: "branch_staff",
+          isBrandAdmin: true,
+        } as any)
+      ).toThrow(/Permission denied/);
+      expect(() =>
+        assertCallerCanAssignRole({
+          uid: "brand_1",
+          role: "brand_owner",
+          isBrandAdmin: false,
+        } as any)
+      ).toThrow(/Permission denied/);
+    });
+
     it("refuses a brand role without a verified caller UID (no self-ban bypass)", () => {
       expect(() => assertCallerCanAssignRole({ role: "brand_owner" } as any)).toThrow(
         /caller UID is missing/

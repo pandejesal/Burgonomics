@@ -267,6 +267,16 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     expect(savedDocs[`users/${TARGET}`].active).toBe(true);
   });
 
+  it("denies an actor marked suspended in admins/{uid} even when users/{uid}.active is stale true", async () => {
+    savedDocs[`admins/${ACTOR}`].active = false;
+    savedDocs[`users/${ACTOR}`].active = true;
+    await expect(
+      setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER)
+    ).rejects.toMatchObject({ statusCode: 403, code: "ACTOR_SUSPENDED" });
+    expect(savedDocs[`users/${TARGET}`].active).toBe(true);
+    expect(auditWrites).toHaveLength(0);
+  });
+
   it("denies a missing target profile (fail closed, no partial state)", async () => {
     delete savedDocs[`users/${TARGET}`];
     await expect(

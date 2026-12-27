@@ -74,12 +74,16 @@ interface ActorScope extends CouponActor {
  */
 async function loadActorScope(actor: CouponActor): Promise<ActorScope> {
   const uid = String(actor?.uid ?? "").trim();
+  let adminExists = false;
+  let adminSuspended = false;
   let storedRole = "";
   let branchIds: string[] = [];
   try {
     const snap = await db.collection("admins").doc(uid).get();
     if (snap?.exists) {
+      adminExists = true;
       const data = (snap.data() ?? {}) as Record<string, unknown>;
+      adminSuspended = data.active === false;
       storedRole = typeof data.role === "string" ? data.role.trim() : "";
       branchIds = Array.isArray(data.branchIds)
         ? data.branchIds
@@ -91,9 +95,12 @@ async function loadActorScope(actor: CouponActor): Promise<ActorScope> {
   } catch {
     throw serviceError("COUPON_UNAVAILABLE", "Staff registry unavailable — try again.", 503);
   }
-  // Missing row (exists = false) keeps the claim fallback; only the ERROR path
-  // fails closed above.
-  const role = storedRole || String(actor?.role ?? "").trim();
+  if (adminExists && adminSuspended) {
+    throw serviceError("COUPON_FORBIDDEN", "Staff account is suspended.", 403);
+  }
+  // Missing row (exists = false) keeps the claim fallback; an EXISTING row
+  // with a blank/missing role fails closed (never falls back to stale claims).
+  const role = adminExists ? storedRole : String(actor?.role ?? "").trim();
   return { uid, role, isBrand: BRAND_COUPON_ROLES.has(role), branchIds };
 }
 

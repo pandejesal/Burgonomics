@@ -110,12 +110,17 @@ export function assertCallerCanAssignRole(
     throw new Error("Caller authorization required: Missing authentication token.");
   }
 
-  const callerRole = callerClaims.role;
+  const rawRole = typeof callerClaims.role === "string" ? callerClaims.role.trim() : "";
+  const isBrandRole =
+    rawRole === "brand_owner" ||
+    rawRole === "developer" ||
+    rawRole === "superadmin";
+  // Mirror middleware.ts isBrandAdminClaim: contradictory signals veto rather
+  // than granting brand authority on a single stray field.
   const isBrandAdmin =
-    callerClaims.isBrandAdmin === true ||
-    callerRole === "brand_owner" ||
-    callerRole === "developer" ||
-    callerRole === "superadmin";
+    !(rawRole && !isBrandRole) &&
+    callerClaims.isBrandAdmin !== false &&
+    (callerClaims.isBrandAdmin === true || isBrandRole);
 
   if (!isBrandAdmin) {
     throw new Error("Permission denied: Only Superadmins / Brand Owners can assign RBAC roles.");

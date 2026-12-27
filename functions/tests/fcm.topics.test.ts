@@ -138,6 +138,29 @@ describe("filterSubscribableTopics", () => {
     ).toEqual({ role: "branch_staff", isBrandAdmin: false, branchIds: ["b1"] });
     expect(topicCallerFromClaims({ role: "developer" }).isBrandAdmin).toBe(true);
     expect(topicCallerFromClaims({ role: "customer" }).branchIds).toEqual([]);
+    // Contradictory claims veto rather than granting brand authority.
+    expect(
+      topicCallerFromClaims({ role: "branch_staff", isBrandAdmin: true, branchIds: ["b1"] })
+        .isBrandAdmin
+    ).toBe(false);
+    expect(
+      topicCallerFromClaims({ role: "brand_owner", isBrandAdmin: false }).isBrandAdmin
+    ).toBe(false);
+    expect(
+      topicsForStaffScope({ role: "branch_staff", isBrandAdmin: true, branchIds: ["b1"] })
+    ).not.toContain("superadmins");
+    expect(
+      authorizeHttpTopicPublish(
+        { role: "branch_staff", isBrandAdmin: true, branchIds: ["b1"] },
+        "superadmins"
+      ).allowed
+    ).toBe(false);
+    expect(
+      authorizeHttpTopicPublish(
+        { role: "brand_owner", isBrandAdmin: false, branchIds: [] },
+        "superadmins"
+      ).allowed
+    ).toBe(false);
   });
 });
 

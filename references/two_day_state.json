@@ -15,11 +15,12 @@
                       "C6",
                       "C7",
                       "C8",
-                      "D3"
+                      "D3",
+                      "D1"
                   ],
     "blocked":  [
-
+                    "D2"
                 ],
-    "cycle":  17,
+    "cycle":  18,
     "note":  "C8 build-hygiene changes were finished and reviewed by the parent session (lint fix, franchise mapping fix, rules timestamp window). Remaining queue: D3, D1, D2, D4, D5, E1."
 }

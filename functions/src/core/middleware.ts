@@ -591,22 +591,36 @@ export async function resolveOrderBranchId(
 
   const candidates: string[] = [];
   if (
-    typeof order.storeId === "string" &&
-    order.storeId &&
-    order.storeId.length <= MAX_STORE_REFERENCE_LENGTH
+    order.storeId !== undefined &&
+    order.storeId !== null &&
+    order.storeId !== ""
   ) {
+    if (
+      typeof order.storeId !== "string" ||
+      order.storeId.length > MAX_STORE_REFERENCE_LENGTH
+    ) {
+      return null;
+    }
     candidates.push(order.storeId);
   }
-  if (
-    order.store &&
-    typeof order.store === "object" &&
-    !Array.isArray(order.store) &&
-    typeof order.store.id === "string" &&
-    order.store.id &&
-    // cap: a giant client-copied id is garbage, not a lookup key
-    order.store.id.length <= MAX_STORE_REFERENCE_LENGTH
-  ) {
-    candidates.push(order.store.id);
+  if (order.store !== undefined && order.store !== null) {
+    if (typeof order.store !== "object" || Array.isArray(order.store)) {
+      return null;
+    }
+    if (
+      order.store.id !== undefined &&
+      order.store.id !== null &&
+      order.store.id !== ""
+    ) {
+      // cap: a giant client-copied id is garbage, not a lookup key
+      if (
+        typeof order.store.id !== "string" ||
+        order.store.id.length > MAX_STORE_REFERENCE_LENGTH
+      ) {
+        return null;
+      }
+      candidates.push(order.store.id);
+    }
   }
   // Both references present but disagreeing: the order contradicts itself -
   // fail closed instead of picking whichever suits the caller.

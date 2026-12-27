@@ -154,6 +154,21 @@ describe("resolveOrderBranchId (G3: nested delivery-store snapshot resolution)",
     expect(getTargets).toHaveLength(0); // nothing was ever fetched with garbage keys
   });
 
+  it("fails closed on malformed or oversized store references even when branchId is present", async () => {
+    const oversized = "s".repeat(101);
+    for (const order of [
+      { branchId: "branch_claimed", storeId: oversized },
+      { branchId: "branch_claimed", storeId: 42 },
+      { branchId: "branch_claimed", store: "str_001" },
+      { branchId: "branch_claimed", store: [] },
+      { branchId: "branch_claimed", store: { id: oversized } },
+      { branchId: "branch_claimed", store: { id: 42 } },
+    ]) {
+      expect(await resolveOrderBranchId(order)).toBeNull();
+    }
+    expect(getTargets).toHaveLength(0);
+  });
+
   it("fails closed when the stores doc is missing or has no mapping", async () => {
     expect(await resolveOrderBranchId({ store: { id: "missing_store" } })).toBeNull();
     savedDocs["stores/no_map"] = { name: "no mapping" };

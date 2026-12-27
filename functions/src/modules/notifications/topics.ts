@@ -71,6 +71,28 @@ export function authoritativeBranchScope(record: unknown): string[] {
   return [];
 }
 
+function hasBrandAdminAuthority(
+  role: string | undefined,
+  isBrandAdmin: unknown
+): boolean {
+  const normalizedRole = typeof role === "string" && role ? role : undefined;
+  // Mirror middleware.ts isBrandAdminClaim: contradictory signals veto rather
+  // than granting brand authority from a single stray field.
+  if (
+    normalizedRole !== undefined &&
+    normalizedRole !== "brand_owner" &&
+    normalizedRole !== "developer"
+  ) {
+    return false;
+  }
+  if (isBrandAdmin === false) return false;
+  return (
+    isBrandAdmin === true ||
+    normalizedRole === "brand_owner" ||
+    normalizedRole === "developer"
+  );
+}
+
 /**
  * Builds the topic caller from the authenticated claims already on `req.user`
  * (role / isBrandAdmin / branchIds / legacy branchId). No new claim is
@@ -80,7 +102,7 @@ export function topicCallerFromClaims(user: any): TopicCaller {
   const role = typeof user?.role === "string" ? user.role : undefined;
   return {
     role,
-    isBrandAdmin: user?.isBrandAdmin === true || role === "brand_owner" || role === "developer",
+    isBrandAdmin: hasBrandAdminAuthority(role, user?.isBrandAdmin),
     branchIds: authoritativeBranchScope(user),
   };
 }
@@ -175,8 +197,7 @@ export function topicsForStaffScope(caller: TopicCaller): string[] {
   const role = typeof caller.role === "string" ? caller.role : undefined;
   const isStaff = !!role && role !== "customer";
   if (!isStaff) return [];
-  const isBrandAdmin =
-    caller.isBrandAdmin === true || role === "brand_owner" || role === "developer";
+  const isBrandAdmin = hasBrandAdminAuthority(role, caller.isBrandAdmin);
   const topics = new Set<string>();
   for (const branchId of normalizeBranchScope(caller.branchIds)) {
     topics.add(`branch_${branchId}_orders`);
@@ -255,11 +276,7 @@ export interface TopicPublishDecision {
 }
 
 function isBrandAdminCaller(caller: TopicCaller): boolean {
-  return (
-    caller.isBrandAdmin === true ||
-    caller.role === "brand_owner" ||
-    caller.role === "developer"
-  );
+  return hasBrandAdminAuthority(caller.role, caller.isBrandAdmin);
 }
 
 /**

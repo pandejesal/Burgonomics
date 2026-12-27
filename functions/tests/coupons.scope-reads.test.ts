@@ -443,3 +443,32 @@ describe("coupon list routes state truncation explicitly in the JSON body", () =
     expect(body.truncated).toBe(true);
   });
 });
+
+describe("loadActorScope fails closed on corrupt or suspended existing registry rows", () => {
+  it("does not fall back to a stale brand_owner claim when admins/{uid} exists with no role", async () => {
+    store.set("coupons/GLOBAL_ONLY", couponDoc("GLOBAL_ONLY", "all"));
+    store.set("admins/roleless_admin", { branchIds: [] });
+
+    const out = fakeResponse();
+    await handleListCoupons(
+      { user: { uid: "roleless_admin", role: "brand_owner" } } as any,
+      out.res
+    );
+    expect(out.read().status).toBe(200);
+    expect([...out.read().body.coupons]).toEqual([]);
+    expect(out.read().body.truncated).toBe(false);
+  });
+
+  it("denies with 403 when admins/{uid}.active is explicitly false", async () => {
+    store.set("coupons/GLOBAL_ONLY", couponDoc("GLOBAL_ONLY", "all"));
+    store.set("admins/suspended_admin", { role: "brand_owner", active: false });
+
+    const out = fakeResponse();
+    await handleListCoupons(
+      { user: { uid: "suspended_admin", role: "brand_owner" } } as any,
+      out.res
+    );
+    expect(out.read().status).toBe(403);
+    expect(out.read().body.code).toBe("COUPON_FORBIDDEN");
+  });
+});

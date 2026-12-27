@@ -439,15 +439,17 @@ export async function handleListCoupons(
     const message = String(err?.message ?? "").slice(0, 300);
     console.error(`[coupons/list] list failed (${code}): ${message}`);
     const status = Number(err?.statusCode);
-    if (status === 401) {
+    if (status === 401 || status === 403) {
       // Preserve a more specific code the service attached (e.g.
       // SESSION_EXPIRED); the generic COUPON_FORBIDDEN is only the fallback.
       // The message falls back the same way — couponActor's own throw already
       // carries "Staff authentication required.", so the normal path is unchanged.
-      res.status(401).json({
+      res.status(status).json({
         coupons: [],
         truncated: false,
-        error: (err as any)?.message || "Staff authentication required.",
+        error:
+          (err as any)?.message ||
+          (status === 403 ? "Forbidden." : "Staff authentication required."),
         code: (err as any)?.code ?? "COUPON_FORBIDDEN",
       });
       return;

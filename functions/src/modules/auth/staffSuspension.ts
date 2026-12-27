@@ -180,10 +180,13 @@ export async function setStaffActive(
         403
       );
     }
-    // The actor must itself be active: concurrent cross-suspension can then
-    // never consume the final active authority.
+    // The actor must itself be active in BOTH mirrors (`admins.active` when
+    // set, plus the authoritative `users.active`): concurrent cross-suspension
+    // can then never consume the final active authority.
     const actorActive =
-      actorProfileSnap.exists && (actorProfileSnap.data() as any)?.active === true;
+      actorAdmin?.active !== false &&
+      actorProfileSnap.exists &&
+      (actorProfileSnap.data() as any)?.active === true;
     if (!actorActive) {
       throw refusal(
         "ACTOR_SUSPENDED",
