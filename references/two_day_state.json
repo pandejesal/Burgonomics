@@ -1,26 +1,28 @@
-{
-  "completed": [
-    "A1",
-    "A2",
-    "B1",
-    "B2",
-    "B3",
-    "B4",
-    "B5",
-    "C1",
-    "C2",
-    "C3",
-    "C4",
-    "C5",
-    "C6",
-    "C7",
-    "C8",
-    "D3",
-    "D1",
-    "D2",
-    "D4"
-  ],
-  "blocked": [],
-  "cycle": 19,
-  "note": "D4 cleared by the parent session (partner 4742+ tests, customer 4694, guards/lint/typecheck green). Remaining queue: D5 (docs truth), E1 (close-out)."
+﻿{
+    "completed":  [
+                      "A1",
+                      "A2",
+                      "B1",
+                      "B2",
+                      "B3",
+                      "B4",
+                      "B5",
+                      "C1",
+                      "C2",
+                      "C3",
+                      "C4",
+                      "C5",
+                      "C6",
+                      "C7",
+                      "C8",
+                      "D3",
+                      "D1",
+                      "D2",
+                      "D4"
+                  ],
+    "blocked":  [
+
+                ],
+    "cycle":  20,
+    "note":  "D4 cleared by the parent session (partner 4742+ tests, customer 4694, guards/lint/typecheck green). Remaining queue: D5 (docs truth), E1 (close-out)."
 }

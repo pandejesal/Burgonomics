@@ -60,4 +60,4 @@
 ---
 
 ### Slide 6 — Quality & Verification
-**Talk:** "Every commit verified through ICM gates: `tsc --noEmit`, `vitest`, and production mobile builds."
+**Talk:** "Package gates run typecheck, unit tests, and staging mobile builds with boot budgets; production mobile builds require live owner credentials and are not run per commit."
