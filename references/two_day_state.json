@@ -18,11 +18,12 @@
                       "D3",
                       "D1",
                       "D2",
-                      "D4"
+                      "D4",
+                      "D5"
                   ],
     "blocked":  [
 
                 ],
-    "cycle":  20,
+    "cycle":  21,
     "note":  "D4 cleared by the parent session (partner 4742+ tests, customer 4694, guards/lint/typecheck green). Remaining queue: D5 (docs truth), E1 (close-out)."
 }
