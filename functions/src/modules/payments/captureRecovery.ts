@@ -2414,10 +2414,10 @@ export async function recoverStuckCaptureFulfilments(
             outcome.outcome === "already_compensated" &&
             outcome.provenance === "foreign_capture"
           ) {
-            // W10-R6-F1: a foreign second capture is parked for a MANUAL refund.
-            // Its money has not come back, so it is neither a completed refund nor
-            // a proven one — counting it (and releasing the coupon from the FIRST
-            // payment's record) would claim a refund that never happened.
+            // W10-R6-F1: `guardCaptureFulfillment` already ran its foreign-capture
+            // lane (specific-payment auto-refund or manual park in `ump_term`).
+            // The sweep never settles or releases the FIRST capture's order
+            // coupon from a foreign capture — skipped on this lane.
             stats.skipped += 1;
             continue;
           }
@@ -2599,8 +2599,9 @@ export async function recoverStuckCaptureFulfilments(
           outcome.outcome === "already_compensated" &&
           outcome.provenance === "foreign_capture"
         ) {
-          // W10-R6-F1: same rule as the owed lane — a foreign second capture is a
-          // parked MANUAL refund, never proof that this row's money came back.
+          // W10-R6-F1: same rule as the owed lane — the gate already handled the
+          // foreign capture in its own per-payment refund lane. Never release
+          // this order's coupon or count a first-capture refund from it.
           stats.skipped += 1;
           continue;
         }

@@ -611,7 +611,7 @@ function refundStatusOf(order: any): string {
  * map is stamped by both capture and refund paths; legacy orders without it
  * fall back to the cumulative total written by those same paths.
  */
-function refundedPaiseOf(order: any): number {
+export function refundedPaiseOf(order: any): number {
   // ONLY processed refunds count. A pending or failed refund may reserve
   // `refundedTotalPaise`, but no money has returned to the customer.
   const scalarRaw = Number(order?.refundedTotalPaise);

@@ -42,6 +42,7 @@ import {
 import {
   guardCaptureFulfillment,
   captureGateAllowsConfirm,
+  isCompensationState,
   isOrderLifecycleConfirmedOrLater,
   isTerminalOrderStatus,
   orderStatusCode,
@@ -2551,6 +2552,7 @@ export async function verifyPayment(
         readRecordedPaymentField(fresh, "razorpayPaymentId") ||
         readRecordedPaymentField(fresh, "capturedPaymentId"),
       recordedRazorpayOrderId: readRecordedPaymentField(fresh, "razorpayOrderId"),
+      captureFulfillment: (fresh as any)?.captureFulfillment ?? null,
     };
   });
   const statusBeforeSplit = preSplitTruth.statusCode;
@@ -2676,7 +2678,21 @@ export async function verifyPayment(
     !!firstCapturedPaymentId && !!razorpayPaymentId && firstCapturedPaymentId !== razorpayPaymentId;
   const foreignGatewayOrder =
     !!firstCapturedGatewayOrderId && !!razorpayOrderId && firstCapturedGatewayOrderId !== razorpayOrderId;
-  if (provenCaptured && (foreignPayment || foreignGatewayOrder)) {
+  // A second capture on an order whose gate already COMPENSATED a DIFFERENT
+  // payment is NOT a live-order double-confirm mismatch: the order is not being
+  // fulfilled by the first capture. Let `guardCaptureFulfillment` own it so its
+  // foreign-capture lane refunds THIS specific payment id (or parks it on
+  // failure) and answers 409 SECOND_CAPTURE_REFUND_QUEUED — never confirmation.
+  const preGate = preSplitTruth.captureFulfillment;
+  const foreignCaptureOnCompensatedOrder =
+    !!preGate &&
+    typeof preGate === "object" &&
+    typeof preGate.state === "string" &&
+    isCompensationState(preGate.state) &&
+    typeof preGate.paymentId === "string" &&
+    preGate.paymentId.length > 0 &&
+    preGate.paymentId !== razorpayPaymentId;
+  if (provenCaptured && (foreignPayment || foreignGatewayOrder) && !foreignCaptureOnCompensatedOrder) {
     await parkSecondCaptureMismatch({
       orderId,
       razorpayOrderId,
@@ -2728,14 +2744,31 @@ export async function verifyPayment(
   }
   if (fulfillment.outcome === "already_compensated") {
     // W10-R6-F1: the outcome now carries PROVENANCE. Only a compensation record
-    // that belongs to THIS payment can be reported as this payment's refund;
-    // a FOREIGN second capture (the order was already compensated for a
-    // different payment) is durably parked for a manual refund and has had no
-    // money returned, so its coupon slot must stay reserved and the copy must
-    // not claim a refund.
+    // that belongs to THIS payment can run the own-payment coupon/refund
+    // settlement below. A FOREIGN second capture was handled by its own
+    // specific-payment refund lane (`foreignRefundState`): its coupon slot is
+    // never released as an order refund and it throws 409 before any confirm.
     if (fulfillment.provenance === "foreign_capture") {
+      // Money honesty on the 409 surface (code stays SECOND_CAPTURE_REFUND_QUEUED
+      // for client contract compatibility):
+      //  - refundProven (THIS payment's own gateway `processed` refund) →
+      //    say its refund has been processed;
+      //  - gateway accepted as `pending` (or an in-flight claim is POSTing it) →
+      //    say a full refund has been INITIATED (never that it is already back);
+      //  - failed/unproven auto-refund → keep the manual-review refund queue copy.
+      // Coupon is NEVER settled here (we throw before the own-coupon block).
+      const foreignProcessed =
+        fulfillment.refundProven === true || fulfillment.foreignRefundState === "processed";
+      const foreignAcceptedOrInFlight =
+        !foreignProcessed &&
+        (fulfillment.foreignRefundState === "pending" ||
+          fulfillment.foreignRefundState === "claiming");
       const secondCaptureErr: any = new Error(
-        "A second charge was detected on this order and has been queued for a manual refund — our team will return it in full. Nothing further will be charged for this order. Contact support@burgonomics.com if you need help."
+        foreignProcessed
+          ? "A second charge was detected on this order and its refund has been processed — please allow 5–7 business days for it to reflect on your original payment method. Nothing further will be charged for this order. Contact support@burgonomics.com if you need help."
+          : foreignAcceptedOrInFlight
+            ? "A second charge was detected on this order and a full refund has been initiated to your original payment method — please allow 5–7 business days for it to reflect. Nothing further will be charged for this order. Contact support@burgonomics.com if you need help."
+            : "A second charge was detected on this order and has been queued for a manual refund — our team will return it in full. Nothing further will be charged for this order. Contact support@burgonomics.com if you need help."
       );
       secondCaptureErr.statusCode = 409;
       secondCaptureErr.code = "SECOND_CAPTURE_REFUND_QUEUED";

@@ -16,6 +16,10 @@ import {
 } from "./lateCaptureRefund";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 import {
+  autoRefundSecondCapture,
+  type DuplicateCaptureRefundState,
+} from "./duplicateCaptureRefund";
+import {
   assertOutletOpenForOnlineOrders,
   isStorefrontOpen,
   STORE_CLOSED,
@@ -105,10 +109,14 @@ export interface CaptureFulfillmentRecord {
  *                     capture.
  * `foreign_capture` — the record belongs to a DIFFERENT capture of the same
  *                     order (a second capture landed after the first one was
- *                     compensated). The second capture is durably parked for a
- *                     manual refund; nothing in that record proves anything
- *                     about it, so it may never be reported as refunded and its
- *                     coupon slot may never be released as a proven refund.
+ *                     compensated). This capture is refunded automatically in
+ *                     full to its OWN payment id (`autoRefundSecondCapture`)
+ *                     when gateway proof passes, and only parked for manual
+ *                     refund when that fails or is unprovable. Nothing in the
+ *                     FIRST capture's record proves anything about THIS one,
+ *                     so `refundProven` is true ONLY when THIS payment's own
+ *                     refund is gateway-`processed`, and its coupon slot is
+ *                     still never released as an order-terminal refund.
  */
 export type CaptureCompensationProvenance = "payment" | "foreign_capture";
 
@@ -127,17 +135,21 @@ export type CaptureFulfillmentOutcome =
    *
    * `provenance` says WHICH capture it describes, and `refundProven` is the one
    * field a caller may use to decide whether money for THIS payment actually
-   * went back. A foreign second capture is always `refundProven: false` — its
-   * own money is parked for a manual refund, not returned — so a caller must
-   * never report "this payment was refunded" nor release the coupon as a proven
-   * refund from it.
+   * went back. A foreign second capture is `refundProven: true` ONLY when its
+   * own dedicated auto-refund reached gateway `processed` (never for `pending`
+   * and never from the first capture's `refunded` record). Coupon release must
+   * still be gated on `provenance === "payment"` (or the coupon's own owner).
    */
   | {
       outcome: "already_compensated";
       state: CaptureFulfillmentState;
       provenance: CaptureCompensationProvenance;
-      /** TRUE only for THIS payment's capture with a settled (`refunded`) refund. */
+      /** TRUE only for THIS payment's proven gateway-`processed` refund. */
       refundProven: boolean;
+      /** Present for `foreign_capture`: outcome of this payment's auto-refund. */
+      foreignRefundState?: DuplicateCaptureRefundState;
+      /** Present for `foreign_capture`: gateway refund id when known. */
+      foreignRefundId?: string | null;
     }
   | { outcome: "refunded"; refundId: string; reused: boolean }
   /**
@@ -1145,12 +1157,11 @@ async function runCompensatingRefund(args: {
  * never confirm, never KOT. `refund_failed` → never confirm; retry the refund.
  */
 /**
- * A SECOND captured payment landing on an order already compensated for a
- * different payment cannot be refunded through the normal gate (its record is
- * keyed to the first payment, and `autoRefund` would validate the order's
- * stamped payment id). Parking it in `unmatched_payments` with a high-severity
- * snapshot is the safe, visible containment: automation stops, a human refunds
- * the second capture, and the money is never invisible.
+ * Emergency outer containment for a SECOND captured payment on an already
+ * compensated order IF the duplicate-capture refund module itself throws an
+ * unexpected error. Normal flow runs `autoRefundSecondCapture` (specific-payment
+ * full refund + atomic claim), which handles manual park + alert itself on any
+ * proof or gateway failure — this is only the belt-and-braces net behind it.
  */
 async function parkForeignCaptureForManualRefund(args: {
   orderId: string;
@@ -1227,27 +1238,50 @@ export async function guardCaptureFulfillment(args: {
     // so park it for a manual refund instead of reporting "already
     // compensated" and leaving the money unaccounted.
     if (claim.paymentId && claim.paymentId !== args.razorpayPaymentId) {
-      await parkForeignCaptureForManualRefund({
-        orderId: args.orderId,
-        razorpayPaymentId: args.razorpayPaymentId,
-        razorpayOrderId: args.razorpayOrderId,
-        capturedAmountPaise: args.capturedAmountPaise,
-      });
+      // Refund THIS second capture in full to its OWN payment id when Razorpay
+      // proves it captured, bound to this order and not the primary capture;
+      // `autoRefundSecondCapture` parks for a human (never double-refunds) on
+      // any proof gap, failed POST, or manual_required history.
+      let foreignResult: Awaited<ReturnType<typeof autoRefundSecondCapture>> | null = null;
+      try {
+        foreignResult = await autoRefundSecondCapture({
+          orderId: args.orderId,
+          razorpayPaymentId: args.razorpayPaymentId,
+          gateClaimPaymentId: claim.paymentId,
+          orderData: args.orderData,
+          razorpayOrderId: args.razorpayOrderId,
+          capturedAmountPaise: args.capturedAmountPaise,
+          source: "capture_fulfillment_gate",
+        });
+      } catch (err: any) {
+        console.warn(
+          `[CaptureFulfillment] duplicate-capture auto-refund threw for ${args.razorpayPaymentId}:`,
+          err?.message || err
+        );
+        await parkForeignCaptureForManualRefund({
+          orderId: args.orderId,
+          razorpayPaymentId: args.razorpayPaymentId,
+          razorpayOrderId: args.razorpayOrderId,
+          capturedAmountPaise: args.capturedAmountPaise,
+        });
+      }
+      const refundProven =
+        foreignResult?.state === "processed" && foreignResult.refundProven === true;
       return {
-        // TERMINAL for the webhook: the second capture is durably parked for a
-        // manual refund. Reporting `refund_failed` made every redelivery 500
-        // and eventually disabled the whole webhook, while no retry could ever
-        // succeed (the gate is keyed to the first payment).
+        // TERMINAL for the webhook: a refunded/in-flight second capture (or one
+        // durably parked for manual refund after a failed auto-attempt) must NOT
+        // make every webhook redelivery 500. `foreignRefundState` lets the
+        // caller tell processed/pending/manual apart honestly.
         //
-        // The provenance is FOREIGN and the refund is NOT proven: the record's
-        // `refunded` state (when present) describes the FIRST capture's money.
-        // Claiming it for this one would tell the customer their second charge
-        // was refunded and would release the coupon as a proven refund while
-        // this capture still has to be returned by a human.
+        // Provenance stays FOREIGN so callers never treat the FIRST capture's
+        // `refunded` gate as proof for this payment and never release the
+        // order's coupon slot from a foreign capture.
         outcome: "already_compensated",
         state: claim.state,
         provenance: "foreign_capture",
-        refundProven: false,
+        refundProven,
+        foreignRefundState: foreignResult?.state ?? "manual_required",
+        foreignRefundId: foreignResult?.refundId ?? null,
       };
     }
     // Only a PROVEN refund is "compensated". A refund that is pending or whose

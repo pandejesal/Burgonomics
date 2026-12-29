@@ -18,6 +18,10 @@ import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCaptur
 import { releaseFailedRefund, announceFailedRefund } from "./refundFailureRelease";
 import { posSyncQueueFields } from "./posSyncQueue";
 import { dispatchCustomerAccountNotification } from "../tickets/supportNotifications";
+import {
+  DUPLICATE_CAPTURE_PARK_REASON,
+  readDuplicateCaptureRefundClaim,
+} from "./duplicateCaptureRefund";
 
 /**
  * Statuses a payment-webhook confirmation must never REGRESS (R06): the order is
@@ -507,6 +511,119 @@ async function settleCaptureOpsAfterChannelOutcome(
       err?.message || err
     );
   }
+}
+
+/**
+ * Bookkeeping for a duplicate-capture refund's own `refund.processed` webhook.
+ *
+ * A foreign second capture (`pay_B`) is deliberately NEVER stamped onto the
+ * order's `payment.razorpayPaymentId`, so without this guard its processed
+ * refund would fall into `refund_no_match` and page staff as an "unmatched
+ * refund" for money our own lane just returned — or worse, if a payment id ever
+ * matched an order, write `refundLedger`/`refundStatus` and release the order's
+ * coupon/coins. Here we update ONLY the claim doc and its `ump_term_<paymentId>`
+ * audit row (promoting pending → processed, never regressing), and touch
+ * neither the order nor its coupon/coins/ledger.
+ */
+async function completeDuplicateCaptureRefundOnWebhook(input: {
+  claim: { ref: any; data: Record<string, any> };
+  paymentId: string;
+  refundId: string;
+  amountPaise: number;
+}): Promise<void> {
+  const nowMs = Date.now();
+  await input.claim.ref.set(
+    {
+      state: "processed",
+      refundId: input.refundId,
+      ...(input.amountPaise > 0 ? { amountPaise: input.amountPaise } : {}),
+      leaseUntilMs: null,
+      updatedAtMs: nowMs,
+    },
+    { merge: true }
+  );
+  await db
+    .collection("unmatched_payments")
+    .doc(`ump_term_${input.paymentId}`)
+    .set(
+      {
+        status: "auto_refunded",
+        resolutionState: "auto_refunded",
+        autoRefundState: "processed",
+        autoRefundAttempted: true,
+        autoRefundAccepted: true,
+        refundId: input.refundId,
+        autoRefundId: input.refundId,
+        staffAction: null,
+        resolvedAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      { merge: true }
+    );
+}
+
+/**
+ * `refund.failed` (or a `failed` entity on `refund.processed`) for a duplicate
+ * capture refund: the money never came back from the bank. Park `ump_term`
+ * `needs_review` with `autoRefundState: 'manual_required'` and page staff HIGH so
+ * a human returns the second charge — WITHOUT calling `releaseFailedRefund`
+ * (which would stamp `order.refundLastFailure` and message the customer about
+ * their primary order refund). A contradictory failure after `processed` never
+ * downgrades `processed` money.
+ */
+async function failDuplicateCaptureRefundOnWebhook(input: {
+  claim: { ref: any; data: Record<string, any> };
+  paymentId: string;
+  refundId: string;
+  orderId: string | null;
+}): Promise<"parked_manual" | "already_processed_contradiction"> {
+  const nowMs = Date.now();
+  if (input.claim.data?.state === "processed") {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Gateway reported duplicate-capture refund ${input.refundId} FAILED after it was already recorded processed (payment ${input.paymentId}) — money truth left untouched, reconcile with Razorpay`,
+      orderId: input.orderId || input.claim.data.orderId || undefined,
+      razorpayPaymentId: input.paymentId,
+    }).catch(() => undefined);
+    return "already_processed_contradiction";
+  }
+  await input.claim.ref.set(
+    {
+      state: "manual_required",
+      refundId: input.refundId,
+      lastErrorCode: "gateway_refund_failed_webhook",
+      leaseUntilMs: null,
+      updatedAtMs: nowMs,
+    },
+    { merge: true }
+  );
+  await db
+    .collection("unmatched_payments")
+    .doc(`ump_term_${input.paymentId}`)
+    .set(
+      {
+        reason: DUPLICATE_CAPTURE_PARK_REASON,
+        status: "needs_review",
+        autoRefundState: "manual_required",
+        autoRefundAttempted: true,
+        autoRefundBankFailed: true,
+        refundId: input.refundId,
+        autoRefundId: input.refundId,
+        staffAction: "refund_second_capture",
+        detail: "Gateway reported duplicate-capture refund failed — manual refund of the second charge required",
+        updatedAtMs: nowMs,
+      },
+      { merge: true }
+    );
+  await captureErrorSnapshot({
+    source: "payments",
+    severity: "high",
+    message: `Second-capture refund ${input.refundId} for payment ${input.paymentId} FAILED at the gateway — parked for a manual refund of the second charge`,
+    orderId: input.orderId || input.claim.data.orderId || undefined,
+    razorpayPaymentId: input.paymentId,
+  }).catch(() => undefined);
+  return "parked_manual";
 }
 
 /**
@@ -1404,19 +1521,77 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // money that has already been returned. BOTH arms park the decision,
           // so a suppressed delivery is never a silent 200 with no record.
           //
-          // W10-R6-F1: a FOREIGN second capture (the order was compensated for a
-          // DIFFERENT payment) is NOT money back for this capture and NOT a
-          // suppressed first capture. It is parked by the gate for a manual
-          // refund, so it is recorded as an open review row and the coupon slot
-          // is left alone — releasing it as a "proven refund" would return a
-          // coupon for a charge that is still held.
+          // W10-R6-F1 / duplicate-capture auto-refund: a FOREIGN second capture
+          // (the order was compensated for a DIFFERENT payment) has its OWN
+          // specific-payment refund outcome from `guardCaptureFulfillment`:
+          //   processed → `auto_refunded` row with its refundId;
+          //   pending/claiming → `refund_pending` row (initiated, NOT settled);
+          //   manual_required/unknown → open `needs_review` manual-refund row.
+          // In EVERY foreign case the order's coupon slot is left untouched:
+          // refunding an extra charge is not a refund of the order's sale.
           const foreignCapture =
             captureFulfillment.outcome === "already_compensated" &&
             captureFulfillment.provenance === "foreign_capture";
+          const foreignRefundState = foreignCapture
+            ? captureFulfillment.foreignRefundState ?? "manual_required"
+            : undefined;
+          const foreignProcessed =
+            foreignCapture &&
+            (foreignRefundState === "processed" ||
+              (captureFulfillment.refundProven === true && !captureFulfillment.foreignRefundState));
+          const foreignInitiated =
+            foreignCapture &&
+            !foreignProcessed &&
+            (foreignRefundState === "pending" || foreignRefundState === "claiming");
+          const foreignRefundId = foreignCapture
+            ? captureFulfillment.foreignRefundId || null
+            : null;
           const refundProvenForThisCapture =
-            captureFulfillment.outcome === "refunded" ||
-            (captureFulfillment.outcome === "already_compensated" &&
-              captureFulfillment.refundProven === true);
+            !foreignCapture &&
+            (captureFulfillment.outcome === "refunded" ||
+              (captureFulfillment.outcome === "already_compensated" &&
+                captureFulfillment.refundProven === true));
+          const eventParkFields: Record<string, any> = foreignCapture
+            ? foreignProcessed
+              ? {
+                  status: "auto_refunded",
+                  reason: "second_capture_auto_refunded",
+                  detail:
+                    "Second capture on an already-compensated order was refunded in full automatically",
+                  staffAction: null,
+                  autoRefundState: "processed",
+                  refundId: foreignRefundId,
+                }
+              : foreignInitiated
+                ? {
+                    status: "refund_pending",
+                    reason: "second_capture_auto_refund_pending",
+                    detail:
+                      "Refund of second charge was initiated at the gateway — not settled yet",
+                    staffAction: null,
+                    autoRefundState: foreignRefundState,
+                    refundId: foreignRefundId,
+                  }
+                : {
+                    status: "needs_review",
+                    reason: "second_capture_manual_refund",
+                    detail:
+                      "A second capture landed on an order already compensated for a different payment — parked for a manual refund",
+                    staffAction: "refund_second_capture",
+                  }
+            : {
+                status:
+                  captureFulfillment.outcome === "refunded"
+                    ? "auto_refunded"
+                    : "suppressed_capture_gate",
+                reason:
+                  captureFulfillment.outcome === "refunded"
+                    ? "capture_item_unavailable_refunded"
+                    : "suppressed_capture_gate",
+                ...(captureFulfillment.outcome === "refunded"
+                  ? { refundId: captureFulfillment.refundId }
+                  : {}),
+              };
           await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
@@ -1426,34 +1601,13 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               receivedAt: FieldValue.serverTimestamp(),
-              status: foreignCapture
-                ? "needs_review"
-                : captureFulfillment.outcome === "refunded"
-                  ? "auto_refunded"
-                  : "suppressed_capture_gate",
-              reason: foreignCapture
-                ? "second_capture_manual_refund"
-                : captureFulfillment.outcome === "refunded"
-                  ? "capture_item_unavailable_refunded"
-                  : "suppressed_capture_gate",
-              ...(foreignCapture
-                ? {
-                    detail:
-                      "A second capture landed on an order already compensated for a different payment — parked by the capture gate for a manual refund",
-                    staffAction: "refund_second_capture",
-                  }
-                : {}),
-              ...(captureFulfillment.outcome === "refunded"
-                ? { refundId: captureFulfillment.refundId }
-                : {}),
+              ...eventParkFields,
             },
             { merge: true }
           );
-          // The sale will not happen and the money is (or is being) returned:
-          // the coupon slot must not stay `reserved` counting against the cap
-          // while a single-use coupon is neither consumed nor returned. A
-          // foreign second capture has no proven refund of ITS OWN, so its slot
-          // is left for the lane that proves the money went back.
+          // Own-payment proven refunds release their coupon slot. A foreign
+          // second capture NEVER does (`refundProvenForThisCapture` is false for
+          // foreign): the slot belongs to the first capture's lifecycle.
           await settleCouponForTerminalCapture(
             orderId,
             orderData,
@@ -1475,7 +1629,13 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // side effects instead of acking `already_processed`.
           await completeEventClaim();
           res.status(200).json({
-            status: foreignCapture ? "second_capture_refund_queued" : "captured_unfulfillable",
+            status: foreignCapture
+              ? foreignProcessed
+                ? "second_capture_refunded"
+                : foreignInitiated
+                  ? "second_capture_refund_initiated"
+                  : "second_capture_refund_queued"
+              : "captured_unfulfillable",
           });
           return;
         }
@@ -2389,6 +2549,36 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         return;
       }
 
+      // Duplicate-capture refund (our own specific-payment `dupcap_` refund on
+      // a foreign second capture): it never reserved a ledger entry on the
+      // order. Handle its bank failure in its OWN lane — park `ump_term` for a
+      // manual second-charge refund and page staff — instead of stamping
+      // `order.refundLastFailure` and messaging the customer about their main
+      // order refund.
+      if (paymentIdFromNote) {
+        const dupClaim = await readDuplicateCaptureRefundClaim(paymentIdFromNote);
+        if (
+          dupClaim &&
+          (!dupClaim.data.refundId || dupClaim.data.refundId === failedRefundId) &&
+          (!safeNoteOrderId || !dupClaim.data.orderId || dupClaim.data.orderId === safeNoteOrderId)
+        ) {
+          const outcome = await failDuplicateCaptureRefundOnWebhook({
+            claim: dupClaim,
+            paymentId: paymentIdFromNote,
+            refundId: failedRefundId,
+            orderId: safeNoteOrderId,
+          });
+          await completeEventClaim();
+          res.status(200).json({
+            status:
+              outcome === "parked_manual"
+                ? "duplicate_capture_refund_failed_parked"
+                : "duplicate_capture_refund_already_processed",
+          });
+          return;
+        }
+      }
+
       const release = await releaseFailedRefund({
         refundId: failedRefundId,
         orderId: safeNoteOrderId,
@@ -2481,6 +2671,54 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       const nonInrRefund = refundCurrency.length > 0 && refundCurrency !== "INR";
       const parkUnsettledProcessedRefund =
         isFailedRefundEntity || missingOrZeroAmount || nonInrRefund;
+
+      // A processed/failed event for OUR specific-payment duplicate-capture
+      // refund (`dupcap_<paymentId>`): this payment id is deliberately NOT the
+      // order's stamped primary payment, so the generic lookup below would park
+      // a successful auto-refund as `refund_no_match` (manual review noise) or,
+      // on a failed entity, call `releaseFailedRefund` and touch the order's
+      // `refundLastFailure`/customer push. Update ONLY the duplicate-capture
+      // claim + `ump_term` audit row — NEVER order ledger/status/coupon/coins.
+      if (
+        typeof paymentId === "string" &&
+        paymentId.length > 0 &&
+        typeof refundId === "string" &&
+        refundId.trim().length > 0 &&
+        !nonInrRefund &&
+        (isFailedRefundEntity || !parkUnsettledProcessedRefund)
+      ) {
+        const dupClaim = await readDuplicateCaptureRefundClaim(paymentId);
+        if (dupClaim && (!dupClaim.data.refundId || dupClaim.data.refundId === refundId)) {
+          if (isFailedRefundEntity) {
+            const outcome = await failDuplicateCaptureRefundOnWebhook({
+              claim: dupClaim,
+              paymentId,
+              refundId,
+              orderId:
+                typeof refundEntity?.notes?.orderId === "string"
+                  ? refundEntity.notes.orderId
+                  : dupClaim.data.orderId || null,
+            });
+            await completeEventClaim();
+            res.status(200).json({
+              status:
+                outcome === "parked_manual"
+                  ? "duplicate_capture_refund_failed_parked"
+                  : "duplicate_capture_refund_already_processed",
+            });
+            return;
+          }
+          await completeDuplicateCaptureRefundOnWebhook({
+            claim: dupClaim,
+            paymentId,
+            refundId,
+            amountPaise: refundAmountPaise,
+          });
+          await completeEventClaim();
+          res.status(200).json({ status: "duplicate_capture_refund_processed" });
+          return;
+        }
+      }
 
       // Find order by paymentId across BOTH stored shapes (see
       // findOrdersByCapturedPaymentId — nested canonical plus the legacy
