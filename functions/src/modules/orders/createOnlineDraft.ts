@@ -239,10 +239,10 @@ const draftAttemptRef = (uid: string, attemptId: string) =>
  * validated with the same server-side binding rules payment applies (owner,
  * branch, drop pin, expiry, single use) before it is claimed.
  *
- * The draft keeps its priced receipt: `createPaymentOrder` re-prices from the
- * rebound quote before minting a gateway order, so the charge is always the
- * fresh amount. Returns null when this is not a quote-only retry; the caller
- * keeps its 409.
+ * The draft is re-priced with the rebound quote's fee in the same transaction,
+ * so its stored receipt, pricing mirrors and returned receipt already quote
+ * the amount `createPaymentOrder` charges. Returns null when this is not a
+ * quote-only retry; the caller keeps its 409.
  */
 async function rebindFreshDeliveryQuote(
   tx: any,
@@ -300,18 +300,94 @@ async function rebindFreshDeliveryQuote(
 
   const quoteRef = db.collection(DELIVERY_FEE_QUOTES).doc(freshQuoteId);
   const quoteSnap = await tx.get(quoteRef);
-  assertDeliveryQuoteBindable({
+  const branchId = String(order.branchId || "");
+  const boundQuote = assertDeliveryQuoteBindable({
     quote: quoteSnap.exists ? quoteSnap.data() : null,
     orderId: input.orderId,
     uid: actorUid,
-    branchId: String(order.branchId || ""),
+    branchId,
     // The draft's frozen drop pin, never the address collection's current one.
     dropLat: order.deliveryAddress?.lat ?? order.address?.lat,
     dropLng: order.deliveryAddress?.lng ?? order.address?.lng,
   });
 
+  // Re-price with the fresh quote's fee using the SAME engine and branch/coupon
+  // inputs as the normal draft path, so the draft receipt the customer sees is
+  // already the amount `createPaymentOrder` charges for `freshQuoteId`.
+  // All tx reads MUST finish before `releaseBoundDeliveryQuote` (its tx.set is
+  // the first write; Firestore forbids reads after a write).
+  const branchSnap = await tx.get(db.collection("branches").doc(branchId));
+  if (!branchSnap.exists) throw new OnlineDraftError(503, "BRANCH_UNAVAILABLE", "Branch configuration is unavailable.");
+  const branchConfig = branchConfigFromDoc(branchSnap.data() || {}, branchId);
+  const products = new Map<string, SnapshotProduct>();
+  const lines: PricingLineItem[] = [];
+  const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+  const productSnapshots = await getAllInTx(
+    tx,
+    productIds.map((productId) => db.collection("products").doc(productId))
+  );
+  const productsById = snapshotsById(productIds, productSnapshots);
+  for (const item of input.items) {
+    const product = productsById.get(item.productId)?.data();
+    if (product) {
+      products.set(item.productId, {
+        price: product.price,
+        inStock: product.inStock,
+        delistedFromPos: product.delistedFromPos === true,
+        ghostRetired: product.ghostRetired === true,
+        deleted: product.deleted === true,
+        customizations: product.customizations,
+      });
+    }
+    lines.push({
+      id: item.productId, productId: item.productId, name: String(product?.name || item.productId),
+      price: Number(product?.price) || 0,
+      quantity: item.quantity,
+      ...(item.customizations ? { customizations: item.customizations as any } : {}),
+      ...(item.modifiers ? { modifiers: item.modifiers as any } : {}),
+      ...(item.notes ? { notes: item.notes } : {}),
+    });
+  }
+  const couponCode = order.couponCode ? String(order.couponCode).trim().toUpperCase() : undefined;
+  let coupon: any = null;
+  if (couponCode) {
+    const couponSnap = await tx.get(db.collection("coupons").doc(couponCode));
+    coupon = couponSnap.exists ? couponSnap.data() : null;
+  }
+
   // Read the old claim before the first write (release reads the quote doc).
   await releaseBoundDeliveryQuote(input.orderId, boundQuoteId, tx as any);
+
+  const { packagingUsedFallback: _fallback, ...totals } = computeSnapshotPricing({
+    items: lines,
+    products,
+    branchConfig,
+    branchId,
+    orderType: "delivery",
+    ...(couponCode ? { coupon, customerId: actorUid } : {}),
+    serverDeliveryFee: boundQuote.fee,
+    ...(boundQuote.freeDeliveryThresholdPaise !== undefined
+      ? { freeDeliveryThresholdPaise: boundQuote.freeDeliveryThresholdPaise }
+      : {}),
+  });
+  if (couponCode) {
+    const evaluation = evaluateCoupon(normalizeCoupon(couponCode, coupon), {
+      foodSubtotal: totals.foodSubtotal, branchId, nowMs: Date.now(), customerId: actorUid,
+    });
+    if (!evaluation.eligible) throw new OnlineDraftError(400, evaluation.reason, evaluation.message);
+  }
+  const customerTotals = {
+    ...totals,
+    subtotal: totals.foodSubtotal,
+    itemDiscount: 0,
+    promoDiscount: totals.discount,
+    taxes: totals.gst,
+    gstRate: GST_RATE,
+    packingFee: totals.packagingFee,
+    currency: "INR",
+  };
+  const updatedOrder = { ...order, deliveryQuoteId: freshQuoteId, pricing: customerTotals };
+  const storedReceipt = receiptOf(updatedOrder, false);
 
   const timestamp = FieldValue.serverTimestamp();
   const reboundHash = requestHash(input, actorUid);
@@ -319,14 +395,24 @@ async function rebindFreshDeliveryQuote(
   tx.update(db.collection("orders").doc(input.orderId), {
     deliveryQuoteId: freshQuoteId,
     checkoutFingerprint: reboundHash,
+    // Keep every stored money copy in step (same fields createPaymentOrder's
+    // intent stamp refreshes via orderPricingFieldsOf + receipt refresh).
+    pricing: customerTotals,
+    totals: customerTotals,
+    subtotal: totals.foodSubtotal,
+    tax: totals.gst,
+    deliveryFee: totals.deliveryFee,
+    total: totals.grandTotal,
+    ...(couponCode ? { promo: { code: couponCode, discount: totals.discount } } : {}),
+    onlineDraftReceipt: storedReceipt,
     onlineDraft: {
       ...order.onlineDraft,
-      requestHash: onlineDraftBindingHash({ ...order, deliveryQuoteId: freshQuoteId }),
+      requestHash: onlineDraftBindingHash(updatedOrder),
     },
     updatedAt: timestamp,
   });
-  tx.set(draftAttemptRef(actorUid, input.attemptId), { requestHash: reboundHash }, { merge: true });
-  return { ...attempt.receipt, replayed: true } as OnlineDraftReceipt;
+  tx.set(draftAttemptRef(actorUid, input.attemptId), { requestHash: reboundHash, receipt: storedReceipt }, { merge: true });
+  return { ...storedReceipt, replayed: true } as OnlineDraftReceipt;
 }
 
 const CLOSED_TERMINAL_DRAFT_CODES = new Set(["CANCELLED", "CANCELED", "EXPIRED"]);

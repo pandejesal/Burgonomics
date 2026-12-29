@@ -290,7 +290,9 @@ describe("POST /franchise/leads route", () => {
     expect(replayBody.id).toBe(firstBody.id);
     expect(replayBody.requestId).toBe(firstBody.requestId);
     expect(replayBody.idempotentReplay).toBe(true);
-    expect(store.docs.size).toBe(1);
+    expect(
+      [...store.docs.keys()].filter((path) => path.startsWith("franchise_leads/")),
+    ).toHaveLength(1);
 
     const conflict = await fetch(`${baseUrl}/franchise/leads`, {
       method: "POST",
@@ -317,7 +319,9 @@ describe("POST /franchise/leads route", () => {
     expect(bobRes.status).toBe(201);
     const bobBody = (await bobRes.json()) as { id: string };
     expect(bobBody.id).not.toBe(firstBody.id);
-    expect(store.docs.size).toBe(2);
+    expect(
+      [...store.docs.keys()].filter((path) => path.startsWith("franchise_leads/")),
+    ).toHaveLength(2);
   });
 
   it("returns an opaque 500 error when Firestore fails (no raw detail leak)", async () => {

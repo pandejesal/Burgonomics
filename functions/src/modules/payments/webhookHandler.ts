@@ -2649,6 +2649,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           if (!snap.exists) {
             return {
               isNewRefund: false,
+              notifyRefundProcessed: false,
               overCapturedPaise: 0,
               refundWithoutCapture: false,
               fullyRefunded: false,
@@ -2681,6 +2682,26 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           const isNewRefund =
             !isFailedRefund &&
             typeof refundId === "string" && !!refundId && amountPaise > 0 && !(refundId in ledger);
+          // Customer push dedup uses its OWN terminal-notification receipt map,
+          // NOT `refundLedger`: autoRefund records a PENDING reservation in
+          // `refundLedger` first, so gating on `isNewRefund` would silence the
+          // real `refund.processed` notice. Inside this same transaction the
+          // claim is atomic, so redeliveries under new event ids notify once.
+          const priorPushNotified: Record<string, number> =
+            data.refundProcessedPushNotified &&
+            typeof data.refundProcessedPushNotified === "object" &&
+            !Array.isArray(data.refundProcessedPushNotified)
+              ? { ...(data.refundProcessedPushNotified as Record<string, number>) }
+              : {};
+          const notifyRefundProcessed =
+            !isFailedRefund &&
+            typeof refundId === "string" &&
+            !!refundId &&
+            amountPaise > 0 &&
+            !(refundId in priorPushNotified);
+          if (notifyRefundProcessed) {
+            priorPushNotified[refundId] = Date.now();
+          }
           if (
             !isFailedRefund &&
             typeof refundId === "string" &&
@@ -2893,6 +2914,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               refundAmount: nextTotal / 100,
               refundedTotalPaise: nextTotal,
               refundLedger: ledger,
+              refundProcessedPushNotified: priorPushNotified,
               settlementProcessedRefunds: processedMap,
               // A refund that was accepted as `pending` becomes final HERE, on
               // the webhook Razorpay documents as the reliable final-status
@@ -3049,6 +3071,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           }
           return {
             isNewRefund,
+            notifyRefundProcessed,
             overCapturedPaise,
             refundWithoutCapture,
             // A refund proven PROCESSED at the KNOWN capture — with no other
@@ -3143,9 +3166,11 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             }).catch(() => undefined);
           }
         }
-        // Customer notice only for a refund we had not recorded yet — a
-        // duplicate delivery must not re-announce the same money.
-        if (refundOutcome.isNewRefund) {
+        // Customer notice once per refund id proven processed — claimed
+        // atomically in the transaction above so a duplicate delivery (or a
+        // prior PENDING reservation from autoRefund) never suppresses or
+        // repeats the announcement.
+        if (refundOutcome.notifyRefundProcessed) {
         try {
           const orderData = orderDoc.data() as any;
           const recipientUid = orderData?.customerId || orderData?.userId;

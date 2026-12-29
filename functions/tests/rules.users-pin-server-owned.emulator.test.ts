@@ -88,6 +88,36 @@ describe("users/{uid} PIN fields are server-owned", () => {
     expect(await clientPatch(`users/${STAFF}`, { hashedPin: str("claimed") }, TOKENS.staff)).toBe(403);
   });
 
+  it("denies client stamping phoneNumber / phoneVerifiedAt on create or update", async () => {
+    expect(
+      await clientPatch(`users/${STAFF}`, { phoneNumber: str("+919999999999") }, TOKENS.staff)
+    ).toBe(403);
+    expect(
+      await clientPatch(`users/${STAFF}`, { phoneNumber: str("+919999999999") }, TOKENS.brand)
+    ).toBe(403);
+    const createUid = "uid_phone_create_deny";
+    const createRes = await fetch(`${ROOT}/users?documentId=${createUid}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenFor(createUid)}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          phoneVerifiedAt: str("2026-01-01T00:00:00Z"),
+        },
+      }),
+    });
+    expect(createRes.status).toBe(403);
+    // Control: self-create with ordinary fields + phone (authService writes phone) still works.
+    const okUid = "uid_phone_create_ok";
+    const okRes = await fetch(`${ROOT}/users?documentId=${okUid}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenFor(okUid)}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: { name: str("Fresh User"), phone: str("+919876543210") },
+      }),
+    });
+    expect(okRes.status).toBe(200);
+  });
+
   it("control: legitimate profile fields still write", async () => {
     expect(await clientPatch(`users/${STAFF}`, { name: str("Asha Verma") }, TOKENS.brand)).toBe(200);
     expect(await clientPatch(`users/${STAFF}`, { name: str("Asha V.") }, TOKENS.staff)).toBe(200);

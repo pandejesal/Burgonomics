@@ -22,7 +22,6 @@ import {
   ensureCancelledPaidRefundObligation,
   claimRefundReviewAlert,
   settleRefundReviewAlert,
-  planCancelRefundObligation,
 } from "../orders/cancelRefundObligation";
 import { hasServerPaymentChannel, requiresServerCaptureForKitchen } from "../orders/paymentGate";
 import {
@@ -639,6 +638,22 @@ async function claimCustomerStatusPush(
 }
 
 /**
+ * Processed-only refund paise for customer cancellation copy. Unlike
+ * `refundedPaiseOf` (which includes PENDING gateway reservations because the
+ * money-cap reservation logic needs them), only `settlementProcessedRefunds`
+ * proves money actually moved. Pending reservations never justify telling the
+ * customer a refund "has already been processed".
+ */
+function processedRefundedPaiseOf(order: any): number {
+  const map = order?.settlementProcessedRefunds;
+  if (!map || typeof map !== "object" || Array.isArray(map)) return 0;
+  return Object.values(map).reduce<number>((sum, v) => {
+    const n = typeof v === "number" ? v : NaN;
+    return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+  }, 0);
+}
+
+/**
  * Order status-change side effects, in order:
  *   1. customer status notification (unchanged),
  *   2. CASH-KOT push for a staff-accepted cash / pay-at-store order.
@@ -700,7 +715,7 @@ export async function handleOrderStatusChanged(
         created: outcome.created,
         amountPaise: outcome.reviewAmountPaise ?? outcome.amountPaise,
         pendingRefundId: outcome.pendingRefundId,
-        refundedPaise: planCancelRefundObligation(after).refundedPaise,
+        refundedPaise: processedRefundedPaiseOf(after),
       };
     } catch (err: any) {
       // The helper is total (it reports queue_failed); this is belt-and-braces

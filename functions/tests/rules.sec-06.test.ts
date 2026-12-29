@@ -43,11 +43,21 @@ describe("SEC-11 the identifiers are not on the branch document", () => {
     }
   });
 
-  it("has a brand-only branch_secrets collection", () => {
+  it("has a brand-only branch_secrets collection with server-only bank fields", () => {
     const start = source.indexOf("match /branch_secrets/{branchId}");
     expect(start).toBeGreaterThan(-1);
-    const block = source.slice(start, start + 200);
-    expect(block).toContain("allow read, write: if isBrandOwner();");
+    const block = source.slice(start, source.indexOf("\n    }", start));
+    // Bank keys must come through POST /branches/bankDetails (audit + fundAccountId reset).
+    expect(block).toContain("allow read: if isBrandOwner();");
+    expect(block).toContain("allow create: if isBrandOwner()");
+    expect(block).toContain("allow update: if isBrandOwner()");
+    expect(block).toContain("allow delete: if false;");
+    expect(block).toContain("branchClientSecretWriteKeys()");
+    const helperStart = source.indexOf("function branchClientSecretWriteKeys()");
+    const helper = source.slice(helperStart, source.indexOf("\n    }", helperStart));
+    for (const bankKey of ["'accountNumber'", "'ifsc'", "'fundAccountId'", "'bankUpdatedAt'"]) {
+      expect(helper).not.toContain(bankKey);
+    }
   });
 
   it("never grants branch_secrets to isStaff()/any staff helper", () => {

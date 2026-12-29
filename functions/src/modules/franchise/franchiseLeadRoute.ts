@@ -1,10 +1,12 @@
 import * as crypto from "crypto";
-import type { Express } from "express";
+import type { Express, Request } from "express";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { FieldValue } from "firebase-admin/firestore";
 import {
   requireAuth,
   type AuthenticatedRequest,
 } from "../../core/middleware";
+import { resolveClientAddress } from "../../core/clientAddress";
 import { respondRouteError } from "../../core/httpErrors";
 import {
   franchiseLeadSchema,
@@ -12,6 +14,69 @@ import {
 } from "../../core/validation";
 
 const FRANCHISE_LEADS_COLLECTION = "franchise_leads";
+const FRANCHISE_LEAD_QUOTA_COLLECTION = "franchise_lead_quota";
+
+/** Maximum distinct new franchise applications a single uid may create per IST day. */
+export const FRANCHISE_LEAD_DAILY_LIMIT = 10;
+
+const FRANCHISE_LEAD_RATE_LIMIT_MESSAGE =
+  "Too many franchise applications submitted today. Please try again tomorrow or contact us directly.";
+
+/** IST calendar day (`YYYY-MM-DD`) for a UTC epoch timestamp. */
+export function franchiseLeadIstDayKey(nowMs: number = Date.now()): string {
+  const IST_OFFSET_MS = 5.5 * 3600_000;
+  return new Date(nowMs + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** Per-instance burst defence keyed by verified uid (falling back to client IP). */
+export const franchiseLeadBurstLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: "Too many franchise applications, please try again later",
+    code: "RATE_LIMITED",
+  },
+  keyGenerator: (req: Request) => {
+    const uid = (req as AuthenticatedRequest).user?.uid;
+    if (typeof uid === "string" && uid) return `franchise-leads:uid:${uid}`;
+    const ip = ipKeyGenerator(
+      resolveClientAddress(req.headers["x-forwarded-for"], req.socket?.remoteAddress),
+    );
+    return `franchise-leads:ip:${ip}`;
+  },
+  validate: { forwardedHeader: false },
+});
+
+interface QuotaData {
+  dayKey?: unknown;
+  count?: unknown;
+}
+
+/**
+ * Atomically consume one unit of the caller's IST-day quota.
+ * Reads before writes; throws a 429 refusal before any write when exhausted.
+ */
+async function consumeDailyQuota(
+  dayKey: string,
+  getQuota: () => Promise<{ exists: boolean; data: () => unknown }>,
+  setQuota: (data: { dayKey: string; count: number }) => unknown | Promise<unknown>,
+): Promise<void> {
+  const snap = await getQuota();
+  const raw = (snap.exists ? (snap.data() as QuotaData | undefined) : undefined) ?? {};
+  const count = raw.dayKey === dayKey && typeof raw.count === "number" ? raw.count : 0;
+  if (count >= FRANCHISE_LEAD_DAILY_LIMIT) {
+    const err = new Error(FRANCHISE_LEAD_RATE_LIMIT_MESSAGE) as Error & {
+      statusCode: number;
+      code: string;
+    };
+    err.statusCode = 429;
+    err.code = "FRANCHISE_LEAD_RATE_LIMITED";
+    throw err;
+  }
+  await setQuota({ dayKey, count: count + 1 });
+}
 
 /**
  * Derive a deterministic document id for a retry-safe franchise submission.
@@ -45,6 +110,7 @@ export function registerFranchiseLeadRoutes(app: Express): void {
   app.post(
     "/franchise/leads",
     requireAuth,
+    franchiseLeadBurstLimiter,
     validateBody(franchiseLeadSchema),
     async (req: AuthenticatedRequest, res) => {
       try {
@@ -75,6 +141,9 @@ export function registerFranchiseLeadRoutes(app: Express): void {
         const id = deriveFranchiseLeadId(uid, idempotencyKey);
         const { db } = await import("../../core/firebase");
         const leadRef = db.collection(FRANCHISE_LEADS_COLLECTION).doc(id);
+        const quotaRef = db.collection(FRANCHISE_LEAD_QUOTA_COLLECTION).doc(uid);
+        const dayKey = franchiseLeadIstDayKey(Date.now());
+        const hasTransaction = typeof (db as any).runTransaction === "function";
 
         const leadDoc = {
           id,
@@ -106,7 +175,6 @@ export function registerFranchiseLeadRoutes(app: Express): void {
             };
           };
 
-          const hasTransaction = typeof (db as any).runTransaction === "function";
           let outcome:
             | { kind: "created" }
             | { kind: "replay"; status: string }
@@ -121,6 +189,11 @@ export function registerFranchiseLeadRoutes(app: Express): void {
                   ? { kind: "conflict" as const }
                   : { kind: "replay" as const, status: replay.status };
               }
+              await consumeDailyQuota(
+                dayKey,
+                () => tx.get(quotaRef),
+                (quotaDoc) => tx.set(quotaRef, quotaDoc),
+              );
               tx.set(leadRef, leadDoc);
               return { kind: "created" as const };
             });
@@ -132,6 +205,11 @@ export function registerFranchiseLeadRoutes(app: Express): void {
                 ? { kind: "conflict" }
                 : { kind: "replay", status: replay.status };
             } else {
+              await consumeDailyQuota(
+                dayKey,
+                () => quotaRef.get(),
+                (quotaDoc) => quotaRef.set(quotaDoc),
+              );
               await leadRef.set(leadDoc);
               outcome = { kind: "created" };
             }
@@ -154,7 +232,23 @@ export function registerFranchiseLeadRoutes(app: Express): void {
             return;
           }
         } else {
-          await leadRef.set(leadDoc);
+          if (hasTransaction) {
+            await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+              await consumeDailyQuota(
+                dayKey,
+                () => tx.get(quotaRef),
+                (quotaDoc) => tx.set(quotaRef, quotaDoc),
+              );
+              tx.set(leadRef, leadDoc);
+            });
+          } else {
+            await consumeDailyQuota(
+              dayKey,
+              () => quotaRef.get(),
+              (quotaDoc) => quotaRef.set(quotaDoc),
+            );
+            await leadRef.set(leadDoc);
+          }
         }
 
         res.status(201).json({
@@ -163,6 +257,17 @@ export function registerFranchiseLeadRoutes(app: Express): void {
           status: "new",
         });
       } catch (err: unknown) {
+        const rateLimitErr = err as { statusCode?: unknown; code?: unknown; message?: unknown } | null;
+        if (rateLimitErr?.statusCode === 429 && rateLimitErr.code === "FRANCHISE_LEAD_RATE_LIMITED") {
+          res.status(429).json({
+            error:
+              typeof rateLimitErr.message === "string"
+                ? rateLimitErr.message
+                : FRANCHISE_LEAD_RATE_LIMIT_MESSAGE,
+            code: "FRANCHISE_LEAD_RATE_LIMITED",
+          });
+          return;
+        }
         respondRouteError(res, err, 500, {
           scope: "franchise/leads",
           message: "Could not submit your franchise enquiry. Please try again.",

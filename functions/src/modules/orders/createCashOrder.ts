@@ -211,13 +211,37 @@ function orderStatusCodeOf(order: Record<string, any> | null | undefined): strin
   return typeof raw === "string" ? raw.trim().toUpperCase() : "";
 }
 
+/** Closed order codes (canonical completed family + cancelled/failed/refunded spellings). */
+const TERMINAL_REPLAY_CODES: ReadonlySet<string> = new Set([
+  "CANCELLED",
+  "CANCELED",
+  "DELIVERED",
+  "COMPLETED",
+  "PICKED_UP",
+  "REFUNDED",
+  "FAILED",
+  "REJECTED",
+]);
+
 /**
- * A replay must never answer a PLACED receipt for an order that is gone or
- * has moved on (e.g. cancelled): re-read the order and refuse unless it is
- * still PLACED.
+ * A hash-verified idempotent replay must return the original receipt for any
+ * still-live order — including after kitchen/POS acceptance moved it to
+ * CONFIRMED, PREPARING, READY_FOR_PICKUP or OUT_FOR_DELIVERY — so a lost create
+ * response still hydrates the existing order and never re-places it. Only a
+ * missing or terminal order (cancelled/rejected/completed/refunded) is refused.
+ * Kept local (no orderPush import) so this module stays free of that graph.
  */
 function assertOrderStillPlaced(order: Record<string, any> | null | undefined): void {
-  if (!order || orderStatusCodeOf(order) !== "PLACED" || order.status?.terminal === true) {
+  const kind =
+    order && typeof order.status === "object" ? String(order.status?.kind ?? "").trim().toLowerCase() : "";
+  if (
+    !order ||
+    order.status?.terminal === true ||
+    order.terminal === true ||
+    TERMINAL_REPLAY_CODES.has(orderStatusCodeOf(order)) ||
+    kind === "cancelled" ||
+    kind === "completed"
+  ) {
     throw new CashOrderError(409, "ORDER_NOT_PLACED", "This order is no longer placed.");
   }
 }

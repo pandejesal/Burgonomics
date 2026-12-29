@@ -316,7 +316,10 @@ export interface SettlementOrderSummary {
   /** Courier quote the brand absorbed on free-delivery orders (informational). */
   deliverySubsidyPaise: number;
   onlineOrders: number;
+  /** Gross cash collected on completed COD/cash orders, before drawer hand-backs. */
   cashCollectedPaise: number;
+  /** COD cash handed back to customers from the drawer, summed per completed cash order. */
+  cashRefundedTotalPaise: number;
   cashOrders: number;
   cashPendingOrders: number;
   branchUpiCollectedPaise: number;
@@ -925,6 +928,7 @@ export function summarizeSettlementOrders(
   let commissionBaseExactPaise = 0;
   let deliverySubsidyPaise = 0;
   let cashCollectedPaise = 0;
+  let cashRefundedTotalPaise = 0;
   let cashOrders = 0;
   let cashPendingOrders = 0;
   // Exact, like the online courier total: rounded once with the month totals.
@@ -1107,6 +1111,7 @@ export function summarizeSettlementOrders(
         // stays gross (it reports the sale); only the base/fee shares shrink.
         // Orders with no recorded return keep ratio 1 — byte-identical maths.
         const cashRefundedPaise = Math.min(collectedCashPaise, refundedPaiseOf(order));
+        cashRefundedTotalPaise += cashRefundedPaise;
         const cashKeptRatio =
           collectedCashPaise > 0
             ? Math.max(0, collectedCashPaise - cashRefundedPaise) / collectedCashPaise
@@ -1173,6 +1178,7 @@ export function summarizeSettlementOrders(
     deliverySubsidyPaise,
     onlineOrders,
     cashCollectedPaise,
+    cashRefundedTotalPaise,
     cashOrders,
     cashPendingOrders,
     branchUpiCollectedPaise,
@@ -1278,7 +1284,14 @@ export interface SettlementStatement {
   /** Courier quote the brand absorbed on free-delivery orders. */
   deliverySubsidyPaise: number;
   onlineOrders: number;
+  /** Gross cash collected; absent-refund legacy statements predate `cashRefundedTotalPaise`. */
   cashCollectedPaise: number;
+  /**
+   * COD cash handed back from the drawer to customers. Net cash still held by
+   * the branch is `max(0, cashCollectedPaise - cashRefundedTotalPaise)`. Absent
+   * (0) on statements written before this field existed.
+   */
+  cashRefundedTotalPaise?: number;
   cashOrders: number;
   cashPendingOrders: number;
   branchUpiCollectedPaise?: number;
@@ -1600,6 +1613,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     deliverySubsidyPaise: input.summary.deliverySubsidyPaise,
     onlineOrders: input.summary.onlineOrders,
     cashCollectedPaise: input.summary.cashCollectedPaise,
+    cashRefundedTotalPaise: input.summary.cashRefundedTotalPaise ?? 0,
     cashOrders: input.summary.cashOrders,
     cashPendingOrders: input.summary.cashPendingOrders,
     branchUpiCollectedPaise: input.summary.branchUpiCollectedPaise,
@@ -1660,7 +1674,9 @@ export const SETTLEMENT_CSV_HEADERS = [
   "Cash Commission Total (INR)",
   "Online Commission + GST (INR)",
   "Delivery Subsidy - brand cost (INR)",
-  "Cash Collected - branch holds (INR)",
+  "Cash Collected - gross (INR)",
+  "Cash Refunded / Handed Back (INR)",
+  "Cash Branch Holds - net (INR)",
   "Cash Orders",
   "Walk-in UPI - branch holds (INR)",
   "Net Payable to Branch (INR)",
@@ -1730,6 +1746,8 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     rupees(statement.platformFeePaise),
     rupees(statement.deliverySubsidyPaise),
     rupees(statement.cashCollectedPaise),
+    rupees(statementPaiseOf(statement.cashRefundedTotalPaise)),
+    rupees(Math.max(0, statement.cashCollectedPaise - statementPaiseOf(statement.cashRefundedTotalPaise))),
     statement.cashOrders,
     statement.branchUpiCollectedPaise === undefined ? "" : rupees(statement.branchUpiCollectedPaise),
     rupees(statement.netPayablePaise),

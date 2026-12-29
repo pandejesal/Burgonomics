@@ -384,13 +384,38 @@ describe("bank details can never be planted on a branch", () => {
     ).toBe(403);
   });
 
-  it("allows the brand to write bank fields to the canonical secrets document", async () => {
+  it("denies direct client SDK bank field writes even for brand (server route only)", async () => {
+    // Bank fields go through POST /branches/bankDetails so validation, fundAccountId
+    // invalidation and branch_bank_details_updated audit rows cannot be skipped.
     expect(
       await clientPatch("branch_secrets/branch_one", "accountNumber", str("1234567890123456"), TOKENS.brand)
-    ).toBe(200);
+    ).toBe(403);
     expect(
       await clientPatch("branch_secrets/branch_one", "ifsc", str("HDFC0001234"), TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch("branch_secrets/branch_one", "fundAccountId", str("fa_forged"), TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch("branch_secrets/branch_one", "bankUpdatedAt", { integerValue: 1 }, TOKENS.brand)
+    ).toBe(403);
+  });
+
+  it("still allows brand SDK POS-link and commercial fee writes on branch_secrets", async () => {
+    expect(
+      await clientPatch("branch_secrets/branch_one", "petpoojaStoreId", str("PP_SURAT_01_NEW"), TOKENS.brand)
     ).toBe(200);
+    expect(
+      await clientPatch("branch_secrets/branch_one", "settlementFee", { doubleValue: 120 }, TOKENS.brand)
+    ).toBe(200);
+  });
+
+  it("denies brand client deleting branch_secrets", async () => {
+    const res = await fetch(`${BASE}/branch_secrets/branch_one`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${TOKENS.brand}` },
+    });
+    expect(res.status).toBe(403);
   });
 
   it("still denies non-brand callers the canonical secrets document", async () => {

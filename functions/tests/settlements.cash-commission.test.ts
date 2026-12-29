@@ -92,6 +92,7 @@ function summaryOf(overrides: Partial<SettlementOrderSummary> = {}): SettlementO
     deliverySubsidyPaise: 0,
     onlineOrders: 0,
     cashCollectedPaise: 0,
+    cashRefundedTotalPaise: 0,
     cashOrders: 0,
     cashPendingOrders: 0,
     branchUpiCollectedPaise: 0,

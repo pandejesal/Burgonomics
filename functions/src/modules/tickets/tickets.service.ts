@@ -279,6 +279,21 @@ async function assertTicketOrderStillMatches(
 const TICKET_CREATE_WINDOW_MS = 10 * 60 * 1000;
 const TICKET_CREATE_MAX_PER_WINDOW = 3;
 const TICKET_MAX_OPEN_PER_CUSTOMER = 10;
+/**
+ * Server-only persistent burst counter collection. Written via Admin SDK inside
+ * the ticket-creation transaction; firestore.rules has NO match block for this
+ * collection, so Firestore's default-deny blocks every client read/write and no
+ * rules change is required.
+ */
+const TICKET_RATE_LIMIT_COLLECTION = "support_ticket_rate_limits";
+
+function ticketBurstLimitError(customerId: string, recent: number): Error {
+  return serviceError(
+    "TICKET_RATE_LIMITED",
+    `Ticket spam guard: customer ${customerId} created ${recent} tickets in 10m`,
+    429
+  );
+}
 
 function timestampMillis(value: any): number | null {
   if (value == null) return null;
@@ -318,11 +333,7 @@ async function assertTicketSpamGuards(customerId: string): Promise<void> {
       if (t.status === "open" || t.status === "in_progress" || t.status === "escalated") open++;
     }
     if (recent >= TICKET_CREATE_MAX_PER_WINDOW) {
-      throw serviceError(
-        "TICKET_RATE_LIMITED",
-        `Ticket spam guard: customer ${customerId} created ${recent} tickets in 10m`,
-        429
-      );
+      throw ticketBurstLimitError(customerId, recent);
     }
     if (open >= TICKET_MAX_OPEN_PER_CUSTOMER) {
       throw serviceError(
@@ -820,44 +831,118 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   };
 
   if (idempotencyKey) {
-    // Transactional create-if-absent: two concurrent retries of the same intent
-    // converge on ONE document (the loser returns the winner's ticket), so the
-    // `support_tickets` create trigger in modules/notifications/triggers.ts
-    // fires exactly once.
-    const existing = await createTicketIfAbsent(ticketRef, ticketData);
-    if (existing) return { ...existing, idempotentReplay: true };
+    // Transactional create-if-absent + burst counter: two concurrent retries of
+    // the same intent converge on ONE document (the loser returns the winner's
+    // ticket WITHOUT burning burst quota or re-running the ceiling), and two
+    // concurrent DIFFERENT keys cannot both slip past the burst ceiling. The
+    // `support_tickets` create trigger fires exactly once per real ticket.
+    const result = await createTicketWithAtomicBurstGuard(
+      ticketRef,
+      ticketData,
+      customerId,
+      true
+    );
+    if (result.existing) return { ...result.existing, idempotentReplay: true };
   } else {
-    await ticketRef.set(ticketData);
+    await createTicketWithAtomicBurstGuard(ticketRef, ticketData, customerId, false);
   }
 
   return { ...ticketData };
 }
 
+/** Window-pruned creation timestamps from a rate-limit counter doc. Bounded to
+ * `TICKET_CREATE_MAX_PER_WINDOW` (3) entries by construction: once pruned length
+ * reaches the ceiling the transaction refuses before appending another entry. */
+function prunedCounterTimestamps(
+  data: Record<string, any> | undefined,
+  nowMs: number
+): number[] {
+  const raw = Array.isArray(data?.recentMs) ? (data!.recentMs as unknown[]) : [];
+  return raw.filter(
+    (t): t is number =>
+      typeof t === "number" && Number.isFinite(t) && nowMs - t < TICKET_CREATE_WINDOW_MS
+  );
+}
+
 /**
- * Writes `ticketData` only when the deterministic document is still absent, and
- * returns the document that already existed otherwise.
+ * Creates the ticket document AND records its creation timestamp in the
+ * customer's persistent rate-limit counter (`support_ticket_rate_limits/{customerId}`)
+ * in ONE Firestore transaction, so 20 parallel POST /tickets/create calls with
+ * distinct idempotency keys (or no key) can never commit more than
+ * TICKET_CREATE_MAX_PER_WINDOW (3) tickets inside the 10-minute window.
  *
- * Real Firestore always exposes `runTransaction`; a non-Firestore harness gets
- * a check-then-set fallback (best effort, same as the rest of this service's
- * optional-transaction paths) so the module still runs under a shim.
+ * Layering with `assertTicketSpamGuards` (which still runs just before this):
+ *  - `assertTicketSpamGuards` stays as the pre-transaction filter for the OPEN
+ *    ticket cap (`TICKET_TOO_MANY_OPEN` — needs a collection query, not a
+ *    single-doc counter) and for legacy tickets created before the counter
+ *    existed. Its infra-failure warn-and-proceed policy is unchanged.
+ *  - THIS transaction is the authoritative atomic burst guard (`recentLimit`,
+ *    3 per 10m). A rolled-back/retried transaction never consumes quota, and a
+ *    counter/infrastructure failure inside the transaction aborts the ticket
+ *    write (fail-closed on burst guard — never silently bypass it).
+ *  - Scope matches `assertTicketSpamGuards` exactly: every NEW ticket creation
+ *    path (customer, staff creator, or caller-less internal call), keyed or
+ *    keyless. Idempotency replays never enter the counter check — they return
+ *    at the pre-check above or via `existing` below with NO counter write.
  */
-async function createTicketIfAbsent(
+async function createTicketWithAtomicBurstGuard(
   ticketRef: FirebaseFirestore.DocumentReference,
-  ticketData: Record<string, any>
-): Promise<Record<string, any> | null> {
-  const txCapable = typeof (db as any).runTransaction === "function";
-  if (txCapable) {
+  ticketData: Record<string, any>,
+  customerId: string,
+  enforceIdempotency: boolean
+): Promise<{ existing: Record<string, any> | null }> {
+  const counterRef = db.collection(TICKET_RATE_LIMIT_COLLECTION).doc(customerId);
+
+  if (typeof (db as any).runTransaction === "function") {
     return db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
-      const snap = await tx.get(ticketRef);
-      if (snap.exists) return (snap.data() || {}) as Record<string, any>;
+      // ALL reads before ANY writes (Firestore transaction requirement).
+      // Read the counter FIRST and the ticket SECOND: if counter is full and
+      // ticketSnap still reports absent, ticketSnap was read at a time >= the
+      // counter read, so no same-key ticket can have committed between the two
+      // reads and caused a false 429 on a concurrent same-key retry. Any commit
+      // that does race our counter read trips Firestore's version conflict at
+      // commit and re-runs this callback against fresh state.
+      const counterSnap = await tx.get(counterRef);
+      const ticketSnap = enforceIdempotency ? await tx.get(ticketRef) : null;
+
+      if (ticketSnap?.exists) {
+        // Lost a concurrent same-key race after the pre-check read: replay the
+        // committed winner's ticket without consuming burst quota.
+        return { existing: (ticketSnap.data() || {}) as Record<string, any> };
+      }
+
+      const nowMs = Date.now();
+      const kept = prunedCounterTimestamps(counterSnap?.data(), nowMs);
+      if (kept.length >= TICKET_CREATE_MAX_PER_WINDOW) {
+        throw ticketBurstLimitError(customerId, kept.length);
+      }
+
+      // tx.set is synchronous on the real SDK (and mirrored so by test fakes).
+      tx.set(
+        counterRef,
+        { recentMs: [...kept, nowMs], updatedAtMs: nowMs },
+        { merge: true }
+      );
       tx.set(ticketRef, ticketData);
-      return null;
+      return { existing: null };
     });
   }
-  const snap = await ticketRef.get();
-  if (snap.exists) return (snap.data() || {}) as Record<string, any>;
+
+  // Non-transactional fallback ONLY for legacy test shims that do not implement
+  // `runTransaction`. Production Firestore always takes the branch above.
+  if (enforceIdempotency) {
+    const snap = await ticketRef.get();
+    if (snap.exists) return { existing: (snap.data() || {}) as Record<string, any> };
+  }
+  const counterSnap = await counterRef.get();
+  const nowMs = Date.now();
+  const kept = prunedCounterTimestamps(counterSnap?.data(), nowMs);
+  if (kept.length >= TICKET_CREATE_MAX_PER_WINDOW) {
+    throw ticketBurstLimitError(customerId, kept.length);
+  }
+  await counterRef.set({ recentMs: [...kept, nowMs], updatedAtMs: nowMs }, { merge: true });
   await ticketRef.set(ticketData);
-  return null;
+  return { existing: null };
 }
 
 /**

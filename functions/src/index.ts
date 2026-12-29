@@ -4,6 +4,7 @@
 // body would be too late for them. firebase.json's functions[].vpcConnector is
 // NOT honoured by firebase-tools; see src/config/vpcEgress.ts.
 import "./config/vpcEgress";
+import { recheckPaymentSchema } from "./modules/payments/recheckPayment";
 import { onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 // v2/identity has no user-delete trigger — v1 auth.user().onDelete is the
@@ -794,6 +795,8 @@ function routeRateLimiter(
 }
 
 const ticketMessageLimiter = routeRateLimiter("tickets-message");
+const ticketCreateLimiter = routeRateLimiter("tickets-create");
+const recheckPaymentLimiter = routeRateLimiter("payments-recheck", "Too many payment status checks, please try again");
 const notificationsDispatchLimiter = routeRateLimiter("notifications-dispatch");
 const notificationsBroadcastLimiter = routeRateLimiter("notifications-broadcast");
 const staffInviteLimiter = routeRateLimiter("staff-invite");
@@ -1632,6 +1635,36 @@ app.post(
   }
 );
 
+app.post(
+  "/payments/recheckPayment",
+  requireAuth,
+  recheckPaymentLimiter,
+  validateBody(recheckPaymentSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const { recheckDraftPayment } = await import("./modules/payments/recheckPayment");
+      const { db } = await import("./core/firebase");
+      const result = await recheckDraftPayment({
+        db,
+        customerId: req.user?.uid ?? "",
+        internalOrderId: req.body.orderId,
+      });
+      res.status(200).json({ outcome: result.outcome, orderId: result.orderId });
+    } catch (err: any) {
+      const status =
+        typeof err?.statusCode === "number" && [400, 403, 404, 503].includes(err.statusCode)
+          ? err.statusCode
+          : 500;
+      respondRouteError(res, err, status, {
+        scope: "payments/recheckPayment",
+        message: "Could not verify payment status",
+        code: "PAYMENT_RECHECK_FAILED",
+        extra: { ...(typeof err?.code === "string" ? { code: err.code } : {}) },
+      });
+    }
+  }
+);
+
 app.post("/payments/webhook", requireJsonWebhookContentType, handleRazorpayWebhook);
 
 app.post("/payouts/webhook", requireJsonWebhookContentType, async (req, res) => {
@@ -2370,6 +2403,7 @@ app.post(
         scope: "pos-sync/divergences/report",
         message: "Could not record POS divergence",
         code: "POS_DIVERGENCE_WRITE_FAILED",
+        opaqueWhenUntyped: true,
       });
     }
   }
@@ -2396,6 +2430,7 @@ app.post(
         scope: "pos-sync/divergences/resolve",
         message: "Could not clear POS divergence",
         code: "POS_DIVERGENCE_CLEAR_FAILED",
+        opaqueWhenUntyped: true,
       });
     }
   }
@@ -3586,6 +3621,7 @@ function respondTicketRouteError(
 
 app.post(
   "/tickets/create",
+  ticketCreateLimiter,
   requireAuthWithStaffRegistryScope,
   validateBody(createTicketSchema),
   // Evidence URLs must point into OUR bucket under the caller's own folder —
@@ -3906,6 +3942,28 @@ app.post(
     "branch_staff",
   ]),
   validateBody(dispatchNotificationSchema),
+  validateBody(dispatchNotificationSchema),
+  async (req: Request, res: Response, next: NextFunction) => {
+    // Persistent cross-instance per-uid quota on top of the per-instance MemoryStore
+    // limiter so 20 Cloud Function instances cannot multiply push fan-out to 400/15m.
+    try {
+      const uid = (req as AuthenticatedRequest).user?.uid ?? rateLimitClientKey(req);
+      const verdict = await consumeGlobalRateLimit({
+        key: `notifications-dispatch:${uid}`,
+        limit: 20,
+        windowMs: 15 * 60 * 1000,
+      });
+      if (!verdict.allowed) {
+        res.setHeader("Retry-After", String(Math.max(1, Math.ceil(verdict.retryAfterMs / 1000))));
+        res.status(429).json({ error: "Too many notification dispatches, please try again later", code: "RATE_LIMITED" });
+        return;
+      }
+    } catch {
+      // Same policy as globalQuoteGate: keep serving on a counter-store blip since
+      // notificationsDispatchLimiter (per-instance) already admitted the request.
+    }
+    next();
+  },
   async (req: AuthenticatedRequest, res) => {
     try {
       // Topic/token validation already done by schema; enforce role scoping.
