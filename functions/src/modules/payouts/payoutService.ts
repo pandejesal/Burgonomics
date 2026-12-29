@@ -3528,6 +3528,9 @@ export interface ScheduledPayoutsWorkerInput {
   db?: any;
 }
 
+/** Per-month statement scan ceiling: refuse a partial payout run above this cap. */
+const MAX_STATEMENT_SCAN = 500;
+
 export interface ScheduledPayoutsWorkerResult {
   enabled: boolean;
   skipped: boolean;
@@ -3540,6 +3543,10 @@ export interface ScheduledPayoutsWorkerResult {
   manualRecovery: ManualRecoveryMarker[];
   skippedStatements: Array<{ statementId: string; reason: string }>;
   failed: Array<{ statementId: string; error: string }>;
+  /** Known statements left unstarted because the wall-clock budget ran out. */
+  deferred?: number;
+  /** True when the loop stopped starting new payouts on its wall-clock budget. */
+  budgetExhausted?: boolean;
 }
 
 /**
@@ -3550,6 +3557,8 @@ export interface ScheduledPayoutsWorkerResult {
 export async function runScheduledPayoutsWorker(
   input: ScheduledPayoutsWorkerInput = {}
 ): Promise<ScheduledPayoutsWorkerResult> {
+  const startedAt = Date.now();
+  const BUDGET_MS = 420_000;
   if (!config.razorpayX.schedulerEnabled) {
     // New payouts stay disabled, but an interrupted claim is a permanent
     // deadlock: the record sits `claimed`, its branch-month answers
@@ -3581,6 +3590,8 @@ export async function runScheduledPayoutsWorker(
       manualRecovery: [],
       skippedStatements: [],
       failed: [],
+      deferred: 0,
+      budgetExhausted: false,
     };
   }
 
@@ -3634,12 +3645,29 @@ export async function runScheduledPayoutsWorker(
     }
   }
 
+  let deferred = 0;
+  let budgetExhausted = false;
+
   for (const attemptMonth of monthsToAttempt) {
-    const snap = await firestore
+    const baseQuery = firestore
       .collection(SETTLEMENT_STATEMENTS)
-      .where("monthKey", "==", attemptMonth)
-      .get();
+      .where("monthKey", "==", attemptMonth);
+    const query = typeof baseQuery.limit === "function"
+      ? baseQuery.limit(MAX_STATEMENT_SCAN + 1)
+      : baseQuery;
+    const snap = await query.get();
     const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+    if (docs.length > MAX_STATEMENT_SCAN) {
+      console.error(
+        `[Payouts] statement scan for ${attemptMonth} returned ${docs.length} rows (> ${MAX_STATEMENT_SCAN}); refusing partial payout run`
+      );
+      throw new PayoutError(
+        "PAYOUT_STATEMENT_SCAN_TRUNCATED",
+        `Settlement statement scan for ${attemptMonth} exceeded the ${MAX_STATEMENT_SCAN}-row cap; refusing partial payout run`,
+        500,
+        { monthKey: attemptMonth, maxStatementScan: MAX_STATEMENT_SCAN, scanned: docs.length }
+      );
+    }
     const latestByBranch = new Map<string, SettlementStatement>();
     for (const doc of docs) {
       const stmt = asStatement(typeof doc.data === "function" ? doc.data() : null);
@@ -3651,7 +3679,18 @@ export async function runScheduledPayoutsWorker(
       }
     }
 
-    for (const statement of latestByBranch.values()) {
+    const statements = Array.from(latestByBranch.values());
+    for (let i = 0; i < statements.length; i += 1) {
+      // Never abandon a payout mid-flight: check strictly BEFORE initiating the next one.
+      if (Date.now() - startedAt > BUDGET_MS) {
+        deferred += statements.length - i;
+        budgetExhausted = true;
+        console.warn(
+          `[Payouts] wall-clock budget exhausted after ${Math.round((Date.now() - startedAt) / 1000)}s; deferring ${deferred} statement(s) to the next tick`
+        );
+        break;
+      }
+      const statement = statements[i];
       try {
         const outcome = await initiateSettlementPayout({
           statementId: statement.id,
@@ -3685,6 +3724,7 @@ export async function runScheduledPayoutsWorker(
         failed.push({ statementId: statement.id, error: String(err?.message || err) });
       }
     }
+    if (budgetExhausted) break;
   }
 
   return {
@@ -3697,5 +3737,7 @@ export async function runScheduledPayoutsWorker(
     manualRecovery,
     skippedStatements,
     failed,
+    deferred,
+    budgetExhausted,
   };
 }

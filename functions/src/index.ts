@@ -4939,32 +4939,36 @@ export const pollActiveShadowfaxDeliveries = onSchedule(
   },
   async () => {
     assertScheduledRuntime();
+    const runShadowfaxTick = async () => {
+      const poll = await pollActiveShadowfaxOrdersWorker();
+      // Dispatch-ready and P1-E cancel retries run INSIDE the same scheduler
+      // lease (not after release): an overlapping tick must never resend a
+      // ready signal or rider cancel this tick is still working on. The
+      // per-order transactional leases in shadowfax.reconcile additionally
+      // serialize these against the inline KDS ready / kitchen cancel calls.
+      const ready = await retryPendingShadowfaxReadySignals();
+      const cancels = await retryPendingShadowfaxCancels();
+      return { poll, ready, cancels };
+    };
     const { ran, result } = await withSchedulerLock(
       "poll-active-shadowfax",
       // Must outlive the 540s function timeout.
       12 * 60 * 1000,
-      () => pollActiveShadowfaxOrdersWorker()
+      runShadowfaxTick
     );
     if (!ran) {
       console.log("[Shadowfax Poll Worker] previous tick still running — skipped");
       return;
     }
+    const { poll, ready, cancels } = result!;
     console.log(
-      `[Shadowfax Poll Worker] Polled ${result!.polledCount} orders, updated ${result!.updatedCount}, parked ${result!.parkedCount}`
+      `[Shadowfax Poll Worker] Polled ${poll.polledCount} orders, updated ${poll.updatedCount}, parked ${poll.parkedCount}`
     );
-    // Dispatch-ready retries ride the same tick: the signal is only needed for
-    // orders whose KDS ready bump already committed, so it needs no separate
-    // schedule and cannot hold the kitchen.
-    const ready = await retryPendingShadowfaxReadySignals();
     if (ready.scanned > 0) {
       console.log(
         `[Shadowfax Ready Worker] Resent ${ready.retriedCount} of ${ready.scanned} pending dispatch-ready signals, ${ready.failedCount} failed`
       );
     }
-    // P1-E cancels ride the same tick: an order cancelled by the kitchen while
-    // the provider call failed leaves a rider driving to a closed order, and
-    // this is the only retry path that does not need a human to notice.
-    const cancels = await retryPendingShadowfaxCancels();
     if (cancels.scanned > 0) {
       console.log(
         `[Shadowfax Cancel Worker] Retried ${cancels.retriedCount} of ${cancels.scanned} pending rider cancellations, ${cancels.deadLetteredCount} dead-lettered`

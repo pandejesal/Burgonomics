@@ -149,6 +149,22 @@ function evidenceReArmPatch(row: Record<string, any>): Record<string, any> | nul
   };
 }
 
+/**
+ * True when the ONLY reason the ledger row is still open is live-order PII
+ * deferral (`liveOrderDeferral` is written by the anonymiser only when orders is
+ * the sole incomplete scope with zero failures and no orders scan truncation).
+ * Fulfilment can legitimately outlast maxAttempts (~4h at 8 x 30-min cron), and
+ * latching `resweepBlocked` on it would strand the deferred PII forever.
+ */
+function isLiveOrderDeferralOnly(row: Record<string, any> | null): boolean {
+  return (
+    !!row &&
+    row.complete !== true &&
+    row.liveOrderDeferral === true &&
+    nonNegativeInt(row.failed) === 0
+  );
+}
+
 export async function resweepIncompleteErasuresWorker(
   options: ErasureResweepOptions = {}
 ): Promise<ErasureResweepStats> {
@@ -361,6 +377,22 @@ export async function resweepIncompleteErasuresWorker(
           await doc.ref.set({ identifiers: FieldValue.delete() }, { merge: true });
         }
         stats.completed += 1;
+        continue;
+      }
+
+      if (isLiveOrderDeferralOnly(fresh)) {
+        // Fulfilment is still in progress: rotate the row behind other pending
+        // work via lastRunAt, but do NOT burn retry attempts, set resweepBlocked
+        // or emit failure alerts. Once the order closes, this same sweep's
+        // cleanup run scrubs its PII and writes `complete: true`.
+        await doc.ref.set(
+          {
+            lastRunAt: FieldValue.serverTimestamp(),
+            resweepLastCleanupOk: cleanupOk,
+          },
+          { merge: true }
+        );
+        stats.skipped += 1;
         continue;
       }
 

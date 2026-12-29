@@ -560,6 +560,89 @@ export async function getBorzoOrderStatus(providerOrderId: string): Promise<any 
   return null;
 }
 
+function unconfirmedBorzoCancel(detail: string): Error {
+  const err: any = new Error(`Borzo cancel was not confirmed: ${detail}`);
+  err.code = "PROVIDER_CANCEL_UNCONFIRMED";
+  return err;
+}
+
+/**
+ * Cancel a remote booking before releasing its local binding
+ * (`POST /api/business/1.8/cancel-order`).
+ *
+ * Documented contract (borzo-business-api.md):
+ *   - Line 4615 / 5025: `POST .../api/business/1.8/cancel-order` with JSON
+ *     `{"order_id":1250032}` (`order_id` integer, required, line 4631-4634) and
+ *     header `X-DV-Auth-Token`.
+ *   - Lines 5030-5038: success is HTTP 200 `{ is_successful: true, order: {
+ *     status: "canceled", ... } }` — Borzo's spelling is `canceled` (line 6604).
+ *   - Cancellable only in `new`/`available`/`active`/`delayed`; "If a courier
+ *     has visited any addresses, the order cannot be canceled" (line 4626),
+ *     refused with code `order_cannot_be_canceled` (line 7664).
+ *
+ * Policy (mirrors `cancelShadowfaxOrder`):
+ *   - A generic `order_cannot_be_canceled` is NEVER treated as cancelled — a
+ *     courier who already visited a point cannot be called off by this API, so
+ *     throwing keeps the local binding intact and the rider visible.
+ *   - Already-cancelled is idempotent OK ONLY on explicit evidence: returned
+ *     order status `canceled` or an explicit `already canceled/cancelled`
+ *     message from Borzo.
+ *   - Every other non-success, ambiguous 2xx envelope, or non-`canceled` order
+ *     status throws so the caller never releases local state on a guess.
+ */
+export async function cancelBorzoOrder(providerOrderId: string): Promise<void> {
+  assertBorzoCredentials("cancel");
+  const borzoBase = assertBorzoBaseUrl("cancel");
+  const trimmedId = String(providerOrderId ?? "").trim();
+  if (!/^\d+$/.test(trimmedId)) {
+    const err: any = new Error("Borzo cancellation requires a numeric provider order id");
+    err.statusCode = 422;
+    err.code = "DISPATCH_PROVIDER_ORDER_ID_INVALID";
+    throw err;
+  }
+  const numericId = Number(trimmedId);
+  const res = await fetchProviderJson("borzo", `${borzoBase}/cancel-order`, {
+    method: "POST",
+    headers: borzoHeaders(),
+    body: JSON.stringify({ order_id: Number.isSafeInteger(numericId) ? numericId : trimmedId }),
+  });
+
+  const data: any = res.data;
+  const orderStatusRaw =
+    typeof data?.order?.status === "string"
+      ? data.order.status
+      : typeof data?.status === "string"
+        ? data.status
+        : "";
+  const orderStatus = orderStatusRaw.trim().toLowerCase();
+  const messageText = [
+    borzoBodyMessage(data),
+    typeof data?.error_description === "string" ? data.error_description : "",
+    typeof data?.status_description === "string" ? data.status_description : "",
+    typeof data?.message === "string" ? data.message : "",
+    res.text,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const alreadyCancelled =
+    orderStatus === "canceled" || /\balready\s+cancell?ed\b/i.test(messageText);
+
+  if (res.ok && data?.is_successful === true) {
+    if (orderStatus === "" || orderStatus === "canceled") return;
+    throw unconfirmedBorzoCancel(`response order status is "${orderStatusRaw}"`);
+  }
+  // An explicit `status: "canceled"` on the returned order or an explicit
+  // "already canceled/cancelled" error message proves the booking is stopped.
+  if (alreadyCancelled) return;
+
+  if (!res.ok || data?.is_successful === false) {
+    throw classifyBorzoError("borzo", res.status, data, { rawBody: res.text });
+  }
+  throw unconfirmedBorzoCancel(
+    res.textReadError ? "unreadable response body" : "missing is_successful confirmation"
+  );
+}
+
 export const borzoAdapter: ProviderAdapter = {
   provider: "borzo",
 

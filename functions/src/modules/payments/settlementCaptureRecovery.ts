@@ -506,16 +506,71 @@ export async function listCaptureIssues(): Promise<{
   return { issues: [...byId.values()], truncated, truncatedCount: byId.size };
 }
 
-export async function runCaptureRecoverySweep(now = Date.now()): Promise<void> {
+export interface CaptureRecoverySweepSummary {
+  /** True when the sweep stopped early on its wall-clock budget or the hard page cap. */
+  budgetExhausted: boolean;
+  /** Known items left unprocessed in the current lane/page when stopping early. */
+  deferred: number;
+  /** Cursor pages read from the unresolved-orders lane. */
+  pagesScanned: number;
+  /** Retry / correction jobs attempted before stopping. */
+  retriesAttempted: number;
+}
+
+export async function runCaptureRecoverySweep(now = Date.now()): Promise<CaptureRecoverySweepSummary> {
+  const startedAt = Date.now();
+  const BUDGET_MS = 240_000;
+  const PAGE_SIZE = 50;
+  const MAX_PAGES = 5;
+  const overBudget = () => Date.now() - startedAt > BUDGET_MS;
+
+  let budgetExhausted = false;
+  let deferred = 0;
+  let pagesScanned = 0;
+  let retriesAttempted = 0;
+
   const retries = await db.collection(CAPTURE_ISSUES).where("regenerationPending", "==", true).limit(50).get();
-  for (const issue of retries.docs) await retryCaptureRegeneration(issue.id).catch(err => console.warn("[Capture Recovery] retry failed", issue.id, err));
+  for (let i = 0; i < retries.docs.length; i += 1) {
+    if (overBudget()) {
+      budgetExhausted = true;
+      deferred += retries.docs.length - i;
+      break;
+    }
+    const issue = retries.docs[i];
+    retriesAttempted += 1;
+    await retryCaptureRegeneration(issue.id).catch(err => console.warn("[Capture Recovery] retry failed", issue.id, err));
+  }
+
   const corrections = await db.collection(SETTLEMENT_CORRECTIONS).where("regenerationPending", "==", true).limit(50).get();
-  for (const job of corrections.docs) await retryCaptureRegeneration(job.id).catch(err => console.warn("[Capture Recovery] correction retry failed", job.id, err));
-  const query = db.collection("orders").where("paymentChannel", "==", "razorpay").where("settlementCaptureUnresolved", "==", true).orderBy("createdAt").limit(50);
+  for (let i = 0; i < corrections.docs.length; i += 1) {
+    if (overBudget()) {
+      budgetExhausted = true;
+      deferred += corrections.docs.length - i;
+      break;
+    }
+    const job = corrections.docs[i];
+    retriesAttempted += 1;
+    await retryCaptureRegeneration(job.id).catch(err => console.warn("[Capture Recovery] correction retry failed", job.id, err));
+  }
+
+  const query = db.collection("orders").where("paymentChannel", "==", "razorpay").where("settlementCaptureUnresolved", "==", true).orderBy("createdAt").limit(PAGE_SIZE);
   let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
   do {
+    if (overBudget()) {
+      budgetExhausted = true;
+      break;
+    }
     const page = await (cursor ? query.startAfter(cursor) : query).get();
-    for (const doc of page.docs) {
+    pagesScanned += 1;
+    let stoppedMidPage = false;
+    for (let i = 0; i < page.docs.length; i += 1) {
+      if (overBudget()) {
+        budgetExhausted = true;
+        deferred += page.docs.length - i;
+        stoppedMidPage = true;
+        break;
+      }
+      const doc = page.docs[i];
       try {
         const order = doc.data();
         const created = createdAtMsOf(order);
@@ -539,6 +594,14 @@ export async function runCaptureRecoverySweep(now = Date.now()): Promise<void> {
         if (alert) await deliverCaptureRecoveryAlert(doc.id, `capture-recovery-issue-${doc.id}`);
       } catch (err) { console.warn("[Capture Recovery] issue check failed", doc.id, err); }
     }
-    cursor = page.docs.length === 50 ? page.docs[49] : undefined;
+    if (stoppedMidPage) break;
+    cursor = page.docs.length === PAGE_SIZE ? page.docs[PAGE_SIZE - 1] : undefined;
+    if (cursor && pagesScanned >= MAX_PAGES) {
+      budgetExhausted = true;
+      console.warn(`[Capture Recovery] sweep page cap reached (${MAX_PAGES} pages x ${PAGE_SIZE}); remaining issues resume next tick`);
+      break;
+    }
   } while (cursor);
+
+  return { budgetExhausted, deferred, pagesScanned, retriesAttempted };
 }

@@ -129,12 +129,36 @@ function extractBorzoStatusSignal(borzoOrder: any): {
   event: string | null;
   deliveryObj: any;
 } {
+  // Documented GET /orders shape (borzo-business-api.md lines 5363-5365,
+  // 5534-5542, example 5724-5798): each `points[]` entry carries its own
+  // `delivery` object/null — pickup point `delivery: null`, destination point
+  // `delivery: { status: ... }` (plus `courier` on active deliveries). Walk the
+  // points from last to first so the drop/delivery point's status wins, and keep
+  // legacy `delivery` / `deliveries` shapes only as fallbacks when no point
+  // carries a non-empty delivery status.
+  let pointDelivery: any;
+  if (Array.isArray(borzoOrder?.points)) {
+    for (let i = borzoOrder.points.length - 1; i >= 0; i--) {
+      const d = borzoOrder.points[i]?.delivery;
+      if (d && typeof d === "object" && typeof d.status === "string" && d.status.trim()) {
+        pointDelivery = d;
+        break;
+      }
+    }
+  }
+
   const deliveryObj =
-    borzoOrder?.delivery && typeof borzoOrder.delivery === "object"
+    pointDelivery ??
+    (borzoOrder?.delivery &&
+    typeof borzoOrder.delivery === "object" &&
+    typeof borzoOrder.delivery.status === "string" &&
+    borzoOrder.delivery.status.trim()
       ? borzoOrder.delivery
       : Array.isArray(borzoOrder?.deliveries) && borzoOrder.deliveries.length > 0
         ? borzoOrder.deliveries[borzoOrder.deliveries.length - 1]
-        : undefined;
+        : borzoOrder?.delivery && typeof borzoOrder.delivery === "object"
+          ? borzoOrder.delivery
+          : undefined);
 
   const orderRaw = typeof borzoOrder?.status === "string" ? borzoOrder.status.trim() : "";
   const deliveryRaw =
@@ -193,9 +217,12 @@ function pollEventTimestampMs(
   // Never fall back to booking/creation clocks for later lifecycle transitions
   // (e.g. parcel_picked_up / canceled), or an older booking timestamp would
   // permanently wedge the event behind lastProviderEventAtMs.
+  // Documented completion clock is `order.finish_datetime` (doc line 5339:
+  // `finish_datetime timestamp / null Order completion date and time.`);
+  // `finished_datetime` is kept only as a legacy fixture fallback.
   const fallbackRaw =
     event === "DELIVERED"
-      ? borzoOrder?.finished_datetime
+      ? borzoOrder?.finish_datetime ?? borzoOrder?.finished_datetime
       : event === "DRIVER_ALLOCATED"
         ? borzoOrder?.courier_assigned_datetime
         : null;

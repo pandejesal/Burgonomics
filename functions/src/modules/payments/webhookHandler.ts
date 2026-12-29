@@ -2841,6 +2841,29 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               : 0;
           const keepOtherPendingIdentity = otherPendingReservedPaise > 0;
 
+          // PROVEN PROCESSED money only. `refundLedger` and `refundedTotalPaise`
+          // (hence `nextTotal`) also carry NON-TERMINAL pending reservations:
+          // autoRefund's gateway-pending lane writes both while keeping the
+          // amount OUT of `settlementProcessedRefunds`. `refundLedger` entries
+          // are plain numbers with no status field, so the terminal-only
+          // processed map is what proves an entry's money actually moved. A
+          // legacy doc with NO processed map at all may fall back to the
+          // ledger/total only when no sibling reservation is still in flight.
+          const hasProcessedMap =
+            !!data?.settlementProcessedRefunds &&
+            typeof data.settlementProcessedRefunds === "object" &&
+            !Array.isArray(data.settlementProcessedRefunds);
+          const processedTotalPaise = hasProcessedMap
+            ? Object.keys(processedMap).reduce(
+                (sum, id) =>
+                  sum +
+                  Math.max(Number(processedMap[id]) || 0, Number(ledger[id]) || 0),
+                0
+              )
+            : keepOtherPendingIdentity
+              ? 0
+              : nextTotal;
+
           const priorObligationMap =
             data?.refundObligation &&
             typeof data.refundObligation === "object" &&
@@ -3028,10 +3051,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             isNewRefund,
             overCapturedPaise,
             refundWithoutCapture,
-            // A refund that reaches the KNOWN capture is the full unwind: the
-            // coupon lane must return a committed slot exactly then (and never
-            // on a partial refund or an unknown capture).
-            fullyRefunded: hasCapture && nextTotal >= capturedPaise,
+            // A refund proven PROCESSED at the KNOWN capture — with no other
+            // non-terminal refund reservation still in flight — is the full
+            // unwind: the coupon lane must return a committed slot exactly
+            // then (and never on a partial refund, an unknown capture, or a
+            // total merely propped up by a pending reservation that could
+            // still fail).
+            fullyRefunded:
+              hasCapture &&
+              processedTotalPaise >= capturedPaise &&
+              !keepOtherPendingIdentity,
             couponIntentId:
               typeof data?.couponIntentId === "string" && data.couponIntentId
                 ? data.couponIntentId

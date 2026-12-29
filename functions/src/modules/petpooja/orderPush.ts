@@ -291,15 +291,21 @@ export function normalizeCustomerPhone(raw: any): string {
   if (!trimmed) return "";
   const digits = trimmed.replace(/\D/g, "");
   if (!digits || DUMMY_PHONES.has(digits)) return "";
-  // 10-digit local number (what Petpooja documents).
-  if (digits.length === 10) return digits;
+  // 10-digit local number (what Petpooja documents). A leading 0 is an STD/
+  // trunk prefix on a landline, not an Indian mobile — reject it.
+  if (digits.length === 10) return digits.startsWith("0") ? "" : digits;
   // +91XXXXXXXXXX / 91XXXXXXXXXX → keep the explicit country form.
   if (trimmed.startsWith("+") && digits.length >= 10 && digits.length <= 15) {
     return `+${digits}`;
   }
   if (digits.length === 12 && digits.startsWith("91")) return `+${digits}`;
-  // 0XXXXXXXXXX (trunk prefix) → +XXXXXXXXXX.
-  if (digits.length === 11 && digits.startsWith("0")) return `+${digits.slice(1)}`;
+  // 0XXXXXXXXXX (trunk prefix) → +91 national form (same convention as
+  // core/dropContact). The old `+${digits.slice(1)}` turned 098… into +98…,
+  // which is Iran's country code, not India.
+  if (digits.length === 11 && digits.startsWith("0")) {
+    const national = digits.slice(1);
+    return national.startsWith("0") ? "" : `+91${national}`;
+  }
   return "";
 }
 

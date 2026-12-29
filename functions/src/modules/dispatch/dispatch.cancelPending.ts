@@ -5,23 +5,27 @@ import type { ProviderId } from "./types";
 /**
  * Durable record of a local release whose REMOTE cancellation is not proven.
  *
- * WHY. `dispatchCancel` is a LOCAL release for providers with no cancel API in
- * our adapter (Borzo: cancellation is a dashboard step or a provider webhook;
- * Porter: dashboard only). It also settles the order `rider_cancelled` +
- * `needsRebook: true` and retires the binding into `dispatchReleasedBindings` so
- * a late callback parks instead of mutating the order. That left the order
+ * WHY. `dispatchCancel` cancels remotely first for Shadowfax and for live
+ * numeric-id Borzo API bookings (`cancelBorzoOrder`); for those the local
+ * release settles AFTER provider confirmation and writes a `confirmed` record
+ * with `providerCanCancel: true`. For bookings without a confirmed remote
+ * cancel — Porter (dashboard only), non-live/non-numeric/manual-paste/in-house
+ * Borzo IDs, or legacy local releases — it also settles the order `rider_cancelled`
+ * + `needsRebook: true` and retires the binding into `dispatchReleasedBindings`
+ * so a late callback parks instead of mutating the order. That left the order
  * looking "ready to rebook" while the courier may still have a rider on the
  * road: pressing Rebook booked a second rider for one delivery.
  *
  * The record below is the missing ownership link. While it is un-confirmed,
  * every replacement dispatch is refused. It is cleared ONLY by evidence:
  *   - a provider cancellation callback for that exact booking,
- *   - a successful provider cancel call (Shadowfax), or
+ *   - a successful provider cancel call (Shadowfax, or Borzo in `dispatchCancel`), or
  *   - an explicit staff confirmation that the dashboard cancel was done.
  *
  * States:
  *   pending         — a provider cancel call is owed/being retried (Shadowfax).
- *   manual_required — no cancel API; staff must cancel in the dashboard.
+ *   manual_required — remote cancel not run/applicable for this booking; staff
+ *                     must cancel in the dashboard (`providerCanCancel: false`).
  *   dead_lettered   — retries exhausted; still blocking, now escalated.
  *   confirmed       — the remote cancellation is proven; replacement allowed.
  *
@@ -43,7 +47,11 @@ export interface PendingDispatchCancel {
   providerOrderId: string | null;
   reason: PendingCancelReason;
   state: PendingCancelState;
-  /** True when this adapter can perform the cancellation itself. */
+  /**
+   * True when remote cancellation is handled by the provider-cancel path
+   * (Shadowfax) or — overridden by `dispatchCancel` — a remote cancel has been
+   * confirmed (Shadowfax or Borzo). Manual-required releases write `false`.
+   */
   providerCanCancel: boolean;
   requestedAt: any;
   requestedBy: string;
@@ -74,9 +82,15 @@ export function providerDashboardLabel(provider: ProviderId | null): string {
 }
 
 /**
- * Shadowfax is the only provider our adapter can cancel remotely (documented
- * `PUT /api/v2/orders/{id}/cancel/`). Borzo and Porter expose no cancel API we
- * have evidence for, so their release is a dashboard step by a human.
+ * True when the generic durable pending-cancel worker (`buildPendingCancelWrite`
+ * defaults and `recordAndAttemptProviderCancel`) can cancel remotely itself.
+ * That worker's remote call is Shadowfax's `PUT /api/v2/orders/{id}/cancel/`
+ * only — do NOT return `true` for Borzo here, or a Borzo record would fall into
+ * the Shadowfax cancel branch and a manual Borzo release would be mislabeled
+ * `providerCanCancel: true`. Borzo remote cancel (`POST /api/business/1.8/cancel-order`)
+ * runs synchronously inside `dispatchCancel`, which overrides `state: "confirmed"`
+ * and `providerCanCancel: true` on success; Borzo's manual-required fallback
+ * keeps `providerCanCancel: false` from `buildPendingCancelWrite`.
  */
 export function providerCanCancelRemotely(provider: ProviderId | null): boolean {
   return provider === "shadowfax";
@@ -178,7 +192,7 @@ export function dispatchCancelUnconfirmedError(record: PendingDispatchCancel): a
   } else {
     message =
       `Booking ${record.providerOrderId || "?"} was released locally but was never ` +
-      `confirmed cancelled with ${label.replace(" dashboard", "")} — no public cancel API. ` +
+      `confirmed cancelled with ${label.replace(" dashboard", "")} — remote cancellation unconfirmed. ` +
       `Cancel it in the ${label} and confirm it (POST /dispatch/cancel/confirm). ` +
       `Booking another rider now would put two riders on this order.`;
   }

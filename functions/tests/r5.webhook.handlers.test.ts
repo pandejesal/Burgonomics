@@ -243,11 +243,15 @@ describe("r5 real-webhook settlement proofs", () => {
     expect(savedDocs["orders/order_r5_refund"].settlementProcessedRefunds).toEqual({ rf_r5: 500 });
   });
 
-  it("refund.failed clears a processed entry through the real handler", async () => {
+  it("refund.failed never strips a proven processed entry from the processed map", async () => {
+    // Updated for Finding 2: this test previously pinned the buggy behaviour
+    // where a contradictory refund.failed deleted settlementProcessedRefunds
+    // and reduced the refunded total even though the refund had PROCESSED.
     savedDocs["orders/order_r5_failed"] = {
       id: "order_r5_failed", branchId: "branch_surat_01",
       payment: { razorpayPaymentId: "pay_r5_failed", status: "completed" },
       settlementProcessedRefunds: { rf_r5_fail: 500 }, refundLedger: { rf_r5_fail: 500 },
+      refundedTotalPaise: 500,
     };
     const payload = {
       id: "evt_r5_fail", event: "refund.failed",
@@ -259,7 +263,9 @@ describe("r5 real-webhook settlement proofs", () => {
     const r = mockReqRes(payload);
     await handleRazorpayWebhook(r.req, r.res);
     expect(r.out().statusCode).toBe(200);
-    expect(savedDocs["orders/order_r5_failed"].settlementProcessedRefunds).toEqual({});
+    expect(savedDocs["orders/order_r5_failed"].settlementProcessedRefunds).toEqual({ rf_r5_fail: 500 });
+    expect(savedDocs["orders/order_r5_failed"].refundLedger).toEqual({ rf_r5_fail: 500 });
+    expect(savedDocs["orders/order_r5_failed"].refundedTotalPaise).toBe(500);
   });
 
   it("refund.processed with non-INR currency parks with refund_processed_non_inr (M3)", async () => {

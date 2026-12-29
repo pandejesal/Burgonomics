@@ -879,6 +879,13 @@ async function clearPendingShadowfaxReadySignal(
 }
 
 /**
+ * Per-order lease TTL before the provider POST. Comfortably above the provider
+ * HTTP timeout, short enough that a crashed worker's lease self-heals before
+ * (or shortly after) the next 5-minute retry tick.
+ */
+export const SHADOWFAX_RETRY_LEASE_MS = 4 * 60 * 1000;
+
+/**
  * PUT the dispatch-ready signal for one order and record the outcome.
  *
  * NEVER THROWS to its caller: it runs after the KDS bump has committed, and a
@@ -939,6 +946,60 @@ export async function signalShadowfaxDispatchReady(
     !Number.isNaN(Date.parse(previous.timestamp))
       ? previous.timestamp
       : new Date().toISOString();
+
+  // Per-order transactional lease BEFORE the provider POST: both the inline
+  // KDS ready bump (orderStatus.ts) and `retryPendingShadowfaxReadySignals` can
+  // race for the same order. Re-read fresh state and bail out without POSTing
+  // if the booking/marker was already signalled, closed, replaced, or is
+  // already being signalled under an unexpired lease.
+  const orderRef = db.collection("orders").doc(orderId);
+  const nowMs = Date.now();
+  const leaseUntilMs = nowMs + SHADOWFAX_RETRY_LEASE_MS;
+  let leaseSkipReason: string | null = null;
+  const applyReadyLeaseClaim = async (tx: any) => {
+    const snap = await tx.get(orderRef);
+    const fresh = snap?.exists === false ? undefined : snap?.data?.();
+    if (!fresh || !isShadowfaxBookingLive(fresh)) {
+      leaseSkipReason = "not_a_live_shadowfax_booking";
+      return;
+    }
+    const freshBookingId = String(fresh.dispatchOrderId ?? fresh.shadowfaxOrderId ?? "");
+    if (freshBookingId !== bookingId) {
+      leaseSkipReason = "booking_changed";
+      return;
+    }
+    const current = fresh.shadowfaxDispatchReady;
+    if (
+      current &&
+      current.pending === false &&
+      current.clientOrderId === clientOrderId &&
+      current.sentAtBookingId === bookingId
+    ) {
+      leaseSkipReason = "already_signalled";
+      return;
+    }
+    const activeLeaseUntil = Number(fresh.shadowfaxReadyRetryLeaseUntilMs) || 0;
+    if (activeLeaseUntil > nowMs) {
+      leaseSkipReason = "retry_lease_held";
+      return;
+    }
+    await tx.set(
+      orderRef,
+      { shadowfaxReadyRetryLeaseUntilMs: leaseUntilMs },
+      { merge: true }
+    );
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await (db as any).runTransaction(applyReadyLeaseClaim);
+  } else {
+    await applyReadyLeaseClaim({
+      get: (ref: any) => ref.get(),
+      set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+    });
+  }
+  if (leaseSkipReason) {
+    return { sent: false, reason: leaseSkipReason };
+  }
 
   try {
     await markShadowfaxDispatchReady(clientOrderId, timestamp);
@@ -1048,6 +1109,36 @@ export async function signalShadowfaxDispatchReady(
       );
     }
     return { sent: false, reason: "provider_error", retryable };
+  } finally {
+    // Clear the lease on BOTH success and failure in a follow-up transaction,
+    // fenced on the exact lease value this attempt wrote so a newer attempt's
+    // lease is never cleared. Best-effort: an unreachable Firestore leaves the
+    // 4-minute TTL to expire naturally.
+    try {
+      const releaseReadyLease = async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh = snap?.exists === false ? undefined : snap?.data?.();
+        if (!fresh || fresh.shadowfaxReadyRetryLeaseUntilMs !== leaseUntilMs) return;
+        await tx.set(
+          orderRef,
+          { shadowfaxReadyRetryLeaseUntilMs: null },
+          { merge: true }
+        );
+      };
+      if (db && typeof (db as any).runTransaction === "function") {
+        await (db as any).runTransaction(releaseReadyLease);
+      } else {
+        await releaseReadyLease({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        });
+      }
+    } catch (releaseErr: any) {
+      console.warn(
+        `[Shadowfax Ready] could not clear retry lease for order ${orderId}:`,
+        releaseErr?.message || releaseErr
+      );
+    }
   }
 }
 
@@ -1634,10 +1725,14 @@ async function attemptPendingProviderCancel(
   const orderRef = db.collection("orders").doc(orderId);
   const now = FieldValue.serverTimestamp();
 
-  // Fresh-read fence BEFORE the wire call: `base` may be a stale scan
-  // snapshot. A record confirmed (staff/provider), dead-lettered, replaced by
-  // a different booking, or removed since that snapshot must not be acted on
-  // — and its map must never be rewritten from the stale copy afterwards.
+  // Fresh-read transactional claim BEFORE the wire call: `base` may be a stale
+  // scan snapshot. A record confirmed (staff/provider), dead-lettered, replaced
+  // by a different booking, or removed since that snapshot must not be acted on
+  // — and its map must never be rewritten from the stale copy afterwards. An
+  // unexpired per-order lease also bails without POSTing so overlapping retry
+  // ticks (or inline cancel + retry tick) never POST the same cancel twice.
+  const nowMs = Date.now();
+  const leaseUntilMs = nowMs + SHADOWFAX_RETRY_LEASE_MS;
   let preCallOutcome: PendingCancelAttemptResult | null = null;
   await runCancelTransaction(async (tx: any) => {
     const snap = await tx.get(orderRef);
@@ -1657,13 +1752,30 @@ async function attemptPendingProviderCancel(
         attempts: cancelRecordAttempts(existing),
         lastError: null,
       };
-    } else if (existing.state === "dead_lettered") {
+      return;
+    }
+    if (existing.state === "dead_lettered") {
       preCallOutcome = {
         state: "dead_lettered",
         attempts: cancelRecordAttempts(existing),
         lastError: typeof existing.lastError === "string" ? existing.lastError : null,
       };
+      return;
     }
+    const activeLeaseUntil = Number(fresh?.shadowfaxCancelRetryLeaseUntilMs) || 0;
+    if (activeLeaseUntil > nowMs) {
+      preCallOutcome = {
+        state: "not_attempted",
+        attempts: cancelRecordAttempts(existing),
+        lastError: null,
+      };
+      return;
+    }
+    await tx.set(
+      orderRef,
+      { shadowfaxCancelRetryLeaseUntilMs: leaseUntilMs },
+      { merge: true }
+    );
   });
   if (preCallOutcome) return preCallOutcome;
 
@@ -1809,6 +1921,26 @@ async function attemptPendingProviderCancel(
       }
     }
     return outcome;
+  } finally {
+    // Release the cancel lease after either outcome in its own transaction
+    // (fenced on this attempt's lease value); never let a release fault throw.
+    try {
+      await runCancelTransaction(async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh = snap?.exists ? snap.data() : undefined;
+        if (!fresh || fresh.shadowfaxCancelRetryLeaseUntilMs !== leaseUntilMs) return;
+        await tx.set(
+          orderRef,
+          { shadowfaxCancelRetryLeaseUntilMs: null },
+          { merge: true }
+        );
+      });
+    } catch (releaseErr: any) {
+      console.warn(
+        `[Shadowfax Cancel] could not clear retry lease for order ${orderId}:`,
+        releaseErr?.message || releaseErr
+      );
+    }
   }
 }
 

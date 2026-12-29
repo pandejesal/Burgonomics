@@ -824,7 +824,10 @@ export function computeSnapshotPricing(
       orderType: input.orderType,
       branchId: input.branchId,
     });
-    packagingFee = decision.fee;
+    // Round once to 2 decimals before paise conversion: fallback branch fees
+    // (e.g. 10.006) must not be stored unrounded on receipts while paise uses
+    // 1001 — packagingFee, packagingFeePaise and GST must share one number.
+    packagingFee = round2(decision.fee);
     packagingUsedFallback = decision.usedFallback;
   }
 

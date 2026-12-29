@@ -621,6 +621,10 @@ async function syncPetpoojaMenuInternal(
   if (!(incomingMenu && Array.isArray(incomingMenu.items))) {
     assertPetpoojaEnabled(`menu pull for branch ${branchId}`);
   }
+  // Wall-clock start of this handler run: bounds the per-SKU write phase to a
+  // 40s budget inside the 60s Cloud Function timeout (see flushPendingWrites).
+  const menuSyncStartedAtMs = Date.now();
+  const MENU_SYNC_WRITE_BUDGET_MS = 40_000;
   // Resolve the Petpooja restID for this branch (ops links outlets via
   // branches/{id}.petpoojaStoreId — Runbook §5). Loop 6: FAIL CLOSED on
   // unlinked branches or failed lookups — the old fallback sent our internal
@@ -1253,6 +1257,26 @@ async function syncPetpoojaMenuInternal(
     const chunk = pendingWrites.splice(0, pendingWrites.length);
     const chunkBatch = db.batch();
     for (const pending of chunk) {
+      // Bounded deadline: stop STARTING new per-SKU writes once the 40s budget
+      // from handler start is spent. Throw a retryable push error (`vendorRefusal`
+      // -> menuSyncFailureStatus 503) so the route answers a normal HTTP 503 —
+      // which RELEASES the replay-guard claim on `finish` — instead of dying at
+      // the 60s function timeout with the claim held for 30 min. The catch below
+      // skips the delist pass on a partial catalogue; an idempotent redelivery
+      // resumes and completes. Never commit `chunkBatch` after stopping.
+      if (Date.now() - menuSyncStartedAtMs >= MENU_SYNC_WRITE_BUDGET_MS) {
+        const deadlineErr: Error & {
+          vendorRefusal?: boolean;
+          code?: string;
+          statusCode?: number;
+        } = new Error(
+          `Petpooja menu sync write budget (${MENU_SYNC_WRITE_BUDGET_MS}ms) exceeded for branch ${branchId} after ${committedItemWrites} committed item writes — stopped before timeout, retryable`
+        );
+        deadlineErr.vendorRefusal = true;
+        deadlineErr.code = "MENU_SYNC_WRITE_DEADLINE";
+        deadlineErr.statusCode = 503;
+        throw deadlineErr;
+      }
       const guarded =
         pending.hasSnapshot &&
         txMode !== "unusable" &&

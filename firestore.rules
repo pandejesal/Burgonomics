@@ -837,6 +837,9 @@ service cloud.firestore {
               // The delivery radius and all commercial terms are brand-only.
               'servicedRadiusKm',
               'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent',
+              // Delivery fee / free-delivery threshold read by checkoutFees.ts
+              // are commercial pricing too, never a branch operator's write.
+              'freeDeliveryThresholdPaise', 'pricing',
               // Birth timestamps are immutable for branch roles.
               'createdAt', 'createdAtMs'
             ])

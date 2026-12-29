@@ -2428,7 +2428,17 @@ export async function verifyPayment(
     throw unbound;
   }
 
-  const orderId = params.orderId || intentOrderId;
+  // F3: the customer client posts `orderId: internalOrderId ?? result.orderId`,
+  // so when its local internal id was dropped (superseded draft binding) it
+  // puts THIS gateway Razorpay order id in the `orderId` slot (or omits it).
+  // The signature check above verified HMAC over `razorpayOrderId`, and
+  // `loadPaymentIntent` proved a server-written intent binding exactly this
+  // `razorpayOrderId` to `intent.orderId`. Resolve the internal order from that
+  // verified server binding whenever no distinct internal order id was named;
+  // keep refusing ORDER_MISMATCH when a DIFFERENT internal order id is given.
+  const requestedOrderId = typeof params.orderId === "string" ? params.orderId.trim() : "";
+  const orderId =
+    !requestedOrderId || requestedOrderId === razorpayOrderId ? intentOrderId : requestedOrderId;
   if (!orderId || !isSafeDocId(orderId) || intentOrderId !== orderId) {
     // The payment intent is bound to a DIFFERENT internal order — never
     // confirm this one with that payment.
@@ -6073,11 +6083,43 @@ export async function autoRefund(
         { merge: true }
       );
     }
-    // Coins are restored only when the WHOLE captured amount is back with the
-    // customer. A partial refund leaves the order live, so its redeemed coins
-    // stay spent (PAY-03).
+    // Coins/coupon are restored only when the WHOLE captured amount is proven
+    // PROCESSED — never merely because a full-amount refund was requested
+    // (`isFullRequest`), never when `nextTotal` includes sibling PENDING
+    // reservations from `refundLedger`, and never when this refund itself was
+    // gateway-pending (the pending lane above already returned fullyRefunded:false).
+    // Mirrors webhookHandler's refund.processed `processedTotalPaise` rule.
+    const processedMap = orderCompleteData.settlementProcessedRefunds as Record<string, number>;
+    const processedTotalPaise = Object.values(processedMap).reduce(
+      (sum, value) => sum + Math.max(0, Number(value) || 0),
+      0,
+    );
+    const currentPendingId =
+      typeof fresh.refundPendingGatewayId === "string" ? fresh.refundPendingGatewayId.trim() : "";
+    const freshObligation =
+      fresh.refundObligation && typeof fresh.refundObligation === "object"
+        ? (fresh.refundObligation as Record<string, unknown>)
+        : {};
+    const obligationPendingId =
+      String(freshObligation.status || "").toUpperCase() === "IN_FLIGHT" &&
+      typeof freshObligation.gatewayRefundId === "string"
+        ? freshObligation.gatewayRefundId
+        : "";
+    // Any positive ledger entry with no processed-map record is still an
+    // unsettled reservation occupying the cap — it could yet fail. Read the
+    // whole ledger, not only the single `refundPendingGatewayId` slot.
+    const hasUnprocessedLedgerReservation = Object.entries(freshLedger).some(
+      ([id, value]) => id !== refundId && Number(value) > 0 && !(id in processedMap),
+    );
+    const siblingPending =
+      hasUnprocessedLedgerReservation ||
+      (!!currentPendingId && currentPendingId !== refundId && Number(freshLedger[currentPendingId]) > 0) ||
+      (!!obligationPendingId && obligationPendingId !== refundId);
     const fullyRefunded =
-      isFullRequest || (captureAuthority !== null && nextTotal >= captureAuthority);
+      captureAuthority !== null &&
+      captureAuthority > 0 &&
+      processedTotalPaise >= captureAuthority &&
+      !siblingPending;
     const couponIntentId =
       typeof fresh?.couponIntentId === "string" && fresh.couponIntentId
         ? fresh.couponIntentId

@@ -249,6 +249,13 @@ export interface AnonymisationCounts {
   completedScopes: ErasureScope[];
   /** Scans that failed, hit a deadline or hit a page cap — never silent. */
   incompleteScopes: ErasureScope[];
+  /** Live orders whose PII scrub was deferred until fulfilment closes. */
+  deferredLiveOrders: number;
+  /**
+   * True ONLY when live-order deferral is the SOLE reason this run is incomplete
+   * (no failed scopes/writes and no orders cursor/page-cap truncation).
+   */
+  liveOrderDeferral: boolean;
   skipped: number;
   failed: number;
   remaining: number;
@@ -269,6 +276,8 @@ const ZERO: Omit<AnonymisationCounts, "completedScopes" | "incompleteScopes"> = 
   evidenceFiles: 0,
   evidenceErased: false,
   evidenceFailure: null,
+  deferredLiveOrders: 0,
+  liveOrderDeferral: false,
   skipped: 0,
   failed: 0,
   remaining: 0,
@@ -1411,6 +1420,12 @@ export async function anonymiseDeletedUserPii(
     () => db.collection("orders").where("customerId", "==", uid),
     () => db.collection("orders").where("userId", "==", uid),
   ];
+  // `markScopeIncomplete` dedupes by scope name, so an orders page-cap/deadline/
+  // cursor error PLUS a live-order deferral both yield incompleteScopes: ['orders'].
+  // Record non-deferral orders-scan incompleteness (or an orders write failure on
+  // the final short page, which scanCollection marks complete) BEFORE the deferral
+  // block marks the scope incomplete for the deferral itself.
+  const failedBeforeOrdersScan = counts.failed;
   for (const build of orderQueries) {
     await scan("orders", build, async (doc) => {
       const data = typeof doc.data === "function" ? doc.data() : null;
@@ -1425,6 +1440,8 @@ export async function anonymiseDeletedUserPii(
       await applyFreshTransactional(doc, (fresh) => orderAnonymisationPatch(fresh, uid), "orders");
     });
   }
+  const ordersScanFailed =
+    counts.incompleteScopes.includes("orders") || counts.failed > failedBeforeOrdersScan;
   if (ordersDeferred > 0) {
     markScopeIncomplete(
       counts,
@@ -1583,6 +1600,17 @@ export async function anonymiseDeletedUserPii(
     });
   }
 
+  // Deferral-only signal for the reconciliation sweep: at least one live order
+  // was held back, `orders` is the ONLY incomplete scope, nothing failed, and
+  // neither orders query itself was cut short (cursor/page-cap/deadline/write).
+  counts.deferredLiveOrders = ordersDeferred;
+  counts.liveOrderDeferral =
+    ordersDeferred > 0 &&
+    !ordersScanFailed &&
+    counts.failed === 0 &&
+    counts.incompleteScopes.length === 1 &&
+    counts.incompleteScopes[0] === "orders";
+
   return counts;
 }
 
@@ -1665,6 +1693,9 @@ export async function anonymiseAndAuditDeletedUser(
                 identityChecked: FieldValue.delete(),
               }
             : {}),
+          // `...counts` also persists deferredLiveOrders and liveOrderDeferral
+          // alongside incompleteScopes/remaining, overwriting any stale value
+          // from an earlier deferred run on every subsequent ledger write.
           ...counts,
           // Cleared when every query exhausted (or a proven erasure); written
           // with the same final ledger write so the next run resumes exactly

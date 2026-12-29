@@ -202,6 +202,7 @@ function borzoOrdersResponse(orderPatch: Record<string, any> = {}) {
         order_id: 55001122,
         status: "active",
         status_datetime: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+        finish_datetime: null,
         courier: {
           name: "Rohan",
           surname: "Patel",
@@ -209,14 +210,32 @@ function borzoOrdersResponse(orderPatch: Record<string, any> = {}) {
           latitude: 23.0225,
           longitude: 72.5714,
         },
+        // Documented shape (borzo-business-api.md lines 5724-5798): pickup point
+        // carries `delivery: null`, the destination/drop point carries the
+        // `delivery` object (`status`, and `courier` when active).
         points: [
-          { point_id: 1 },
-          { point_id: 2, tracking_url: "https://borzo.in/track/BZ55001122" },
+          { point_id: 1, delivery: null },
+          {
+            point_id: 2,
+            tracking_url: "https://borzo.in/track/BZ55001122",
+            delivery: { status: "planned" },
+          },
         ],
         ...orderPatch,
       },
     ],
   };
+}
+
+function borzoPointsWithDeliveryStatus(deliveryStatus: string, extra: Record<string, any> = {}) {
+  return [
+    { point_id: 1, delivery: null },
+    {
+      point_id: 2,
+      tracking_url: "https://borzo.in/track/BZ55001122",
+      delivery: { status: deliveryStatus, ...extra },
+    },
+  ];
 }
 
 describe("Borzo status poll reconciliation (H9)", () => {
@@ -247,19 +266,19 @@ describe("Borzo status poll reconciliation (H9)", () => {
     });
   });
 
-  it("converges to in_transit on delivery parcel_picked_up", async () => {
+  it("converges to in_transit on documented points[].delivery.status parcel_picked_up", async () => {
     seedOrder("ord_brz_transit");
     fetchHandler = () =>
       okJson(
         borzoOrdersResponse({
           status: "active",
-          deliveries: [
-            {
-              delivery_id: 901,
-              status: "parcel_picked_up",
-              status_datetime: new Date(Date.now() - 18 * 60 * 1000).toISOString(),
+          points: borzoPointsWithDeliveryStatus("parcel_picked_up", {
+            courier: {
+              name: "Rohan",
+              surname: "Patel",
+              phone: "919825012345",
             },
-          ],
+          }),
         })
       );
 
@@ -272,6 +291,64 @@ describe("Borzo status poll reconciliation (H9)", () => {
       terminal: false,
     });
     expect(docOf("ord_brz_transit").borzoLastPulledStatus).toBe("parcel_picked_up");
+  });
+
+  it("observes a parcel_picked_up nested ONLY inside order.points[].delivery (previously missed)", async () => {
+    seedOrder("ord_brz_points_only_pickup", { deliveryStatus: "dispatched" });
+    fetchHandler = () =>
+      okJson({
+        is_successful: true,
+        orders: [
+          {
+            order_id: 55001122,
+            status: "active",
+            finish_datetime: null,
+            points: [
+              { point_id: 11, delivery: null },
+              {
+                point_id: 12,
+                tracking_url: "https://borzo.in/track/BZ55001122",
+                delivery: {
+                  status: "parcel_picked_up",
+                  courier: { name: "Meera", surname: "Shah", phone: "919900000001" },
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+    const res = await pollActiveBorzoOrdersWorker();
+
+    expect(res.polledCount).toBe(1);
+    expect(res.updatedCount).toBe(1);
+    expect(docOf("ord_brz_points_only_pickup").deliveryStatus).toBe("in_transit");
+    expect(docOf("ord_brz_points_only_pickup").status).toMatchObject({
+      code: "OUT_FOR_DELIVERY",
+      terminal: false,
+    });
+    expect(docOf("ord_brz_points_only_pickup").borzoLastPulledStatus).toBe("parcel_picked_up");
+    expect(parks()).toHaveLength(0);
+  });
+
+  it("uses documented finish_datetime as the DELIVERED completion clock", async () => {
+    const finishIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    seedOrder("ord_brz_finish_dt", { deliveryStatus: "in_transit" });
+    fetchHandler = () =>
+      okJson(
+        borzoOrdersResponse({
+          status: "completed",
+          status_datetime: undefined,
+          finish_datetime: finishIso,
+          points: borzoPointsWithDeliveryStatus("finished"),
+        })
+      );
+
+    const res = await pollActiveBorzoOrdersWorker();
+
+    expect(res.updatedCount).toBe(1);
+    expect(docOf("ord_brz_finish_dt").deliveryStatus).toBe("delivered");
+    expect(docOf("ord_brz_finish_dt").lastProviderEventAtMs).toBe(Date.parse(finishIso));
   });
 
   it("contains sparse canceled status as needs_review (no auto-rebook, preserves updatedAt, alerts branch)", async () => {
@@ -336,13 +413,9 @@ describe("Borzo status poll reconciliation (H9)", () => {
       okJson(
         borzoOrdersResponse({
           status: "active",
-          deliveries: [
-            {
-              delivery_id: 902,
-              status: "parcel_picked_up",
-              status_datetime: olderIso,
-            },
-          ],
+          points: borzoPointsWithDeliveryStatus("parcel_picked_up", {
+            status_datetime: olderIso,
+          }),
         })
       );
 
@@ -364,7 +437,7 @@ describe("Borzo status poll reconciliation (H9)", () => {
       okJson(
         borzoOrdersResponse({
           status: "active",
-          deliveries: [{ delivery_id: 903, status: "return_in_progress" }],
+          points: borzoPointsWithDeliveryStatus("return_in_progress"),
         })
       );
 
@@ -377,7 +450,15 @@ describe("Borzo status poll reconciliation (H9)", () => {
     for (const k of Object.keys(savedDocs)) delete savedDocs[k];
     seedOrder("ord_brz_unknown");
     fetchHandler = () =>
-      okJson(borzoOrdersResponse({ status: "vendor_mystery_hold" }));
+      okJson(
+        borzoOrdersResponse({
+          status: "vendor_mystery_hold",
+          points: [
+            { point_id: 1, delivery: null },
+            { point_id: 2, delivery: null },
+          ],
+        })
+      );
 
     const res2 = await pollActiveBorzoOrdersWorker();
     expect(res2.updatedCount).toBe(0);
@@ -532,7 +613,7 @@ describe("Borzo status poll reconciliation (H9)", () => {
           status_datetime: undefined,
           created_datetime: bookingIso,
           courier_assigned_datetime: bookingIso,
-          deliveries: [{ delivery_id: 909, status: "parcel_picked_up" }],
+          points: borzoPointsWithDeliveryStatus("parcel_picked_up"),
         })
       );
 

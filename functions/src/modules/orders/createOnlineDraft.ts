@@ -33,6 +33,7 @@ import {
   normalizeCoupon,
 } from "../coupons/couponAuthority";
 import { branchConfigFromDoc } from "./createCashOrder";
+import { isUnpaidCancelSafeToMarkFailed } from "./paymentGate";
 import { planShortCodeReservation } from "./shortCode";
 import { whatsappConsentFields } from "../notifications/whatsappConsent";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
@@ -328,7 +329,42 @@ async function rebindFreshDeliveryQuote(
   return { ...attempt.receipt, replayed: true } as OnlineDraftReceipt;
 }
 
-/** Fence delayed creates and terminalize only a positively never-payable draft. */
+const CLOSED_TERMINAL_DRAFT_CODES = new Set(["CANCELLED", "CANCELED", "EXPIRED"]);
+const UNPAID_PAYMENT_STATES = new Set(["pending", "failed"]);
+
+function draftStatusCode(order: any): string {
+  const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
+  return String(raw ?? "").trim().toUpperCase();
+}
+
+/**
+ * Server proof that closing/abandoning this draft cannot strand a capture, a
+ * held authorization, a live verification or a parked reconciliation. Uses
+ * the payment gate's own transactional predicates (`paymentGate.ts`): a bare
+ * Razorpay ORDER id (or a failed attempt's `lastFailedPaymentId`) is not
+ * capture proof, so a declined customer can close the draft and start fresh.
+ */
+function isDraftProvenUnpaidForClose(order: any): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (!UNPAID_PAYMENT_STATES.has(String(order.paymentStatus ?? "").trim().toLowerCase())) return false;
+  if (order.payment?.status !== undefined &&
+      !UNPAID_PAYMENT_STATES.has(String(order.payment?.status).trim().toLowerCase())) return false;
+  if (order["payment.status"] !== undefined &&
+      !UNPAID_PAYMENT_STATES.has(String(order["payment.status"]).trim().toLowerCase())) return false;
+  return isUnpaidCancelSafeToMarkFailed(order);
+}
+
+/**
+ * Fence delayed creates and terminalize only a positively never-payable draft.
+ *
+ * Closable without a new total:
+ *  - a fresh never-payable draft (`paymentStarted === false`, still `pending`);
+ *  - a draft whose payment the gateway reported `failed` (proven unpaid);
+ *  - an order already in terminal CANCELLED/EXPIRED state (e.g. after the 30-min
+ *    expiry sweep), which is fenced by attempt marker and never reused.
+ * A PLACED draft with `paymentStarted` and `paymentStatus: "pending"` (no
+ * gateway failure) stays fail-closed `DRAFT_PAYMENT_IN_PROGRESS`.
+ */
 export async function retireOnlineDraft(actorUid: string, raw: unknown) {
   if (!actorUid) throw new OnlineDraftError(401, "UNAUTHENTICATED", "Authentication required.");
   const parsed = retireOnlineDraftSchema.safeParse(raw);
@@ -345,32 +381,58 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
     }
     const order = (await tx.get(orderRef)).data();
     if (order) {
-      try {
-        assertServerOnlineDraft(order, orderId, actorUid);
-      } catch (error: unknown) {
-        // assertServerOnlineDraft throws a plain 409 ORDER_DRAFT_INVALID;
-        // without this mapping the route mapper would fall through to 503.
-        if ((error as { code?: unknown })?.code === "ORDER_DRAFT_INVALID") {
-          throw new OnlineDraftError(409, "ORDER_DRAFT_INVALID", (error as Error).message);
-        }
-        throw error;
+      // Draft identity + ownership + attempt match only. `assertServerOnlineDraft`
+      // additionally requires status PLACED and pending payment, which by design
+      // rejects the closed/failed drafts this path exists to retire.
+      const proof = order?.onlineDraft;
+      if (
+        !proof || proof.version !== 1 || proof.source !== "server_online_draft" ||
+        proof.orderId !== orderId || proof.customerId !== actorUid ||
+        !isOrderOwnedByCanonicalUid(order, actorUid)
+      ) {
+        throw new OnlineDraftError(409, "ORDER_DRAFT_INVALID", "This order was not created by the server checkout draft path.");
       }
       if (order.onlineDraft.attemptId !== attemptId) {
         throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This draft belongs to a different attempt.");
       }
-      if (order.onlineDraft.paymentStarted !== false || order.paymentStatus !== "pending" ||
-          order.payment?.status !== "pending" || order.couponIntentId || order.razorpayOrderId || order.payment?.razorpayOrderId) {
-        throw new OnlineDraftError(409, "DRAFT_PAYMENT_IN_PROGRESS", "Finish the previous online payment before starting another checkout.");
+
+      const statusCode = draftStatusCode(order);
+      const alreadyClosedUnpaid = CLOSED_TERMINAL_DRAFT_CODES.has(statusCode) &&
+        (order.status?.terminal !== false) &&
+        isDraftProvenUnpaidForClose(order);
+      if (alreadyClosedUnpaid) {
+        // Already terminal (e.g. cancelled by the 30-min unpaid expiry sweep):
+        // never rewrite its terminal status/cancellationReason, never reuse it.
+        // Releasing our quote claim and fencing the attempt is all that remains.
+        await releaseBoundDeliveryQuote(orderId, order.deliveryQuoteId, tx as any);
+      } else if (statusCode === "PLACED" && order.status?.terminal !== true) {
+        const failedUnpaid = order.paymentStatus === "failed" && isDraftProvenUnpaidForClose(order);
+        const unstartedPending =
+          order.onlineDraft.paymentStarted === false && order.paymentStatus === "pending" &&
+          order.payment?.status === "pending" && !order.couponIntentId &&
+          !order.razorpayOrderId && !order.payment?.razorpayOrderId &&
+          isDraftProvenUnpaidForClose(order);
+        if (!failedUnpaid && !unstartedPending) {
+          throw new OnlineDraftError(409, "DRAFT_PAYMENT_IN_PROGRESS", "Finish the previous online payment before starting another checkout.");
+        }
+        // Same release path the expiry sweep reaches through its cancel
+        // side-effects: only THIS order's claim is handed back. Cancelling the
+        // internal order also fences `createPaymentOrder` (ORDER_TERMINAL); a
+        // late capture on a CANCELLED order follows the existing late-capture
+        // refund/park lane, and the coupon obligation worker settles the slot.
+        await releaseBoundDeliveryQuote(orderId, order.deliveryQuoteId, tx as any);
+        tx.update(orderRef, {
+          status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+          cancellationReason: "checkout_draft_replaced",
+          completedAt: stamp,
+          updatedAt: stamp,
+        });
+      } else {
+        // Paid, in-progress kitchen lifecycle, refunded or otherwise non-open:
+        // never retire silently. Report invalid so a client with server proof
+        // the payment is already settled/uncaptured can drop its stale local record.
+        throw new OnlineDraftError(409, "ORDER_DRAFT_INVALID", "This order is no longer an open checkout draft.");
       }
-      // Same release path the expiry sweep reaches through its cancel
-      // side-effects: only THIS order's claim is handed back.
-      await releaseBoundDeliveryQuote(orderId, order.deliveryQuoteId, tx as any);
-      tx.update(orderRef, {
-        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
-        cancellationReason: "checkout_draft_replaced",
-        completedAt: stamp,
-        updatedAt: stamp,
-      });
     } else if (attempt?.receipt) {
       // A missing read does not disprove the previously recorded order.
       throw new OnlineDraftError(503, "DRAFT_UNAVAILABLE", "The original checkout draft is unavailable.");

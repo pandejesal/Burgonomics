@@ -223,7 +223,16 @@ export async function releaseFailedRefund(
     const txReservedPaise = Number(txLedger[refundId]) || 0;
     // PER-ID PROOF OF SETTLEMENT. A ledger entry is NOT proof (a pending refund
     // reserves its amount there), and a global status word is not either.
+    // `settlementProcessedRefunds[refundId]` IS terminal-only per-id proof
+    // (only `processed` refunds enter it; pending reservations are explicitly
+    // excluded), whereas scalar markers (`obligation.settledRefundId`,
+    // `data.refundId`) are overwritten when a LATER refund R2 lands, and
+    // `refundKeyedReceipts` is written for pending reservations too. Without
+    // the processed-map check, a contradictory late `refund.failed` for R1
+    // after R2 overwrote those scalars reached the release below, deleted
+    // `settlementProcessedRefunds[R1]` and subtracted R1 from the total.
     const settledThisRefund =
+      Number(data?.settlementProcessedRefunds?.[refundId]) > 0 ||
       obligation?.settledRefundId === refundId ||
       obligation?.settledAfterDecision?.gatewayRefundId === refundId ||
       (String(requestData?.status || "") === "completed" &&

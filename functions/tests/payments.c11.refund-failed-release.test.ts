@@ -611,18 +611,20 @@ describe("refund failure vs the settlement correction (round-b hot spot)", () =>
     expect(orderOf("ord_c11_still_pending").settlementProcessedRefunds ?? {}).toEqual({});
   });
 
-  it("a failure that reverses a recorded processed refund re-requests the month correction", async () => {
+  it("a contradictory failure for a recorded processed refund NEVER reverses settled money or queues a correction", async () => {
     const { paymentId } = seedPendingRefund(
       "ord_c11_reverse",
       "refundreq_c11_reverse",
       "rfnd_c11_reverse"
     );
-    // Money was recorded as returned — so any statement generated after that
-    // point deducted it — but NO operator record proves it: `refundKeyedReceipts`
-    // is empty (the gateway callback beat our POST response, so the request and
-    // row were never bound to this gateway id). That is the state in which the
-    // release path legitimately removes the entry, and the month must then be
-    // regenerated from the corrected truth.
+    // Money was recorded as returned (`settlementProcessedRefunds` is
+    // terminal-only per-id proof — only proven `processed` refunds enter it).
+    // Updated for Finding 2: this case previously pinned the buggy arithmetic
+    // where `refund.failed` removed that per-id processed entry and reversed
+    // the statement deduction whenever no operator record proved it (e.g.
+    // callback beat POST, or `refundKeyedReceipts` was later cleared). Proven
+    // money must never be stripped by a contradictory `failed`: the release
+    // refuses as `already_settled`, leaving map, ledger and total intact.
     Object.assign(orderOf("ord_c11_reverse"), {
       paymentChannel: "razorpay",
       settlementEffectiveAtMs: CLOSED_MS,
@@ -637,23 +639,27 @@ describe("refund failure vs the settlement correction (round-b hot spot)", () =>
     );
 
     expect(out.statusCode).toBe(200);
+    expect(out.body?.outcome).toBe("already_settled");
     expect(control.readAfterWriteViolations).toBe(0);
-    expect(orderOf("ord_c11_reverse").settlementProcessedRefunds ?? {}).toEqual({});
-    // The reversal is a REGENERATION REQUEST, not an amount: the statement math
-    // derives the refund from `settlementProcessedRefunds`, so re-queueing with
-    // the entry removed is what makes the closed month drop a refund that never
-    // happened. Idempotent by construction — the queue is keyed per job.
-    const jobs = correctionJobs().filter(
-      (path) => docs.get(path)?.monthKey === CLOSED_MONTH
-    );
-    expect(jobs).toHaveLength(1);
-    expect(docs.get(jobs[0])).toMatchObject({
-      orderId: "ord_c11_reverse",
-      kind: "refund",
-      regenerationPending: true,
+    expect(orderOf("ord_c11_reverse").settlementProcessedRefunds).toEqual({
+      rfnd_c11_reverse: REFUND_PAISE,
     });
-    const jobId = jobs[0].slice("settlement_corrections/".length);
-    expect(Object.keys(closedMonthMarker().pending)).toEqual([jobId]);
+    expect(orderOf("ord_c11_reverse").refundLedger).toEqual({
+      rfnd_c11_reverse: REFUND_PAISE,
+    });
+    expect(orderOf("ord_c11_reverse").refundedTotalPaise).toBe(REFUND_PAISE);
+    // No money moved backwards, so no closed-month reversal is requested —
+    // and ops still gets a HIGH alert about the contradiction.
+    expect(correctionJobs()).toHaveLength(0);
+    expect(closedMonthMarker()).toBeUndefined();
+    expect(
+      control.snapshots.some(
+        (s) =>
+          s.severity === "high" &&
+          String(s.message).includes("rfnd_c11_reverse") &&
+          String(s.message).includes("already recorded as settled")
+      )
+    ).toBe(true);
   });
 
   it("a refund processed after close queues exactly one correction, and a replay queues none", async () => {
