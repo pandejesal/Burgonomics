@@ -639,14 +639,29 @@ export function deriveIdempotentDocId(
  * B5-S1 honesty + abuse rules:
  * - customerId is server-bound to caller.uid when a verified caller is
  *   present (kills victim-id stamping); subject/description are length-capped.
- * - Explicit priority is HONORED (an "urgent" is never downgraded to "high");
- *   the category default applies only when priority is unspecified.
+ * - Priority: ONLY a staff creator's explicit priority is honored (an "urgent"
+ *   from staff is never downgraded to "high"; staff category default applies
+ *   only when staff left priority unspecified). Non-staff (customer) creators
+ *   are ALWAYS pinned to "medium": a customer self-asserting "urgent" must not
+ *   trigger the born-urgent branch topic page (`branch_<branchId>_tickets`).
  * - Per-customer spam guards (burst + open-cap) run before the write.
  */
 export async function createTicket(input: CreateTicketInput & { caller?: TicketCaller }) {
   const customerId = input.caller?.uid || input.customerId;
   if (!customerId) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket create: missing customerId", 400);
+  }
+  const creatorRole = typeof input.caller?.role === "string" ? input.caller.role : undefined;
+  const isStaffCreator = !!creatorRole && STAFF_ROLES.has(creatorRole);
+  // Resolved BEFORE the idempotency comparison and the stored write so a retry
+  // of a customer request with `priority: "urgent"` compares against the SAME
+  // coerced "medium" that was stored on the first attempt (no false 409).
+  let priority: TicketPriority = "medium";
+  if (isStaffCreator) {
+    priority = input.priority || "medium";
+    if (!input.priority && (input.category === "payment_issue" || input.category === "wrong_item")) {
+      priority = "high";
+    }
   }
 
   const subject = String(input.subject || "").trim();
@@ -697,16 +712,11 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
       // key is minted per draft and the old comparison ignored description,
       // priority and attachments, so editing them and retrying returned the
       // original ticket and the edit silently vanished.
-      const requestedPriority =
-        input.priority ||
-        (input.category === "payment_issue" || input.category === "wrong_item"
-          ? "high"
-          : "medium");
       const samePayload =
         String(stored.subject ?? "") === subject &&
         String(stored.description ?? "") === String(input.description ?? "") &&
         String(stored.category ?? "") === String(input.category) &&
-        String(stored.priority ?? "") === String(requestedPriority) &&
+        String(stored.priority ?? "") === String(priority) &&
         String(stored.branchId ?? "") === String(input.branchId) &&
         (stored.orderId ?? null) === requestedOrderId;
       if (!samePayload) {
@@ -726,8 +736,7 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   // roles (brand_owner/developer/support) and for callers with no staff role.
   // Kept AFTER input/evidence validation so malformed requests keep their 400,
   // and BEFORE the write/order binding so a refusal leaves no ticket behind.
-  const creatorRole = typeof input.caller?.role === "string" ? input.caller.role : undefined;
-  if (creatorRole && STAFF_ROLES.has(creatorRole)) {
+  if (isStaffCreator) {
     assertTicketBranchAccess(input.caller, input.branchId, "create tickets");
   }
 
@@ -742,6 +751,26 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
       customerId,
       caller: input.caller,
     });
+  } else if (input.caller?.uid && !isStaffCreator) {
+    // CUSTOMER TICKET WITHOUT AN ORDER: there is no order binding to prove the
+    // branch, yet branch staff still get paged on `branch_<branchId>_tickets`.
+    // `branchId` must name a real, active `branches/{branchId}` document — an
+    // arbitrary or inactive branch id is refused (404, no ticket written)
+    // rather than silently routed. HTTP /tickets/create always passes
+    // caller=req.user (with uid); caller-less internal module calls keep their
+    // legacy behavior. Branch refusals share one code/status (no oracle).
+    assertTicketDocumentId(input.branchId, "branchId");
+    const branchSnap = await db.collection("branches").doc(input.branchId).get();
+    const branchData = branchSnap?.exists
+      ? ((branchSnap.data() || {}) as Record<string, any>)
+      : null;
+    if (!branchData || branchData.active === false || branchData.isActive === false) {
+      throw serviceError(
+        "TICKET_BRANCH_INVALID",
+        "Ticket create: branch does not exist or is inactive",
+        404
+      );
+    }
   }
 
   await assertTicketSpamGuards(customerId);
@@ -749,14 +778,8 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   const ticketNumber = generateTicketNumber();
   const now = new Date().toISOString();
 
-  // Honest priority: explicit caller choice wins. The old code forced
-  // payment_issue/wrong_item to "high" AFTER applying input.priority, so an
-  // explicit "urgent" was silently DOWNGRADED and born-urgent tickets never
-  // paged anyone.
-  let priority: TicketPriority = input.priority || "medium";
-  if (!input.priority && (input.category === "payment_issue" || input.category === "wrong_item")) {
-    priority = "high";
-  }
+  // `priority` was already resolved above (staff explicit choice/category
+  // default; customers pinned to "medium") and reused in idempotent replay.
 
   const initialTimeline: TicketTimelineEvent[] = [
     {

@@ -281,6 +281,9 @@ function seed() {
   h.docs.set("orders/ord_other", { customerId: "cust_2", branchId: "branch_b" });
   h.docs.set("orders/ord_b", { customerId: "cust_9", branchId: "branch_b" });
   h.docs.set("orders/ord_a", { customerId: "cust_9", branchId: "branch_a" });
+  // Existing active branches for customer non-order tickets (branch doc check).
+  h.docs.set("branches/branch_a", { active: true });
+  h.docs.set("branches/branch_b", { active: true });
 
   const ticket = (id: string, customerId: string, branchId: string) =>
     h.docs.set(`support_tickets/${id}`, {

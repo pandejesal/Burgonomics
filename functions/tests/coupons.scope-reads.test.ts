@@ -284,8 +284,9 @@ describe("coupon read scope — GET /coupons/usage", () => {
   it("filters usage ROWS to the caller's branches, dropping foreign and unbranchable rows", async () => {
     const usage = await listCouponUsage("ONLY_A", REGIONAL_A);
     expect(usage.rows.map((row) => row.orderId)).toEqual(["ord_a1"]);
-    // The coupon's own counters are in scope (every branch it covers is held).
-    expect(usage).toMatchObject({ committed: 2 });
+    // Counters are branch-scoped sums over the visible rows, NEVER the global
+    // committed=2 total (which counts ord_b1 redeemed at BRANCH_B).
+    expect(usage).toMatchObject({ committed: 1, reserved: 0 });
   });
 
   it("shows brand staff every row and the real counters", async () => {

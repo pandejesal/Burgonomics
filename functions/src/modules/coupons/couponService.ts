@@ -276,6 +276,54 @@ function toSummary(coupon: Coupon, stats: { committed: number; reserved: number 
   };
 }
 
+/** Operational terms only — never customer name/email/phone (uid refs only). */
+function couponAuditSummary(source: Partial<Coupon>): Record<string, unknown> {
+  return {
+    discountType: source.discountType ?? null,
+    value: source.value ?? null,
+    maxDiscount: source.maxDiscount ?? null,
+    minOrder: source.minOrder ?? null,
+    perCustomerLimit: source.perCustomerLimit ?? null,
+    totalCap: source.totalCap ?? null,
+    validFromMs: source.validFromMs ?? null,
+    validToMs: source.validToMs ?? null,
+    branchScope: source.branchScope ?? null,
+    customerScope: source.customerScope ?? null,
+    active: source.active ?? null,
+  };
+}
+
+/**
+ * Sibling audit convention (`customerCoins`, `storeStatus`, `staffInvite`):
+ * immediate AWAITED `writeAuditLog` AFTER the mutation has committed.
+ * `writeAuditLog` itself is non-transactional (`collection().add`) and
+ * best-effort (returns boolean, never throws on a write failure), so calling
+ * it inside a Firestore transaction callback would write unaudited rows on
+ * transaction retries/aborts. Awaited here so the row is flushed before the
+ * route answers, and never allowed to turn a committed write into a 500.
+ */
+async function writeCouponAuditLog(input: {
+  actorUid: string;
+  actorRole: string;
+  action: "coupon.create" | "coupon.update" | "coupon.active" | "coupon.issue";
+  targetId: string;
+  metadata: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    const { writeAuditLog } = await import("../audit/auditLog");
+    await writeAuditLog({
+      actorUid: input.actorUid || null,
+      actorEmail: null,
+      action: input.action,
+      targetType: "coupon",
+      targetId: input.targetId,
+      metadata: { actorRole: input.actorRole, ...input.metadata },
+    });
+  } catch (err: any) {
+    console.warn("[Coupons] audit log write failed (non-blocking):", err?.code || err?.message || err);
+  }
+}
+
 /**
  * Creates a coupon. Idempotent on the code for BRAND staff (same code = update).
  * A branch-scoped caller may only mint a NEW branch-scoped code — see the
@@ -304,70 +352,97 @@ export async function createCoupon(
   const scope = await loadActorScope(actor);
   const { branchScope, droppedBranches } = resolveBranchScope(input.branchScope, scope, "create");
 
-  const existing = await readCoupon(code);
-  // A branch-scoped caller may mint a NEW code only. The merge-set below turns
-  // "same code" into an overwrite, which is how a regional account could
-  // retitle/rediscount a GLOBAL coupon and hand it back out brand-wide. Updates
-  // stay with the brand roles; regional staff re-issue under a distinct code.
-  if (!scope.isBrand && existing) {
-    throw serviceError(
-      "COUPON_CODE_TAKEN",
-      `Coupon ${code} already exists. Choose a different code.`,
-      409
-    );
-  }
-
-  // Validate the EFFECTIVE window, not just the request: an edit that sends
-  // only one end preserves the stored other end below, so checking only
-  // `input` let e.g. validFrom=3000 with a stored validTo=2000 be stored — a
-  // coupon that is not-started before 3000 and expired after 2000, i.e.
-  // ineligible at every instant, with no error anywhere.
-  const effectiveValidFromMs = input.validFromMs ?? existing?.validFromMs ?? null;
-  const effectiveValidToMs = input.validToMs ?? existing?.validToMs ?? null;
-  if (
-    effectiveValidFromMs !== null &&
-    effectiveValidToMs !== null &&
-    effectiveValidToMs <= effectiveValidFromMs
-  ) {
-    throw serviceError("COUPON_INVALID", "The end date must be after the start date.", 400);
-  }
-
+  const couponRef = db.collection(COUPONS).doc(code);
   const nowMs = Date.now();
-  // An edit that omits the scope must keep the stored scope: defaulting a
-  // blank form to "all" widened a branch-limited promo to every outlet.
-  const effectiveBranchScope =
-    existing && input.branchScope === undefined ? existing.branchScope : branchScope;
-  const doc = {
-    code,
-    title: input.title?.trim() || code,
-    discountType: input.discountType,
-    value: input.value,
-    maxDiscount:
-      input.discountType === "percent"
-        ? input.maxDiscount ?? existing?.maxDiscount ?? null
-        : null,
-    // Fields the edit form omits must PRESERVE the stored term, not reset it
-    // to unlimited/unexpired. The form always sends blank fields as null, so
-    // treating omission as "clear" turned a capped shared promo into an
-    // uncapped, never-expiring one on one edit.
-    minOrder: input.minOrder ?? existing?.minOrder ?? 0,
-    validFromMs: effectiveValidFromMs,
-    validToMs: effectiveValidToMs,
-    perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? null,
-    totalCap: input.totalCap ?? existing?.totalCap ?? null,
-    branchScope: effectiveBranchScope,
-    // An update keeps the original customer binding only if it had one; a
-    // brand-wide create never silently widens an issued-to-one-person coupon.
-    customerScope: existing?.customerScope ?? null,
-    active: input.active ?? existing?.active ?? true,
-    createdBy: existing?.createdBy ?? actor.uid,
-    createdAtMs: existing?.createdAtMs ?? nowMs,
-    updatedBy: actor.uid,
-    updatedAtMs: nowMs,
-    updatedAt: FieldValue.serverTimestamp(),
-  };
+  // Existence read, code-taken guard, effective-window check and merge write
+  // MUST commit in ONE transaction: the old readCoupon() -> set(..., merge:true)
+  // outside a transaction let two concurrent regional creates of the same new
+  // code BOTH pass the "not taken" check and have the last writer clobber it.
+  // Non-transient serviceErrors (COUPON_CODE_TAKEN 409, COUPON_INVALID 400)
+  // propagate unchanged out of Firestore's runTransaction.
+  const { doc, beforeSummary, wasExisting } = await db.runTransaction(async (tx: any) => {
+    const snap = await tx.get(couponRef);
+    const existing = snap?.exists ? normalizeCoupon(code, snap.data()) : null;
+    // A branch-scoped caller may mint a NEW code only. The merge-set below turns
+    // "same code" into an overwrite, which is how a regional account could
+    // retitle/rediscount a GLOBAL coupon and hand it back out brand-wide. Updates
+    // stay with the brand roles; regional staff re-issue under a distinct code.
+    if (!scope.isBrand && existing) {
+      throw serviceError(
+        "COUPON_CODE_TAKEN",
+        `Coupon ${code} already exists. Choose a different code.`,
+        409
+      );
+    }
 
-  await db.collection(COUPONS).doc(code).set(doc, { merge: true });
+    // Validate the EFFECTIVE window, not just the request: an edit that sends
+    // only one end preserves the stored other end below, so checking only
+    // `input` let e.g. validFrom=3000 with a stored validTo=2000 be stored — a
+    // coupon that is not-started before 3000 and expired after 2000, i.e.
+    // ineligible at every instant, with no error anywhere.
+    const effectiveValidFromMs = input.validFromMs ?? existing?.validFromMs ?? null;
+    const effectiveValidToMs = input.validToMs ?? existing?.validToMs ?? null;
+    if (
+      effectiveValidFromMs !== null &&
+      effectiveValidToMs !== null &&
+      effectiveValidToMs <= effectiveValidFromMs
+    ) {
+      throw serviceError("COUPON_INVALID", "The end date must be after the start date.", 400);
+    }
+
+    // An edit that omits the scope must keep the stored scope: defaulting a
+    // blank form to "all" widened a branch-limited promo to every outlet.
+    const effectiveBranchScope =
+      existing && input.branchScope === undefined ? existing.branchScope : branchScope;
+    const nextDoc = {
+      code,
+      title: input.title?.trim() || code,
+      discountType: input.discountType,
+      value: input.value,
+      maxDiscount:
+        input.discountType === "percent"
+          ? input.maxDiscount ?? existing?.maxDiscount ?? null
+          : null,
+      // Fields the edit form omits must PRESERVE the stored term, not reset it
+      // to unlimited/unexpired. The form always sends blank fields as null, so
+      // treating omission as "clear" turned a capped shared promo into an
+      // uncapped, never-expiring one on one edit.
+      minOrder: input.minOrder ?? existing?.minOrder ?? 0,
+      validFromMs: effectiveValidFromMs,
+      validToMs: effectiveValidToMs,
+      perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? null,
+      totalCap: input.totalCap ?? existing?.totalCap ?? null,
+      branchScope: effectiveBranchScope,
+      // An update keeps the original customer binding only if it had one; a
+      // brand-wide create never silently widens an issued-to-one-person coupon.
+      customerScope: existing?.customerScope ?? null,
+      active: input.active ?? existing?.active ?? true,
+      createdBy: existing?.createdBy ?? actor.uid,
+      createdAtMs: existing?.createdAtMs ?? nowMs,
+      updatedBy: actor.uid,
+      updatedAtMs: nowMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    tx.set(couponRef, nextDoc, { merge: true });
+    return {
+      doc: nextDoc,
+      beforeSummary: existing ? couponAuditSummary(existing) : null,
+      wasExisting: existing !== null,
+    };
+  });
+
+  await writeCouponAuditLog({
+    actorUid: scope.uid,
+    actorRole: scope.role,
+    action: wasExisting ? "coupon.update" : "coupon.create",
+    targetId: code,
+    metadata: {
+      before: beforeSummary,
+      after: couponAuditSummary(doc),
+      droppedBranches,
+    },
+  });
+
   const statsSnap = await couponStatsRef(code).get();
   const stats = statsDoc(statsSnap.exists ? statsSnap.data() : null, nowMs);
   // Echo the clamp: a partial success must not look like a full one.
@@ -401,6 +476,16 @@ export async function setCouponActive(input: {
     },
     { merge: true }
   );
+  await writeCouponAuditLog({
+    actorUid: scope.uid,
+    actorRole: scope.role,
+    action: "coupon.active",
+    targetId: code,
+    metadata: {
+      before: couponAuditSummary(existing),
+      after: couponAuditSummary({ ...existing, active: input.active }),
+    },
+  });
   return { code, active: input.active };
 }
 
@@ -442,7 +527,7 @@ export async function issueCouponToCustomer(
   // The coupon read, every refusal, and BOTH writes happen in ONE transaction:
   // two concurrent issues of one new code to different customers can no longer
   // both pass the "not mine / not shared" check and have the last write steal it.
-  return db.runTransaction(async (tx: any) => {
+  const outcome = await db.runTransaction(async (tx: any) => {
   const couponSnap = await tx.get(couponRef);
   const existing = couponSnap?.exists ? normalizeCoupon(code, couponSnap.data()) : null;
   // Issuing a code MINTS it when it does not exist, and reuses the stored scope
@@ -553,14 +638,38 @@ export async function issueCouponToCustomer(
   );
 
   return {
-    code,
-    customerId,
-    title: doc.title,
-    discountType: doc.discountType,
-    value: doc.value,
-    droppedBranches: resolvedScope.droppedBranches,
+    result: {
+      code,
+      customerId,
+      title: doc.title,
+      discountType: doc.discountType,
+      value: doc.value,
+      droppedBranches: resolvedScope.droppedBranches,
+    },
+    beforeSummary: existing ? couponAuditSummary(existing) : null,
+    afterSummary: couponAuditSummary(doc),
+    reissued: existing !== null,
   };
   });
+
+  await writeCouponAuditLog({
+    actorUid: scope.uid,
+    actorRole: scope.role,
+    action: "coupon.issue",
+    targetId: code,
+    metadata: {
+      before: outcome.beforeSummary,
+      after: outcome.afterSummary,
+      // Distinguish a re-issue (merge over an existing coupon doc, detected on
+      // the transaction-fresh read) from a first-time mint.
+      reissued: outcome.reissued,
+      customerId, // uid reference only — no customer name/email/phone
+      issueDocId: `${code}__${customerId}`,
+      droppedBranches: outcome.result.droppedBranches,
+    },
+  });
+
+  return outcome.result;
 }
 
 /**
@@ -753,12 +862,20 @@ export interface CouponUsageRow {
  *      non-brand callers do not see it either.
  *
  * Brand callers get the unfiltered list and the coupon's real counters.
+ * Non-brand callers get branch-scoped sums over their visible rows instead of
+ * the global counters (which would disclose other branches' redemption volume).
  */
 export async function listCouponUsage(
   code: string,
   actor: CouponActor,
   limit = 100
-): Promise<{ code: string; committed: number; reserved: number; rows: CouponUsageRow[] }> {
+): Promise<{
+  code: string;
+  committed: number;
+  reserved: number;
+  rows: CouponUsageRow[];
+  countersScopedToBranch?: true;
+}> {
   const normalized = normalizeCouponCode(code);
   if (!normalized) throw serviceError("COUPON_INVALID", "A valid coupon code is required.", 400);
   const scope = await loadActorScope(actor);
@@ -809,6 +926,15 @@ export async function listCouponUsage(
     )
     .sort((a: CouponUsageRow, b: CouponUsageRow) => b.reservedAtMs - a.reservedAtMs);
 
+  if (!scope.isBrand) {
+    // Counter leak fix: never pair branch-filtered rows with the coupon's GLOBAL
+    // committed/reserved counters. Report sums over the caller-visible branch
+    // rows (covering the same `limit` page as `rows`, never fake zeros) and flag
+    // them so a reader knows the counters are branch-scoped, not global totals.
+    const committed = rows.filter((row) => row.status === "committed").length;
+    const reserved = rows.filter((row) => row.status === "reserved").length;
+    return { code: normalized, committed, reserved, rows, countersScopedToBranch: true };
+  }
   return { code: normalized, committed: stats.committed, reserved: stats.reserved, rows };
 }
 

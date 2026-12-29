@@ -809,6 +809,8 @@ const authDateOfBirthLimiter = routeRateLimiter(
 );
 const couponListLimiter = routeRateLimiter("coupons-list", "Too many coupon requests, please try again later");
 const couponUsageLimiter = routeRateLimiter("coupons-usage", "Too many coupon requests, please try again later");
+// Privileged coupon writes: same 20 / 15 min budget as peer route mutations.
+const couponMutateLimiter = routeRateLimiter("coupons-mutate", "Too many coupon requests, please try again later");
 
 const errorReportLimiter = rateLimit({
   windowMs: RATE_LIMIT_WINDOW_MS,
@@ -1520,18 +1522,21 @@ app.post(
   "/coupons/create",
   requireAuth,
   requireRole([...COUPON_ADMIN_ROLES]),
+  couponMutateLimiter,
   handleCreateCoupon
 );
 app.post(
   "/coupons/active",
   requireAuth,
   requireRole([...COUPON_ADMIN_ROLES]),
+  couponMutateLimiter,
   handleSetCouponActive
 );
 app.post(
   "/coupons/issue",
   requireAuth,
   requireRole([...COUPON_ADMIN_ROLES]),
+  couponMutateLimiter,
   handleIssueCoupon
 );
 
@@ -3552,12 +3557,13 @@ app.post(
 
 /**
  * Ticket refusals on create/message/escalate are DOCUMENTED typed errors
- * (400/403/404/409 from tickets.service, plus a possible 503): they must keep
- * their status and machine-readable code exactly like /tickets/resolve does
- * via ticketErrorResponse. Answering every refusal as an opaque 500 made a
- * deliberate "not your ticket" 403 (or a missing ticket's 404) indistinguishable
- * from a crash — clients retried forbidden writes and ops paged on non-outages.
- * Untyped throws still collapse to the fixed 500 surface via respondRouteError.
+ * (400/403/404/409 from tickets.service, 429 rate-limit refusals, plus a
+ * possible 503): they must keep their status and machine-readable code exactly
+ * like /tickets/resolve does via ticketErrorResponse. Answering every refusal
+ * as an opaque 500 made a deliberate "not your ticket" 403 (or a missing
+ * ticket's 404, or a spam-guard 429) indistinguishable from a crash — clients
+ * retried forbidden writes and ops paged on non-outages. Untyped throws still
+ * collapse to the fixed 500 surface via respondRouteError.
  */
 function respondTicketRouteError(
   res: Response,
@@ -3566,7 +3572,7 @@ function respondTicketRouteError(
   message: string,
   code: string
 ): void {
-  const status = [400, 403, 404, 409, 503].includes(err?.statusCode)
+  const status = [400, 403, 404, 409, 429, 503].includes(err?.statusCode)
     ? err.statusCode
     : staffErrorStatus(err, 500);
   respondRouteError(res, err, status, {

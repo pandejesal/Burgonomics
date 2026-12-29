@@ -176,6 +176,8 @@ const { store, sentTopic, multicastCalls } = hoisted;
 
 beforeEach(() => {
   for (const key of Object.keys(store)) delete store[key];
+  // Customer tickets without an orderId verify branchId against branches/{id}.
+  store["branches/b1"] = { active: true };
   sentTopic.length = 0;
   multicastCalls.length = 0;
   vi.clearAllMocks();
@@ -256,7 +258,7 @@ describe("PII-free push contract (H17)", () => {
 });
 
 describe("ticket create -> escalate -> push flow (honest + PII-free)", () => {
-  it("honors explicit urgent priority (never downgrades)", async () => {
+  it("honors explicit STAFF urgent priority (never downgrades), while customers are pinned to medium", async () => {
     const t = await createTicket({
       customerId: "cust_1",
       customerName: "Asha",
@@ -265,11 +267,24 @@ describe("ticket create -> escalate -> push flow (honest + PII-free)", () => {
       priority: "urgent",
       subject: "Charged twice for order",
       description: "Please help",
+      caller: { uid: "staff_1", role: "support" },
     });
     expect(t.priority).toBe("urgent");
+    // A customer self-asserting "urgent" is coerced to "medium" (no branch page).
+    const customerTicket = await createTicket({
+      customerId: "cust_1",
+      customerName: "Asha",
+      branchId: "b1",
+      category: "payment_issue",
+      priority: "urgent",
+      subject: "Charged twice for order",
+      description: "Please help",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+    expect(customerTicket.priority).toBe("medium");
   });
 
-  it("derives high priority for payment issues only when unspecified", async () => {
+  it("derives STAFF high priority for payment issues only when unspecified (customers stay medium)", async () => {
     const t = await createTicket({
       customerId: "cust_1",
       customerName: "Asha",
@@ -277,6 +292,7 @@ describe("ticket create -> escalate -> push flow (honest + PII-free)", () => {
       category: "payment_issue",
       subject: "Charged twice for order",
       description: "Please help",
+      caller: { uid: "staff_1", role: "support" },
     });
     expect(t.priority).toBe("high");
   });

@@ -64,7 +64,13 @@ vi.mock("../src/core/firebase", () => {
       };
       return q;
     },
-    runTransaction: async (fn: any) => fn({ get: async (ref: any) => ref.get(), set: () => {} }),
+    // `createCoupon` now writes inside runTransaction (race fix): tx.set must
+    // apply the write to the fake store just like ref.set outside a transaction.
+    runTransaction: async (fn: any) =>
+      fn({
+        get: async (ref: any) => ref.get(),
+        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+      }),
   };
   return { db, admin: { firestore: () => db } };
 });
