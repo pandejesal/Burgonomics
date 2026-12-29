@@ -668,12 +668,41 @@ function refundedPaiseOf(order: any): number {
     return Math.max(scalar, unrepresentedScalar);
   }
 
+  // `refundLedger` keeps processed entries (they are never deleted on processing)
+  // alongside non-terminal reservations, which are simply its entries absent from
+  // `settlementProcessedRefunds`. Subtract ONLY those unproven ledger entries from
+  // the scalar — proven scalar-only legacy refunds have no ledger entry and stay.
+  const ledgerRaw = order?.refundLedger;
+  const hasLedger =
+    !!ledgerRaw && typeof ledgerRaw === "object" && !Array.isArray(ledgerRaw);
+  let pendingReservationsPaise = 0;
+  if (hasLedger) {
+    for (const [id, value] of Object.entries(ledgerRaw as Record<string, unknown>)) {
+      if (Object.prototype.hasOwnProperty.call(processed, id)) continue;
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) pendingReservationsPaise += n;
+    }
+  }
+  pendingReservationsPaise = Math.round(pendingReservationsPaise);
+  const provenScalar = Math.max(0, scalar - pendingReservationsPaise);
+  // A `refundId`/`refundAmount` receipt that IS a ledger entry not in the
+  // processed map names that unproven reservation, not a separate receipt.
+  const provenUnrepresentedScalar =
+    hasLedger &&
+    !!scalarRefundId &&
+    Object.prototype.hasOwnProperty.call(ledgerRaw, scalarRefundId)
+      ? 0
+      : unrepresentedScalar;
+
   if (mapSum > 0) {
     // P1: the cumulative scalar can exceed the map when refunds landed before
     // the map existed (pre-map refunds drop out of the map-only sum, so the
-    // branch would be overpaid). Take the larger of the scalar and
-    // map + unrepresented receipt, never their sum.
-    return Math.max(scalar, Math.round(mapSum) + unrepresentedScalar);
+    // branch would be overpaid). Take the larger of the proven scalar and
+    // map + proven unrepresented receipt, never their sum.
+    return Math.max(
+      provenScalar,
+      Math.round(mapSum) + provenUnrepresentedScalar
+    );
   }
 
   // An EMPTY map on an order that carries a cumulative total means legacy
@@ -683,7 +712,9 @@ function refundedPaiseOf(order: any): number {
   // returned. (`refundStatus` is the trimmed/lower-cased value declared above.)
   const provenReturned =
     refundStatus === "refunded" || refundStatus === "partially_refunded";
-  return provenReturned ? Math.max(scalar, unrepresentedScalar) : 0;
+  return provenReturned
+    ? Math.max(provenScalar, provenUnrepresentedScalar)
+    : 0;
 }
 
 function settlementPricingOf(order: any): any {

@@ -8,7 +8,7 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 1. Admin authorization — branch commercial terms readable by any branch role (FIXED 2026-12-03)
 
-- **Status:** FIXED 2026-12-03.
+- **Status:** FIXED 2026-12-03; residual fallback REMOVED 2026-12-29.
 - **What shipped:** Commercial terms (`monthlyFee`, `settlementFee`,
   `royaltyPercentage`, `brandRoyaltyPercent`) dual-read from `branch_secrets`
   with a fail-closed fallback; backfilled for all 28 prod branches (idempotent:
@@ -17,9 +17,13 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   longer writes them to `branches`, and no branch/regional role can see them in
   the badge, config modal or analytics statement (brand roles read
   `branch_secrets`).
-- **Residual:** The server dual-read fallback remains in place and can be
-  removed once no legacy branch documents carry the fields (verified: none do
-  on prod).
+- **Residual:** CLOSED 2026-12-29. The server `branches` fallback is removed:
+  `branchCommercialTerms.ts` resolves commercial terms from `branch_secrets`
+  only, and an unbacked legacy fee left on `branches` fails closed with 503
+  `SETTLEMENT_COMMERCIAL_TERMS_MISSING` rather than silently applying. Rules
+  still allow `isBrandOwner()` to write `monthlyFee`/`settlementFee` on
+  `branches` (deliberate policy comment in `firestore.rules`), but the Partner
+  app strips them from branch writes and routes them to `branch_secrets`.
 
 ## 2. Admin authorization — `admin_stores` key exposure (Low)
 
@@ -533,3 +537,29 @@ changes, no authz weakening):
     `CLIENT_HANDOVER_AND_KEYS.md` (gitignored, listed in `LOCAL_ONLY_DOCS`) and
     `client-handover/ANDROID_APK_HANDOVER.md` (tracked) already carry explicit
     do-not-send superseded headers.
+
+## 30. Support evidence uses Firebase download-token URLs (accepted trade-off, 2026-12-29)
+
+- **Severity:** Medium (privacy / bearer-link lifetime).
+- **Impact:** Ticket evidence uploaded by customers is stored under
+  `support-evidence/<uid>/<ticketRef>/<file>` with Storage rules restricting
+  direct SDK reads to the uploading user. The customer app stores the
+  `getDownloadURL()` token URL in `ticket.attachments`, and Partner renders it
+  directly in `<img>` (`TicketEvidence.tsx`). Anyone holding that URL can fetch
+  the photo without authenticating, even after the staff viewer's role is
+  revoked; the token is revoked only by deleting the object (or its token).
+- **Why accepted for launch:** `attachments` are validated server-side to be
+  canonical `https` URLs inside OUR bucket and the caller's own folder
+  (`evidenceUrls.ts`, `requireCallerBoundEvidence`), and Partner renders only
+  the canonical `firebasestorage.googleapis.com/v0/b/<OUR_BUCKET>/o/support-evidence...`
+  shape. `<img>` tags cannot send Firebase ID-token `Authorization` headers, so
+  switching to short-lived authenticated URLs requires a backend media-proxy
+  or cookie-authenticated viewer plus migration of legacy ticket URLs.
+- **Related low residual:** exact-5-MiB boundary — repo `storage.rules` and
+  client both accept `<= 5 MiB`; production Storage rules (2026-12-02) still
+  enforce `< 5 MiB` until the owner-approved `storage` deploy runs. Storage
+  upload count per ticket is client-capped at 3 (rules cannot count objects).
+- **Next step / owner:** Owner + backend — decide post-launch whether to add an
+  authenticated evidence proxy and strip download tokens (`revokeToken` /
+  token rotation on upload via Admin SDK) for new uploads.
+
