@@ -205,6 +205,11 @@ import { registerConsentRoutes } from "./modules/consent/consentRoutes";
 import { registerFranchiseLeadRoutes } from "./modules/franchise/franchiseLeadRoute";
 import { registerPhoneChangeRoutes } from "./modules/auth/phoneChangeRoute";
 import {
+  DateOfBirthError,
+  setDateOfBirthForUser,
+  setDateOfBirthSchema,
+} from "./modules/auth/setDateOfBirth";
+import {
   ERROR_REPORT_PATH,
   ERROR_REPORT_RATE_LIMIT_MAX,
   registerErrorReportRoute,
@@ -798,6 +803,10 @@ const authPhoneChangeLimiter = routeRateLimiter(
   "auth-phone-change",
   "Too many phone change attempts, please try again later"
 );
+const authDateOfBirthLimiter = routeRateLimiter(
+  "auth-date-of-birth",
+  "Too many date of birth update attempts, please try again later"
+);
 const couponListLimiter = routeRateLimiter("coupons-list", "Too many coupon requests, please try again later");
 const couponUsageLimiter = routeRateLimiter("coupons-usage", "Too many coupon requests, please try again later");
 
@@ -1129,28 +1138,25 @@ app.use(productionKeyGuard);
 //
 // SEC-11 (A3 finding 4): `/notifications/registerToken`,
 // `/notifications/unregisterToken` and `/notifications/preferences` were
-// enrolled while the CUSTOMER app calls all three with only
-// `Authorization: Bearer <idToken>` (notificationsService.ts:399,461,139/214).
-// Turning `APP_CHECK_ENFORCEMENT=true` on would have 403'd device linking and
-// the whole notification-settings screen, silently. They are DE-ENROLLED until
-// the customer client sends the header, and `tests/appcheck.enrollment.test.ts`
-// pins that list so a route can never be enrolled ahead of its client again.
-// `/notifications/subscribe` and `/notifications/unsubscribe` stay enrolled:
-// their only caller is the Partner app's partnerFunctionsApi, which attaches
-// the header on every request (partnerFunctionsApi.ts:326).
+// once de-enrolled while the customer client sent only a bearer token.
+// They are ENROLLED now: customer `notificationsService` sends
+// `X-Firebase-AppCheck` on all three fetches (GET+POST preferences,
+// registerToken, unregisterToken), and the Partner `apiRequest` helper also
+// attaches it. `tests/appcheck.enrollment.test.ts` pins both the enrolled
+// list and the client headers so a route is never ahead of its client.
 //
-// DELIBERATELY NOT ENROLLED: `/orders/customerCancel` (F24). Its only client
-// (`ordersService.cancelOrder`) posts through `httpClient` with the bearer
-// token from `authSetup` and no attestation header, so enrolling it now would
-// fail every cancellation the day enforcement is switched on. Enrol it in the
-// same commit that starts sending the App Check header from `cancelOrder`
-// (import `buildCheckoutFeesHeaders` from the checkout delivery-quote service),
-// and add the matching header assertion to
-// customer-privacy/tests/order-cancel-server-first.test.ts.
+// DELIBERATELY NOT ENROLLED: `/orders/customerCancel` (F24). Its client
+// (`ordersService.cancelOrder`) posts through `httpClient`, and `authSetup`
+// now attaches App Check on httpClient calls too, but this path stays OUT
+// under the existing pins in `tests/orders.customer-cancel-route.test.ts`
+// and `tests/orders.appcheck-enrolment.test.ts` (both pin 401-without-token
+// under APP_CHECK_ENFORCEMENT=true and require this exclusion comment).
+// Enrol it only together with updating those two pins.
 //
-// `/orders/rate` (customer order ratings) is DE-ENROLLED for the same reason:
-// its only client posts through `httpClient` with the bearer token and no
-// attestation header. Enrol it in the commit that adds the header client-side.
+// `/orders/rate` (customer order ratings) is ENROLLED: its only client
+// (`ordersService.submitRating`) posts via `httpClient` to the Functions
+// base origin, and `authSetup`'s request interceptor attaches
+// X-Firebase-AppCheck there.
 //
 // The server-only `/refunds/list` read is called by the Partner console
 // through `partnerFunctionsApi`, which attaches the header on every request,
@@ -1201,6 +1207,8 @@ app.use(
     // Read-only owner endpoint; its client (`retrieveDeliveryCode`) already
     // sends X-Firebase-AppCheck via buildCheckoutFeesHeaders().
     "/orders/deliveryOtp",
+    // Customer rating posts via httpClient (authSetup attaches the header).
+    "/orders/rate",
     "/tickets/create",
     "/tickets/message",
     "/tickets/resolve",
@@ -1211,9 +1219,11 @@ app.use(
     "/notifications/dispatch",
     "/notifications/subscribe",
     "/notifications/unsubscribe",
-    // SEC-11: the customer app's device-token and preferences calls carry no
-    // attestation header yet, so these three stay OUT of the list until the
-    // client sends one (see the block comment above).
+    // Customer notificationsService now attaches X-Firebase-AppCheck on all
+    // three calls (and Partner apiRequest already does on token routes).
+    "/notifications/registerToken",
+    "/notifications/unregisterToken",
+    "/notifications/preferences",
     "/auth/setClaims",
     "/auth/assignRole",
     "/auth/revokeRole",
@@ -1224,6 +1234,7 @@ app.use(
     "/auth/deleteAccount",
     "/auth/phoneChange/request",
     "/auth/phoneChange/confirm",
+    "/auth/dateOfBirth",
     // Franchise settlement routes: the only client is the Partner app's
     // partnerFunctionsApi, which attaches X-Firebase-AppCheck on every call.
     "/settlements/generate",
@@ -3484,14 +3495,16 @@ app.get(
     const { getPayoutStatus, payoutErrorResponse } = await loadPayouts();
     const { settlementCaller } = await loadSettlementRoutes();
     try {
-      const statementId =
-        typeof req.query?.statementId === "string" ? req.query.statementId.trim() : undefined;
-      const branchId =
-        typeof req.query?.branchId === "string" ? req.query.branchId.trim() : undefined;
-      const monthKey =
-        typeof req.query?.monthKey === "string" ? req.query.monthKey.trim() : undefined;
-      const payoutId =
-        typeof req.query?.payoutId === "string" ? req.query.payoutId.trim() : undefined;
+      const { payoutStatusQuerySchema } = await import("./core/validation");
+      const parsedQuery = payoutStatusQuerySchema.safeParse(req.query ?? {});
+      if (!parsedQuery.success) {
+        res.status(400).json({
+          code: "PAYOUT_QUERY_INVALID",
+          error: "Invalid payout status query parameters",
+        });
+        return;
+      }
+      const { statementId, branchId, monthKey, payoutId } = parsedQuery.data;
       const result = await getPayoutStatus({
         caller: await settlementCaller(req.user),
         statementId,
@@ -4602,6 +4615,36 @@ registerFranchiseLeadRoutes(app);
 // server-side SMS OTP provider is configured; confirm syncs only when a fresh
 // ID token AND Firebase Auth record agree on the verified new phone number.
 registerPhoneChangeRoutes(app, authPhoneChangeLimiter);
+
+// P-74: write-once, server-owned date of birth (client writes denied by Firestore rules).
+app.post(
+  "/auth/dateOfBirth",
+  requireAuth,
+  authDateOfBirthLimiter,
+  validateBody(setDateOfBirthSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+      res.status(401).json({ error: "Unauthorized", code: "UNAUTHORIZED" });
+      return;
+    }
+    try {
+      const result = await setDateOfBirthForUser(uid, req.body.dateOfBirth);
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      const status = err instanceof DateOfBirthError ? err.statusCode : 500;
+      const code =
+        err instanceof DateOfBirthError ? err.code : "DATE_OF_BIRTH_SET_FAILED";
+      respondRouteError(res, err, status, {
+        scope: "auth/dateOfBirth",
+        message: "We couldn't save your date of birth right now. Please try again.",
+        code,
+        extra: { code },
+        opaqueWhenUntyped: true,
+      });
+    }
+  }
+);
 
 // Unauthenticated, redacted browser-error beacon (log-only, 2 KiB cap, IP-limited).
 registerErrorReportRoute(app);

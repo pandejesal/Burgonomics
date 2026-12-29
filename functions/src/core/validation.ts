@@ -1178,3 +1178,67 @@ export function validateBody<T>(schema: z.ZodType<T>) {
     next();
   };
 }
+
+// ---------------------------------------------------------------------------
+// Query-parameter schemas (P-51): appended for GET routes whose filters used
+// to flow into services unvalidated. Valid requests resolve to the exact same
+// values the routes previously derived by hand.
+// ---------------------------------------------------------------------------
+
+const optionalCouponScopeId = z
+  .string()
+  .trim()
+  .max(128)
+  .transform((value) => (value.length > 0 ? value : undefined))
+  .optional();
+
+/** GET /coupons/available query (`storeId` and/or `branchId`; blanks map to null downstream). */
+export const couponAvailableQuerySchema = z.object({
+  storeId: optionalCouponScopeId,
+  branchId: optionalCouponScopeId,
+});
+
+/**
+ * GET /coupons/list query. `handleListCoupons` takes NO server-side filters
+ * (scoping is actor-only via `couponActor(req)` and `listCoupons(actor)`), so
+ * any query keys are ignored just as the handler ignores them today.
+ */
+export const couponListQuerySchema = z.looseObject({});
+
+/**
+ * GET /coupons/usage query. `limit` is coerced from its string query form to an
+ * integer in [1, 500] (matching the service's own `.limit(min(500, max(1, ...)))`
+ * clamp), defaulting to 100 when omitted; anything else is a 400, never a silent
+ * fallback. `code` keeps the raw string so the service's `normalizeCouponCode`
+ * stays the single authority on code casing/format (and its exact 400 copy).
+ */
+export const couponUsageQuerySchema = z.object({
+  code: z.string().min(1).max(256),
+  limit: z.preprocess(
+    (value: unknown) => {
+      if (value === undefined) return undefined;
+      if (typeof value === "number") return value;
+      if (typeof value !== "string" || value.trim() === "") return Number.NaN;
+      return Number(value);
+    },
+    z.number().int().min(1).max(500).default(100)
+  ),
+});
+
+/**
+ * GET /settlements/payoutStatus query. Fields are optional at the shape layer;
+ * the service still enforces the cross-field requirement (statementId, payoutId,
+ * or branchId+monthKey) with its existing `PAYOUT_QUERY_INVALID` 400. Doc ids
+ * and `monthKey` bounds mirror `getPayoutStatus`'s own `isSafeDocId` and
+ * `settlementMonthBounds` rules.
+ */
+export const payoutStatusQuerySchema = z.object({
+  statementId: firestoreDocIdSchema.optional(),
+  branchId: firestoreDocIdSchema.optional(),
+  monthKey: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+    .optional(),
+  payoutId: firestoreDocIdSchema.optional(),
+});

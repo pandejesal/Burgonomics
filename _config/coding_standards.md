@@ -7,7 +7,7 @@
 ## 1. TypeScript & Static Typing
 - Strict mode enabled (`"strict": true` in `tsconfig.json`).
 - Zero `any` types allowed in production code. Use `unknown` with Zod parsing / type guards.
-- All Firestore document models and external API payloads must have associated TypeScript types and Zod schemas.
+- Every Firestore document model and external API payload must have an associated TypeScript type. External API payloads and request boundaries (bodies, query params, webhook payloads) must additionally be validated with a Zod schema. Firestore document reads use Zod at trust boundaries (client-authored writes, money/commercial fields, untrusted legacy docs) rather than mandatory per-document parse on every read; remaining unparsed legacy Firestore read paths are tracked as a schema-coverage residual in `references/promise_ledger_2026-12-26.md` (P-51).
 
 ---
 

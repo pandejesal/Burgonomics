@@ -1,35 +1,28 @@
 import { db } from "../../core/firebase";
 import { resolveSettlementFeePaise } from "./settlementMath";
 import type { SettlementFeeResolution } from "./settlementMath";
+import { SettlementError } from "./settlementService";
 
 /**
- * STEP 1 of the commercial-terms migration (dual-read, no rules change).
+ * Canonical commercial terms live ONLY in `branch_secrets/{branchId}`
+ * (brand-only rules), never on staff-readable `branches/{branchId}`.
  *
- * `branches/*` is readable by every operator role (`isStaff()` in
- * `firestore.rules`), but the branch document still carries the money knobs
- * (`settlementFee`, `monthlyFee`, `royaltyPercentage`,
- * `brandRoyaltyPercent`). Step 3
- * (`scripts/backfill-branch-commercial-terms.mjs --remove-from-branches`)
- * deletes them from the branch document once the `branch_secrets` copy is
- * verified present and equal; until a branch is cleared, the canonical home for
- * those fields is `branch_secrets/{branchId}` (brand-only rules) and every
- * server read goes through this module:
+ * AR-01 (`references/accepted-residuals.md` §1): all 28 production branches
+ * were backfilled to `branch_secrets` and verified cleared of
+ * (`settlementFee`, `monthlyFee`, `royaltyPercentage`, `brandRoyaltyPercent`)
+ * on `branches` on 2026-12-03, so the dual-read fallback to `branches` is
+ * retired. A stale or leftover commercial field on a `branches` document is
+ * NEVER used as a money value (`source` is only `"branch_secrets"` or
+ * `"absent"`).
  *
- *   `branch_secrets/{branchId}` FIRST, `branches/{branchId}` as fallback.
- *
- * Behaviour is identical while `branch_secrets` carries no commercial fields
- * (the current state): every field falls back to the branch document.
- *
- * FAIL-CLOSED rule (money, not outlet binding): a secrets read that FAILS is
- * NOT the same as a secrets doc that is ABSENT. Absent (no doc, or a doc
- * with none of these fields) falls back to the branch document. Any other
- * read error (permission, network, malformed) is rethrown so the caller —
- * settlement generation, checkout pricing — fails closed through its existing
- * error path instead of settling/pricing off a different fee than the brand
- * configured. This is deliberately stricter than `loadBranchSecrets` (POS
- * identifiers), which falls through to legacy on any error: a wrong outlet
- * binding refuses loudly downstream, but a wrong FEE would silently move
- * money.
+ * FAIL-CLOSED rule (money, not outlet binding): a secrets read that FAILS
+ * (permission, network, malformed — anything other than not-found) is
+ * rethrown so the caller fails closed through its existing error path instead
+ * of settling/pricing off a different fee than the brand configured. For a
+ * settlement quote, dropping an unbacked legacy branch fee in favour of the
+ * documented default or a lower-precedence fee would silently change money,
+ * so `resolveSettlementFeePaiseForBranch` refuses with `SettlementError`
+ * (503) instead of guessing.
  *
  * No module-level cache: the secrets read happens once per call (callers may
  * pass an already-read `secretsData` to share it within one request).
@@ -47,7 +40,7 @@ export const BRANCH_COMMERCIAL_FEE_FIELDS = [
 
 export type BranchCommercialFeeField = (typeof BRANCH_COMMERCIAL_FEE_FIELDS)[number];
 
-export type BranchCommercialSource = "branch_secrets" | "branches" | "absent";
+export type BranchCommercialSource = "branch_secrets" | "absent";
 
 export interface BranchCommercialTerms {
   /** Effective raw values (rupees or percent, exactly as stored). */
@@ -65,32 +58,30 @@ export function isPresentCommercialValue(value: unknown): boolean {
 
 function pickField(
   field: BranchCommercialFeeField,
-  branchData: any,
   secretsData: any
 ): { value: unknown; source: BranchCommercialSource } {
   const secretValue = secretsData?.[field];
   if (isPresentCommercialValue(secretValue)) {
     return { value: secretValue, source: "branch_secrets" };
   }
-  const branchValue = branchData?.[field];
-  if (isPresentCommercialValue(branchValue)) {
-    return { value: branchValue, source: "branches" };
-  }
   return { value: undefined, source: "absent" };
 }
 
 /**
- * Pure merge: secret value wins when present, otherwise the already-read
- * branch value. No I/O, so settlement/pricing maths stay testable.
+ * Pure canonical-only merge: a value comes from `branch_secrets` when present
+ * there, otherwise it is `absent`. `branchData` is accepted for call
+ * compatibility and NEVER supplies a commercial value — a leftover field on
+ * `branches` must not resurrect retired money terms. No I/O.
  */
 export function resolveBranchCommercialTerms(
   branchData: Record<string, unknown> | null | undefined,
   secretsData: Record<string, unknown> | null | undefined
 ): BranchCommercialTerms {
+  void branchData;
   const values = {} as Record<BranchCommercialFeeField, unknown>;
   const sources = {} as Record<BranchCommercialFeeField, BranchCommercialSource>;
   for (const field of BRANCH_COMMERCIAL_FEE_FIELDS) {
-    const picked = pickField(field, branchData, secretsData);
+    const picked = pickField(field, secretsData);
     values[field] = picked.value;
     sources[field] = picked.source;
   }
@@ -110,9 +101,9 @@ function isNotFoundError(err: any): boolean {
 /**
  * Reads the commercial fields from `branch_secrets/{branchId}`.
  *
- * Returns `null` when the doc is absent (or carries none of the fields) —
- * callers then fall back to the branch document. Rethrows any other read
- * error (fail closed: never settle/price off a different fee silently).
+ * Returns `null` when the doc is absent (or carries none of the fields).
+ * Rethrows any other read error (fail closed: never settle/price off a
+ * different fee silently).
  */
 export async function loadBranchCommercialSecrets(
   branchId: string,
@@ -143,9 +134,9 @@ export interface CommercialTermsForBranch {
 }
 
 /**
- * One-call dual read: secrets first, branch fallback. Pass `secretsData`
- * when the caller already read the secrets doc (shares it within the call);
- * pass `firestore` only in tests.
+ * One-call canonical read: `branch_secrets` only (no `branches` fallback).
+ * Pass `secretsData` when the caller already read the secrets doc (shares it
+ * within the call); pass `firestore` only in tests.
  */
 export async function loadBranchCommercialTerms(
   branchId: string,
@@ -167,9 +158,46 @@ export async function loadBranchCommercialTerms(
 }
 
 /**
- * Settlement fee with the dual read applied. Drop-in for
- * `resolveSettlementFeePaise(branchData)` at the settlement call site: with
- * no secrets present the numbers are identical.
+ * Refuses a settlement quote when an unbacked legacy fee on `branches` would
+ * have changed the canonical outcome (`settlementFee` outranks `monthlyFee`).
+ * Ignoring such a field would silently settle on the default or on a
+ * lower-precedence fee, so fail closed with the existing `SettlementError`.
+ */
+function assertCanonicalSettlementFees(
+  branchId: string,
+  branchData: Record<string, unknown> | null | undefined,
+  terms: BranchCommercialTerms
+): void {
+  const hasSecretSettlementFee = terms.sources.settlementFee === "branch_secrets";
+  const hasSecretMonthlyFee = terms.sources.monthlyFee === "branch_secrets";
+  const staleFields: BranchCommercialFeeField[] = [];
+  // A canonical settlementFee outranks every monthlyFee, so no legacy monthlyFee
+  // could have won; without it, an unbacked branch settlementFee would have won.
+  if (isPresentCommercialValue(branchData?.settlementFee) && !hasSecretSettlementFee) {
+    staleFields.push("settlementFee");
+  }
+  // Only when neither canonical fee exists does a branch monthlyFee lose to the
+  // documented default (canonical monthlyFee already beats branch monthlyFee).
+  if (
+    isPresentCommercialValue(branchData?.monthlyFee) &&
+    !hasSecretSettlementFee &&
+    !hasSecretMonthlyFee
+  ) {
+    staleFields.push("monthlyFee");
+  }
+  if (staleFields.length === 0) return;
+  throw new SettlementError(
+    "SETTLEMENT_COMMERCIAL_TERMS_MISSING",
+    `Refusing settlement quote for branch ${branchId}: legacy ${staleFields.join(", ")} on branches has no canonical branch_secrets value`,
+    503
+  );
+}
+
+/**
+ * Settlement fee resolved from canonical `branch_secrets` values only.
+ * When a legacy branch document still carries a fee that canonical secrets
+ * would override or drop to the default, fails closed with `SettlementError`
+ * rather than silently changing money terms.
  */
 export async function resolveSettlementFeePaiseForBranch(
   branchId: string,
@@ -180,6 +208,7 @@ export async function resolveSettlementFeePaiseForBranch(
   } = {}
 ): Promise<SettlementFeeResolution & { fromSecrets: boolean }> {
   const { terms, fromSecrets } = await loadBranchCommercialTerms(branchId, branchData, options);
+  assertCanonicalSettlementFees(branchId, branchData, terms);
   const fee = resolveSettlementFeePaise({
     settlementFee: terms.values.settlementFee,
     monthlyFee: terms.values.monthlyFee,
@@ -188,9 +217,10 @@ export async function resolveSettlementFeePaiseForBranch(
 }
 
 /**
- * Pricing-lane monthly fee (rupees, exactly as stored) with the dual read
- * applied. Returns `undefined` when neither doc configures it, so the caller
- * keeps its documented default.
+ * Pricing-lane monthly fee (rupees, exactly as stored) from canonical
+ * `branch_secrets` only. Returns `undefined` (`source: "absent"`) when the
+ * secrets doc does not configure it — never a leftover `branches` value — so
+ * the caller keeps its documented default rather than a stale branch fee.
  */
 export async function resolveMonthlyFeeRawForBranch(
   branchId: string,

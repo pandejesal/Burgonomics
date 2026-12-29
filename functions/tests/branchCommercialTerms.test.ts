@@ -1,16 +1,15 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 /**
- * STEP 1 of the commercial-terms migration: the server dual-reads money knobs
- * (`settlementFee`, `monthlyFee`, `royaltyPercentage`, `brandRoyaltyPercent`)
- * from `branch_secrets/{branchId}` FIRST and falls back to `branches/{id}`.
+ * Canonical commercial terms (`settlementFee`, `monthlyFee`,
+ * `royaltyPercentage`, `brandRoyaltyPercent`) are read ONLY from
+ * `branch_secrets/{branchId}` after AR-01 closed (prod `branches` fields cleared).
  *
  * Covered here, through the real modules with a fake Firestore:
- * - secret wins when present (even when the branch value differs);
- * - branch value stands when the secrets doc/field is absent;
- * - a missing secrets doc (NOT_FOUND) falls back; any OTHER read error
+ * - secrets values are used and never fall back to `branches` values;
+ * - missing secrets doc (NOT_FOUND) reads as absent; any OTHER read error
  *   fails closed (rethrown — never a silent different fee);
- * - settlement + pricing produce IDENTICAL numbers with no secrets present;
+ * - settlement quotes refuse unbacked legacy branch fees rather than defaulting;
  * - the backfill planner is idempotent: dry-run prints, apply merges once,
  *   and a set secret value is never overwritten.
  */
@@ -112,7 +111,7 @@ beforeEach(() => {
   clearBranchPricingCache();
 });
 
-describe("resolveBranchCommercialTerms (pure merge)", () => {
+describe("resolveBranchCommercialTerms (canonical-only merge)", () => {
   it("names exactly the four migrating fields", () => {
     expect([...BRANCH_COMMERCIAL_FEE_FIELDS]).toEqual([
       "settlementFee",
@@ -122,7 +121,7 @@ describe("resolveBranchCommercialTerms (pure merge)", () => {
     ]);
   });
 
-  it("the secret value wins when both docs configure the field", () => {
+  it("secret values win and fields absent from secrets are absent (never from branches)", () => {
     const terms = resolveBranchCommercialTerms(
       { settlementFee: 2000, monthlyFee: 2500, royaltyPercentage: 5, brandRoyaltyPercent: 5 },
       { settlementFee: 1500, monthlyFee: 1000 }
@@ -131,30 +130,30 @@ describe("resolveBranchCommercialTerms (pure merge)", () => {
     expect(terms.values.monthlyFee).toBe(1000);
     expect(terms.sources.settlementFee).toBe("branch_secrets");
     expect(terms.sources.monthlyFee).toBe("branch_secrets");
-    expect(terms.values.royaltyPercentage).toBe(5);
-    expect(terms.sources.royaltyPercentage).toBe("branches");
+    expect(terms.values.royaltyPercentage).toBeUndefined();
+    expect(terms.sources.royaltyPercentage).toBe("absent");
   });
 
-  it("the branch value stands when the secrets doc is absent", () => {
+  it("never reads branch values when the secrets doc is absent", () => {
     const terms = resolveBranchCommercialTerms({ settlementFee: 2000, monthlyFee: 2500 }, null);
-    expect(terms.values.settlementFee).toBe(2000);
-    expect(terms.values.monthlyFee).toBe(2500);
-    expect(terms.sources.settlementFee).toBe("branches");
+    expect(terms.values.settlementFee).toBeUndefined();
+    expect(terms.values.monthlyFee).toBeUndefined();
+    expect(terms.sources.settlementFee).toBe("absent");
   });
 
-  it("0 is a real configured value in either doc (never treated as absent)", () => {
+  it("0 is a real configured value in secrets, never read from branches", () => {
     expect(resolveBranchCommercialTerms({}, { monthlyFee: 0 }).values.monthlyFee).toBe(0);
-    expect(resolveBranchCommercialTerms({ monthlyFee: 0 }, {}).values.monthlyFee).toBe(0);
-    // Secret 0 beats a branch 2500: "no fee" is a brand decision, not a gap.
+    expect(resolveBranchCommercialTerms({ monthlyFee: 0 }, {}).values.monthlyFee).toBeUndefined();
+    // Secret 0 beats a stale branch 2500: "no fee" is a brand decision, not a gap.
     expect(
       resolveBranchCommercialTerms({ monthlyFee: 2500 }, { monthlyFee: 0 }).values.monthlyFee
     ).toBe(0);
   });
 
-  it("empty-string secrets fall through to the branch value", () => {
+  it("empty-string secrets do NOT fall back to a branch value", () => {
     const terms = resolveBranchCommercialTerms({ monthlyFee: 2500 }, { monthlyFee: " " });
-    expect(terms.values.monthlyFee).toBe(2500);
-    expect(terms.sources.monthlyFee).toBe("branches");
+    expect(terms.values.monthlyFee).toBeUndefined();
+    expect(terms.sources.monthlyFee).toBe("absent");
   });
 });
 
@@ -189,16 +188,17 @@ describe("loadBranchCommercialSecrets (fail-closed read)", () => {
   });
 });
 
-describe("settlement fee dual-read", () => {
-  it("is identical to the branch-only read when no secrets exist (current state)", async () => {
-    const cases = [{}, { settlementFee: 1500 }, { monthlyFee: 2500 }, { settlementFee: 0 }, { settlementFee: -50 }];
-    for (const branchData of cases) {
-      const expected = resolveSettlementFeePaise(branchData);
-      const actual = await resolveSettlementFeePaiseForBranch("b1", branchData);
-      expect({ feePaise: actual.feePaise, source: actual.source, invalid: actual.invalid }).toEqual(
-        expected
-      );
-      expect(actual.fromSecrets).toBe(false);
+describe("settlement fee canonical read", () => {
+  it("uses the documented default when neither doc configures a fee, and refuses unbacked legacy branch fees", async () => {
+    const emptyActual = await resolveSettlementFeePaiseForBranch("b1", {});
+    expect(emptyActual).toMatchObject(resolveSettlementFeePaise({}));
+    expect(emptyActual.fromSecrets).toBe(false);
+
+    for (const branchData of [{ settlementFee: 1500 }, { monthlyFee: 2500 }, { settlementFee: 0 }]) {
+      await expect(resolveSettlementFeePaiseForBranch("b1", branchData)).rejects.toMatchObject({
+        name: "SettlementError",
+        statusCode: 503,
+      });
     }
   });
 
@@ -215,12 +215,20 @@ describe("settlement fee dual-read", () => {
   });
 });
 
-describe("pricing monthly-fee dual-read", () => {
-  it("is identical with no secrets: branch monthlyFee still prices the checkout", async () => {
-    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+describe("pricing monthly-fee canonical read", () => {
+  it("reads monthlyFee from branch_secrets on migrated branch docs", async () => {
+    store.set("branches/b1", { packagingFee: 15 });
+    store.set("branch_secrets/b1", { monthlyFee: 2500 });
     const config = await resolveBranchPricingConfig("b1");
     expect(config.monthlyFeePaise).toBe(250_000);
     expect(config.monthlyFeeInvalid).toBeUndefined();
+  });
+
+  it("does NOT price from a leftover branch monthlyFee when canonical secrets lack it", async () => {
+    store.set("branches/b1", { monthlyFee: 1800, packagingFee: 15 });
+    const config = await resolveBranchPricingConfig("b1");
+    // Caller's documented default (2500), never the stale 1800 branch value.
+    expect(config.monthlyFeePaise).toBe(250_000);
   });
 
   it("a secrets monthlyFee wins over the branch value", async () => {
@@ -261,8 +269,8 @@ describe("pricing monthly-fee dual-read", () => {
       source: "branch_secrets",
     });
     expect(await resolveMonthlyFeeRawForBranch("b2", { monthlyFee: 2500 })).toEqual({
-      raw: 2500,
-      source: "branches",
+      raw: undefined,
+      source: "absent",
     });
   });
 });

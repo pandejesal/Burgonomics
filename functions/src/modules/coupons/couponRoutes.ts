@@ -3,6 +3,11 @@ import { z } from "zod";
 import type { AuthenticatedRequest } from "../../core/middleware";
 import { serviceError } from "../../core/errors";
 import { opaqueErrorBody } from "../../core/httpErrors";
+import {
+  couponAvailableQuerySchema,
+  couponListQuerySchema,
+  couponUsageQuerySchema,
+} from "../../core/validation";
 import { calculateOrderPricing } from "../payments/pricing.engine";
 import { resolveBranchId } from "../payments/branchResolver";
 import { quoteCoupon, couponMessage } from "./couponAuthority";
@@ -277,14 +282,13 @@ export async function handleListAvailableCoupons(
     // `branchId`; an unlinked/unreadable store degrades to brand-wide
     // listing (never invents a branch, never falls back to the claimed
     // branch), matching the quote preview's contract.
-    const explicitBranchId =
-      typeof req.query.branchId === "string" && req.query.branchId.trim()
-        ? req.query.branchId.trim()
-        : null;
-    const storeId =
-      typeof req.query.storeId === "string" && req.query.storeId.trim()
-        ? req.query.storeId.trim()
-        : null;
+    const queryParsed = couponAvailableQuerySchema.safeParse(req.query ?? {});
+    if (!queryParsed.success) {
+      res.status(400).json({ error: "Invalid coupon filter parameters.", code: "COUPON_INVALID" });
+      return;
+    }
+    const explicitBranchId = queryParsed.data.branchId ?? null;
+    const storeId = queryParsed.data.storeId ?? null;
     const branchId = await resolveCouponBranchId(storeId, explicitBranchId);
     const coupons = await listAvailableCoupons({
       branchId,
@@ -401,9 +405,17 @@ export async function handleCouponUsage(
   res: Response
 ): Promise<void> {
   try {
-    const code = typeof req.query.code === "string" ? req.query.code : "";
-    const limitRaw = Number(req.query.limit);
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
+    const queryParsed = couponUsageQuerySchema.safeParse(req.query ?? {});
+    if (!queryParsed.success) {
+      const invalidLimit = queryParsed.error.issues.some((issue) => issue.path[0] === "limit");
+      res.status(400).json(
+        invalidLimit
+          ? { error: "limit must be an integer between 1 and 500.", code: "COUPON_INVALID" }
+          : { error: "A valid coupon code is required.", code: "COUPON_INVALID" }
+      );
+      return;
+    }
+    const { code, limit } = queryParsed.data;
     // The service filters both the coupon and its rows to the caller's branch
     // scope; the route only proves WHO is asking.
     const usage = await listCouponUsage(code, couponActor(req), limit);
@@ -424,6 +436,11 @@ export async function handleListCoupons(
   res: Response
 ): Promise<void> {
   try {
+    const queryParsed = couponListQuerySchema.safeParse(req.query ?? {});
+    if (!queryParsed.success) {
+      res.status(400).json({ error: "Invalid coupon query parameters.", code: "COUPON_INVALID" });
+      return;
+    }
     // Scope filtering lives in the service (same ActorScope rule as the write
     // clamp): a regional account sees its own branches' coupons and NEVER a
     // brand-wide row — hidden, not an error.

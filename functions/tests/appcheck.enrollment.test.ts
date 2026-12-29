@@ -13,10 +13,11 @@ import { resolve } from "node:path";
  * only `Authorization`, exactly that failure.
  *
  * What is pinned here:
- *  1. the three customer notification routes stay de-enrolled until their
- *     client sends the header;
- *  2. the two Partner notification routes stay enrolled (its apiRequest helper
- *     always attaches the header);
+ *  1. `/orders/customerCancel` stays de-enrolled under its explicit route pins
+ *     (orders.customer-cancel-route.test.ts and orders.appcheck-enrolment.test.ts);
+ *  2. the customer notification routes and `/orders/rate` ARE enrolled now
+ *     that their clients attach `X-Firebase-AppCheck`, alongside the Partner
+ *     notification routes (partnerFunctionsApi always attaches the header);
  *  3. the source of truth: every enrolled path has a documented client that
  *     sends the header — checked by reading the app sources at their pinned
  *     heads, not by trusting a comment.
@@ -58,21 +59,24 @@ function enrolledPaths(): string[] {
 }
 
 /** Deliberately excluded routes, with the reason the file must state. */
-const DE_ENROLLED = [
+const DE_ENROLLED = ["/orders/customerCancel"];
+
+/** Routes newly enrolled in this change because their client now sends the header. */
+const NEWLY_ENROLLED = [
   "/notifications/registerToken",
   "/notifications/unregisterToken",
   "/notifications/preferences",
-  "/orders/customerCancel",
-  // Customer order ratings: same bearer-only `httpClient` client, so the
-  // attestation header arrives with the client change, not before it.
   "/orders/rate",
 ];
 
 describe("App Check enrollment matches what the clients actually send", () => {
-  it("keeps every route whose customer client sends no attestation header OUT of the list", () => {
+  it("keeps customerCancel OUT while enrolling the routes whose clients now send the header", () => {
     const list = enrolledPaths();
     for (const path of DE_ENROLLED) {
       expect(list).not.toContain(path);
+    }
+    for (const path of NEWLY_ENROLLED) {
+      expect(list).toContain(path);
     }
   });
 
@@ -93,16 +97,30 @@ describe("App Check enrollment matches what the clients actually send", () => {
     expect(comment).toMatch(/preferences/);
   });
 
-  it("the customer notifications client still sends only Authorization (the premise of the exclusion)", () => {
+  it("the customer notifications client now sends X-Firebase-AppCheck on every enrolled call", () => {
     const src = readFileSync(
       resolve(customerRoot, "src/features/notifications/services/notificationsService.ts"),
       "utf8"
     );
-    // enroll them again only together with this client change.
-    expect(src).not.toContain("X-Firebase-AppCheck");
+    expect(src).toContain("X-Firebase-AppCheck");
+    expect(src).toContain("getAppCheckToken");
     expect(src).toContain("/notifications/registerToken");
     expect(src).toContain("/notifications/unregisterToken");
     expect(src).toContain("/notifications/preferences");
+  });
+
+  it("authSetup attaches App Check on allowed httpClient calls (covering /orders/rate)", async () => {
+    const src = readFileSync(
+      resolve(customerRoot, "src/core/network/authSetup.ts"),
+      "utf8"
+    );
+    expect(src).toMatch(/x-firebase-appcheck/i);
+    expect(src).toContain("getAppCheckToken");
+    const ordersSrc = readFileSync(
+      resolve(customerRoot, "src/features/orders/services/ordersService.ts"),
+      "utf8"
+    );
+    expect(ordersSrc).toContain("httpClient.post<unknown>(`${base}/orders/rate`");
   });
 
   it("the Partner api helper does attach the header, so its routes stay safe", () => {

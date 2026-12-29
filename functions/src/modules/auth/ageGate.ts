@@ -10,8 +10,15 @@ import { db } from "../../core/firebase";
  * stored `dateOfBirth` cannot be verified (malformed string, invalid calendar
  * date, future date, or unexpected type). Read failures fail closed with 503.
  *
- * Missing/null/empty `dateOfBirth` is allowed because profile DOB collection
- * is optional; changing that policy requires an owner decision.
+ * Write-once ownership (P-74 hardening): Firestore rules deny client writes to
+ * `dateOfBirth` on `customers/{uid}` and `users/{uid}`; the only writer is the
+ * server route `POST /auth/dateOfBirth`, which sets it atomically on both docs
+ * and refuses with 409 `DOB_ALREADY_SET` once a valid DOB exists. A minor can
+ * therefore no longer omit-then-clear or rewrite a stored DOB to bypass this gate.
+ *
+ * Missing/null/empty `dateOfBirth` is still ALLOWED at checkout for launch:
+ * the owner has not mandated age collection at checkout. Making DOB mandatory
+ * before ordering/payment is the remaining owner policy decision.
  *
  * `verifyPayment` is intentionally NOT gated here because it reconciles
  * payments that the gateway may already have captured; blocking it would

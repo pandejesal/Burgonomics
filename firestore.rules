@@ -491,18 +491,20 @@ service cloud.firestore {
     // flow ever writes. The ledger (not the profile) is the authority the
     // customer app renders, so an unbacked balance was a customer-visible
     // false balance.
+    // P-74: `dateOfBirth` is server-owned (write-once via POST /auth/dateOfBirth)
+    // so a client cannot omit, clear or rewrite it around the checkout age gate.
     function customerServerOwnedKeys() {
       return [
         'loyaltyPoints', 'grillCoins', 'role', 'isStaff', 'isBrandOwner',
         'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner',
-        'phone', 'email', 'createdAt'
+        'phone', 'email', 'createdAt', 'dateOfBirth'
       ];
     }
 
     function customerClientWritableKeys() {
       return [
         'customerId', 'id', 'name', 'fullName', 'displayName',
-        'photoUrl', 'avatar', 'dateOfBirth', 'dietaryPreference', 'vegOnly',
+        'photoUrl', 'avatar', 'dietaryPreference', 'vegOnly',
         'preferences', 'addresses', 'favoriteBranchId', 'favoriteBranchName',
         'favoriteCity', 'favorites', 'whatsappOptIn', 'marketingOptIn', 'updatedAt'
       ];
@@ -602,7 +604,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isUser(userId) || isAdmin();
       allow create: if isUser(userId)
-        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin'])
+        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'dateOfBirth'])
         // First token link is server-stamped by POST /notifications/registerToken.
         && !request.resource.data.keys().hasAny(['fcmTokens'])
         && profileNamesAreNotReserved(request.resource.data);
@@ -618,9 +620,9 @@ service cloud.firestore {
       // client-asserted `pinSet`/`hashedPin` must never be writable.
       // P-69: `phone`/`phoneVerifiedAt` are server-owned on update (matches
       // `customers/{customerId}`); first-sign-in `allow create` stays intact.
-      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt']) && profileUpdatedNamesAreNotReserved()) || (
+      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt', 'dateOfBirth']) && profileUpdatedNamesAreNotReserved()) || (
         isUser(userId)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt', 'dateOfBirth'])
         && fcmTokensRemovalOnly()
         && profileUpdatedNamesAreNotReserved()
       );
