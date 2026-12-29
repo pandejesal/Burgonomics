@@ -156,7 +156,100 @@ export function assertBrandTierCeiling(
     (callerClaims as { role?: unknown } | null | undefined)?.role ?? ""
   ).trim();
   if (callerRole === "brand_owner") return;
-  throw new Error("Permission denied: only a Brand Owner can grant a brand-level role.");
+  throw Object.assign(
+    new Error("Permission denied: only a Brand Owner can grant a brand-level role."),
+    { statusCode: 403 }
+  );
+}
+
+export const CANNOT_REMOVE_LAST_BRAND_OWNER = "CANNOT_REMOVE_LAST_BRAND_OWNER";
+const BRAND_OWNER_FLOOR_QUERY_LIMIT = 50;
+
+/**
+ * Typed 403 for acting on an existing brand_owner without a brand_owner caller.
+ * Keeps `assertBrandTierCeiling`'s `Permission denied` phrasing (message-sniffing
+ * HTTP mappers and existing tests key on it) alongside explicit statusCode/code.
+ */
+export function brandOwnerTargetForbiddenError(): Error & {
+  statusCode: number;
+  code: string;
+} {
+  return Object.assign(
+    new Error(
+      "Permission denied: only a Brand Owner can change, revoke, or suspend an existing Brand Owner."
+    ),
+    { statusCode: 403, code: "FORBIDDEN" }
+  );
+}
+
+/**
+ * Typed 409 conflict: removing/deactivating the sole remaining active
+ * `brand_owner` would lock the brand out of ever minting another one (only a
+ * `brand_owner` may grant that role).
+ */
+export function lastBrandOwnerConflictError(): Error & {
+  statusCode: number;
+  code: string;
+} {
+  return Object.assign(
+    new Error(
+      "Conflict: at least one active Brand Owner must remain; promote or activate another Brand Owner first."
+    ),
+    { code: CANNOT_REMOVE_LAST_BRAND_OWNER, statusCode: 409 }
+  );
+}
+
+/**
+ * Whether at least one OTHER active `brand_owner` exists besides `excludeUid`.
+ * Must be called INSIDE the caller's transaction BEFORE any writes: `read` is
+ * `tx.get` (bound to the transaction snapshot, including query reads), with a
+ * plain `.get()` fallback for shims without `runTransaction`.
+ *
+ * Single-field equality `admins.role == 'brand_owner'` needs no composite index.
+ * Active semantics mirror `staffSuspension.ts`'s actor-active check and
+ * `middleware.ts` (`requireRole` + `isAccountActive`): registry row not flagged
+ * `active === false` AND authoritative `users/{uid}` profile exists with
+ * `active === true`. An inactive/suspended owner cannot wield brand authority
+ * and therefore cannot count as the surviving floor owner.
+ */
+export async function hasOtherActiveBrandOwner(
+  read: (refOrQuery: any) => Promise<any>,
+  excludeUid: string
+): Promise<boolean> {
+  const adminsCol: any = db.collection("admins");
+  if (typeof adminsCol?.where !== "function") {
+    // Fail closed: never certify a surviving owner from an unreadable registry.
+    return false;
+  }
+  let query: any = adminsCol.where("role", "==", "brand_owner");
+  if (query && typeof query.limit === "function") {
+    query = query.limit(BRAND_OWNER_FLOOR_QUERY_LIMIT);
+  }
+  if (!query || typeof query.get !== "function") return false;
+  let snap = await read(query);
+  // Some Admin-SDK test doubles implement tx.get only for DocumentReference and
+  // return a doc-shaped snapshot for a Query. Detect that and issue query.get()
+  // (still before any transaction write) instead of misreading it as 0 owners.
+  if (!snap || !Array.isArray(snap.docs)) {
+    snap = await query.get();
+  }
+  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+  for (const doc of docs) {
+    const id =
+      (typeof doc?.id === "string" && doc.id) ||
+      (typeof doc?.ref?.id === "string" && doc.ref.id) ||
+      "";
+    if (!id || id === excludeUid) continue;
+    const data = typeof doc?.data === "function" ? doc.data() : null;
+    if (data?.role !== "brand_owner" || data?.active === false) continue;
+    const profileSnap = await read(db.collection("users").doc(id));
+    const profileData =
+      profileSnap?.exists && typeof profileSnap.data === "function"
+        ? profileSnap.data()
+        : null;
+    if (profileSnap?.exists && profileData?.active === true) return true;
+  }
+  return false;
 }
 
 export interface SetClaimsResult {
@@ -633,6 +726,44 @@ export async function setUserCustomClaims(
         profileSnap?.exists && typeof profileSnap.data === "function"
           ? profileSnap.data()
           : null;
+
+      // Current-role guards (not just the requested new role): demoting or
+      // revoking an existing brand_owner used to bypass assertBrandTierCeiling
+      // entirely because it only inspected `validatedRole`.
+      const currentAdminRole =
+        typeof adminData?.role === "string" ? adminData.role.trim() : "";
+      let canonicalCurrentAdminRole = currentAdminRole;
+      if (currentAdminRole) {
+        try {
+          canonicalCurrentAdminRole = validateAndNormalizeRole(currentAdminRole);
+        } catch {
+          canonicalCurrentAdminRole = currentAdminRole;
+        }
+      }
+      if (canonicalCurrentAdminRole === "brand_owner") {
+        // 1) Only a brand_owner caller may change/revoke an existing brand_owner
+        //    (a developer actor is refused 403, even when demoting to a non-brand role).
+        if (
+          options?.internal !== true &&
+          String((caller as any)?.role ?? "").trim() !== "brand_owner"
+        ) {
+          throw brandOwnerTargetForbiddenError();
+        }
+        // 2) Last-active-brand_owner floor, atomic with the registry write:
+        //    demoting/revoking away the brand_owner role must leave >=1 OTHER
+        //    active brand_owner behind. All reads stay before any tx write.
+        if (validatedRole !== "brand_owner") {
+          const targetCurrentlyActive =
+            adminData?.active !== false &&
+            !!profileSnap?.exists &&
+            profileData?.active === true;
+          if (targetCurrentlyActive) {
+            const hasOther = await hasOtherActiveBrandOwner(read, targetUid);
+            if (!hasOther) throw lastBrandOwnerConflictError();
+          }
+        }
+      }
+
       const previousScope = scopeSnapshotFrom(adminData ?? profileData ?? {}, adminData ? profileData : undefined);
 
       if (!profileSnap?.exists) {

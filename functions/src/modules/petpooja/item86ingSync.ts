@@ -4176,6 +4176,74 @@ export async function handlePetpoojaWebhookDetailed(
     },
   };
 
+  /**
+   * Resolve POS-cancel refund facts identically for the transaction pre-check,
+   * the no-transaction fallback pre-check, and `planStatusUpdate`, so the
+   * candidate check and the planner can never disagree on a document.
+   *
+   * Storage-shape fallbacks mirror canonical sibling readers:
+   * - payment id: `cancelRefundObligation.ts:153-157` (`paymentIdOf`),
+   *   `razorpay.service.ts:4404-4405` and `webhookHandler.ts:1057-1060` read
+   *   `payment?.razorpayPaymentId ?? order["payment.razorpayPaymentId"]`; trimmed
+   *   non-empty string like `paymentIdOf`.
+   * - already-refunded status: `deliveryOtp.ts:130` reads
+   *   `[order.refundStatus, payment.refundStatus, order["payment.refundStatus"]]`,
+   *   lower-cased/trimmed like `settlementMath.ts:599-603` (`refundStatusOf`);
+   *   `payment.refunded === true` matches `cancelRefundObligation.ts:337`.
+   * - amount: keep `payment.amount` first (existing POS row convention), then
+   *   server capture truth `payment.capturedAmountPaise` /
+   *   `order["payment.capturedAmountPaise"]` (`cancelRefundObligation.ts:147-151`,
+   *   `razorpay.service.ts:3258-3261`), then the unchanged `pricing.grandTotal`
+   *   fallback (or null → `awaiting_amount_reconciliation`).
+   */
+  const resolvePosCancelPaymentFacts = (
+    order: Record<string, any>,
+  ): {
+    paymentId: string;
+    alreadyRefunded: boolean;
+    amountPaise: number | null;
+  } => {
+    const payment = order?.payment;
+    const rawPaymentId =
+      payment?.razorpayPaymentId ?? order?.["payment.razorpayPaymentId"] ?? "";
+    const paymentId = typeof rawPaymentId === "string" ? rawPaymentId.trim() : "";
+
+    const alreadyRefunded =
+      payment?.refunded === true ||
+      [
+        order?.refundStatus,
+        payment?.refundStatus,
+        order?.["payment.refundStatus"],
+      ].some(
+        (value) =>
+          typeof value === "string" && value.trim().toLowerCase() === "refunded",
+      );
+
+    const nestedCaptured = payment?.capturedAmountPaise;
+    const dottedCaptured = order?.["payment.capturedAmountPaise"];
+    const capturedPaise =
+      typeof nestedCaptured === "number" &&
+      Number.isFinite(nestedCaptured) &&
+      nestedCaptured > 0
+        ? Math.round(nestedCaptured)
+        : typeof dottedCaptured === "number" &&
+            Number.isFinite(dottedCaptured) &&
+            dottedCaptured > 0
+          ? Math.round(dottedCaptured)
+          : null;
+
+    const amountPaise =
+      typeof payment?.amount === "number"
+        ? payment.amount
+        : capturedPaise !== null
+          ? capturedPaise
+          : typeof order?.pricing?.grandTotal === "number"
+            ? Math.round(order.pricing.grandTotal * 100)
+            : null;
+
+    return { paymentId, alreadyRefunded, amountPaise };
+  };
+
   interface PlanStatusUpdateParams {
     freshOrderData: Record<string, any>;
     payload: any;
@@ -4589,21 +4657,9 @@ export async function handlePetpoojaWebhookDetailed(
         "Cancelled by kitchen operator in Petpooja POS";
 
       if (!untrusted) {
-        const payment = freshOrderData.payment;
-        const alreadyRefunded =
-          freshOrderData.refundStatus === "refunded" ||
-          payment?.refunded === true;
-        if (
-          payment?.razorpayPaymentId &&
-          !alreadyRefunded &&
-          !hasExistingPendingRefund
-        ) {
-          const amountPaise =
-            typeof payment?.amount === "number"
-              ? payment.amount
-              : typeof freshOrderData.pricing?.grandTotal === "number"
-                ? Math.round(freshOrderData.pricing.grandTotal * 100)
-                : null;
+        const { paymentId, alreadyRefunded, amountPaise } =
+          resolvePosCancelPaymentFacts(freshOrderData);
+        if (paymentId && !alreadyRefunded && !hasExistingPendingRefund) {
           refundData = {
             // Canonical machine-row identity, mirroring the row
             // cancelRefundObligation writes: consumers key off these fields
@@ -4614,8 +4670,8 @@ export async function handlePetpoojaWebhookDetailed(
             id: `refund_pos_cancel_${resolvedOrderId}`,
             orderId: resolvedOrderId,
             branchId: freshOrderData.branchId ?? null,
-            paymentId: payment.razorpayPaymentId,
-            razorpayPaymentId: payment.razorpayPaymentId,
+            paymentId,
+            razorpayPaymentId: paymentId,
             amountPaise,
             currency: "INR",
             reason: "POS_CANCELLED",
@@ -4638,7 +4694,19 @@ export async function handlePetpoojaWebhookDetailed(
           // NESTED map, not a dotted key: `set(..., {merge:true})` treats a
           // dotted key as a literal field name, so the real
           // `payment.refundStatus` readers never saw the pending marker.
+          // Canonical nested write mirrors `cancelRefundObligation.ts:756-770`,
+          // `razorpay.service.ts:5775-5780` and `webhookHandler.ts:2923-2932`;
+          // the staff refund queue reads `order.payment?.refundStatus`
+          // (`refundRequests.ts:477`). Carrying the fresh nested map keeps the
+          // write identical under recursive merge and shallow-spread harnesses,
+          // while the legacy literal `"payment.razorpayPaymentId"` field is left
+          // untouched.
           updateData.payment = {
+            ...(freshOrderData.payment &&
+            typeof freshOrderData.payment === "object" &&
+            !Array.isArray(freshOrderData.payment)
+              ? freshOrderData.payment
+              : {}),
             ...(updateData.payment && typeof updateData.payment === "object"
               ? updateData.payment
               : {}),
@@ -4721,11 +4789,9 @@ export async function handlePetpoojaWebhookDetailed(
         .doc(`refund_pos_cancel_${resolvedOrderId}`);
 
       if (canonicalStatus === "cancelled" && !untrusted) {
-        const payment = freshOrderData.payment;
-        const alreadyRefunded =
-          freshOrderData.refundStatus === "refunded" ||
-          payment?.refunded === true;
-        if (payment?.razorpayPaymentId && !alreadyRefunded) {
+        const { paymentId, alreadyRefunded } =
+          resolvePosCancelPaymentFacts(freshOrderData);
+        if (paymentId && !alreadyRefunded) {
           const existingRefundSnap = await tx.get(refundDocRef);
           hasExistingPendingRefund = existingRefundSnap.exists;
           if (!hasExistingPendingRefund) {
@@ -4989,11 +5055,9 @@ export async function handlePetpoojaWebhookDetailed(
       .doc(`refund_pos_cancel_${resolvedOrderId}`);
 
     if (canonicalStatus === "cancelled" && !untrusted) {
-      const payment = freshOrderData.payment;
-      const alreadyRefunded =
-        freshOrderData.refundStatus === "refunded" ||
-        payment?.refunded === true;
-      if (payment?.razorpayPaymentId && !alreadyRefunded) {
+      const { paymentId, alreadyRefunded } =
+        resolvePosCancelPaymentFacts(freshOrderData);
+      if (paymentId && !alreadyRefunded) {
         try {
           const existingRefundSnap = await refundDocRef.get();
           hasExistingPendingRefund = existingRefundSnap.exists;

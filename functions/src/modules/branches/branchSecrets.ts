@@ -967,11 +967,35 @@ export async function writeBranchBankDetails(
 ): Promise<void> {
   if (!branchId || typeof branchId !== "string") throw new Error("branchId is required");
   if (!actorUid || typeof actorUid !== "string") throw new Error("actorUid is required");
-  await db.collection(BRANCH_SECRETS).doc(branchId).set(
+
+  const beneficiaryName = details.beneficiaryName.trim();
+  const accountNumber = details.accountNumber.trim();
+  const ifsc = details.ifsc.trim().toUpperCase();
+
+  const ref = db.collection(BRANCH_SECRETS).doc(branchId);
+  const existingSnap = await ref.get();
+  const existing =
+    existingSnap?.exists && existingSnap.data()
+      ? (existingSnap.data() as Record<string, unknown>)
+      : null;
+  const unchanged =
+    existing !== null &&
+    existing.beneficiaryName === beneficiaryName &&
+    existing.accountNumber === accountNumber &&
+    existing.ifsc === ifsc;
+
+  // Re-saving identical bank details must NOT restart the 24h payout
+  // cooling-off or invalidate the existing RazorpayX fund account binding.
+  if (unchanged) {
+    await ref.set({ beneficiaryName, accountNumber, ifsc }, { merge: true });
+    return;
+  }
+
+  await ref.set(
     {
-      beneficiaryName: details.beneficiaryName,
-      accountNumber: details.accountNumber,
-      ifsc: details.ifsc,
+      beneficiaryName,
+      accountNumber,
+      ifsc,
       // A changed account invalidates any previous RazorpayX fund account.
       // Payout/fund-account creation is a DIFFERENT lane; this only clears a
       // stale binding so a future payout cannot reuse credentials now replaced.

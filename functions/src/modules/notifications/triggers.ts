@@ -502,6 +502,142 @@ export const onOrderCreatedNotificationTrigger = onDocumentCreated(
   }
 );
 
+const CUSTOMER_STATUS_NOTIFIED_KEYS_FIELD = "customerStatusNotifiedKeys";
+const CUSTOMER_STATUS_MAX_KEYS = 32;
+/** Lifecycle order for legacy `customerStatusNotifiedKey` marker comparisons. */
+const CUSTOMER_STATUS_RANK: Record<string, number> = {
+  PLACED: 0,
+  ORDER_PLACED: 0,
+  PENDING: 0,
+  CONFIRMED: 1,
+  ACCEPTED: 1,
+  PREPARING: 2,
+  READY: 3,
+  READY_FOR_PICKUP: 3,
+  READY_TO_SERVE: 3,
+  OUT_FOR_DELIVERY: 4,
+  DELIVERED: 5,
+  COMPLETED: 5,
+  CANCELLED: 6,
+  CANCELED: 6,
+};
+
+function customerStatusRank(code: string): number | null {
+  const rank = CUSTOMER_STATUS_RANK[code.trim().toUpperCase()];
+  return typeof rank === "number" ? rank : null;
+}
+
+function transitionKeyTargetRank(key: string): number | null {
+  const target = key.includes("->") ? key.slice(key.lastIndexOf("->") + 2) : key;
+  return customerStatusRank(target);
+}
+
+function notifiedStatusKeysOf(order: any): string[] {
+  const stored = order?.[CUSTOMER_STATUS_NOTIFIED_KEYS_FIELD];
+  if (!Array.isArray(stored)) return [];
+  return stored.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+}
+
+/**
+ * `fresh` is read from committed state NOW, so it is at least as new as the
+ * event's `after` snapshot. A non-matching current status (or a terminal live
+ * state for a non-terminal push) means this event is stale.
+ */
+function customerStatusPushSuperseded(
+  freshOrder: any,
+  targetStatusCode: string,
+  afterIsTerminal: boolean
+): boolean {
+  if (!freshOrder || typeof freshOrder !== "object") return false;
+  if (isTerminalOrder(freshOrder) && !afterIsTerminal) return true;
+  const freshCode = orderStatusCodeOf(freshOrder);
+  return freshCode !== "" && freshCode !== targetStatusCode;
+}
+
+/**
+ * Atomic per-transition claim for the generic customer status push. The key
+ * ledger dedupes non-consecutive replays (`A->B`, then `B->C`, then `A->B`),
+ * while the legacy string marker is still written and never regresses to an
+ * older-ranked target. Fresh order status is re-checked inside the transaction
+ * so a cancel committed after the initial read blocks the stale send.
+ */
+async function claimCustomerStatusPush(
+  orderId: string,
+  notifiedKey: string,
+  targetStatusCode: string,
+  afterIsTerminal: boolean
+): Promise<boolean> {
+  const firestore: any = db as any;
+  const ref: any = db.collection("orders").doc(orderId);
+  if (typeof firestore?.runTransaction !== "function") {
+    try {
+      if (typeof ref?.get === "function") {
+        const snap = await ref.get();
+        const data = snap?.exists === false ? null : snap?.data?.() || null;
+        if (customerStatusPushSuperseded(data, targetStatusCode, afterIsTerminal)) return false;
+        if (
+          data &&
+          (data.customerStatusNotifiedKey === notifiedKey ||
+            notifiedStatusKeysOf(data).includes(notifiedKey))
+        ) {
+          return false;
+        }
+        if (typeof ref?.set === "function") {
+          const keys = notifiedStatusKeysOf(data).filter((k) => k !== notifiedKey);
+          keys.push(notifiedKey);
+          await ref.set(
+            {
+              customerStatusNotifiedKey: notifiedKey,
+              customerStatusNotifiedAtMs: Date.now(),
+              [CUSTOMER_STATUS_NOTIFIED_KEYS_FIELD]: keys.slice(-CUSTOMER_STATUS_MAX_KEYS),
+            },
+            { merge: true }
+          );
+        }
+      }
+    } catch {
+      // Best-effort fallback when transactions are unavailable (legacy fakes).
+    }
+    return true;
+  }
+
+  try {
+    return await firestore.runTransaction(async (tx: any) => {
+      const snap = await tx.get(ref);
+      const data = snap?.exists === false ? null : snap?.data?.() || null;
+      if (customerStatusPushSuperseded(data, targetStatusCode, afterIsTerminal)) return false;
+      const existingKeys = notifiedStatusKeysOf(data);
+      if (data && (data.customerStatusNotifiedKey === notifiedKey || existingKeys.includes(notifiedKey))) {
+        return false;
+      }
+      const nextKeys = [...existingKeys.filter((k) => k !== notifiedKey), notifiedKey].slice(
+        -CUSTOMER_STATUS_MAX_KEYS
+      );
+      const existingMarker = typeof data?.customerStatusNotifiedKey === "string"
+        ? data.customerStatusNotifiedKey
+        : "";
+      const existingRank = transitionKeyTargetRank(existingMarker);
+      const nextRank = customerStatusRank(targetStatusCode);
+      const advanceMarker =
+        !existingMarker ||
+        (nextRank !== null && (existingRank === null || nextRank >= existingRank));
+      const payload: Record<string, any> = {
+        [CUSTOMER_STATUS_NOTIFIED_KEYS_FIELD]: nextKeys,
+      };
+      if (advanceMarker) {
+        payload.customerStatusNotifiedKey = notifiedKey;
+        payload.customerStatusNotifiedAtMs = Date.now();
+      }
+      tx.set(ref, payload, { merge: true });
+      return true;
+    });
+  } catch {
+    // Fail open on transaction faults: a transient read/tx error must not
+    // silently drop a genuine customer update.
+    return true;
+  }
+}
+
 /**
  * Order status-change side effects, in order:
  *   1. customer status notification (unchanged),
@@ -679,32 +815,50 @@ export async function handleOrderStatusChanged(
 
   const customerId = after.customerId || after.userId || after.customer?.id;
 
-  // Exactly-once receipt for the GENERIC status push: Firestore delivers
-  // events at-least-once, so a redelivered transition used to send the same
-  // push again AND write a second inbox row (double unread). The marker is
-  // read from the FRESH document (a redelivered event carries the old image).
-  const notifiedKey = `${beforeStatusCode}->${afterStatusCode}`;
+  // Exactly-once claim for the GENERIC status push: Firestore delivers
+  // events at-least-once, and a redelivered OLDER transition can arrive after
+  // a newer one completed. Compare against the FRESH committed status and
+  // atomically record every claimed transition key before sending.
+  const targetStatusCode = String(afterStatusCode || "").trim().toUpperCase();
+  const beforeCodeNormalized = String(beforeStatusCode || "").trim().toUpperCase();
+  const afterIsTerminal = isTerminalOrder({ status: after?.status });
+  const notifiedKey = `${beforeCodeNormalized}->${targetStatusCode}`;
   let alreadyNotified = false;
   if (typeof db.collection === "function") {
     try {
       const fresh = await db.collection("orders").doc(orderId).get();
+      const freshData =
+        fresh?.exists === false
+          ? null
+          : ((fresh?.data?.() as Record<string, any> | undefined) ?? null);
       alreadyNotified =
-        fresh.exists &&
-        (fresh.data() as Record<string, any> | undefined)?.customerStatusNotifiedKey ===
-          notifiedKey;
+        customerStatusPushSuperseded(freshData, targetStatusCode, afterIsTerminal) ||
+        (!!freshData &&
+          (freshData.customerStatusNotifiedKey === notifiedKey ||
+            notifiedStatusKeysOf(freshData).includes(notifiedKey)));
     } catch {
-      // Fail open: a unreadable marker must not withhold a real update.
+      // Fail open: an unreadable marker must not withhold a real update.
     }
   }
 
   if (isNotifiableCustomer(customerId) && !alreadyNotified) {
-
     try {
       // Fetch customer FCM tokens if Firestore db is available
       if (typeof db.collection === "function") {
         const userDoc = await db.collection("users").doc(customerId).get();
         const userData = userDoc.data();
         const fcmTokens: string[] = userData?.fcmTokens || [];
+
+        // Claim AFTER the user-doc read and BEFORE any send: this transaction
+        // re-reads orders/{orderId}, so a cancel committed while we awaited
+        // userDoc (or a concurrent same-key invocation) suppresses this send.
+        const claimed = await claimCustomerStatusPush(
+          orderId,
+          notifiedKey,
+          targetStatusCode,
+          afterIsTerminal
+        );
+        if (!claimed) return;
 
         const sampleToken = fcmTokens[0] || "";
         const updateMessage = buildCustomerOrderUpdateMessage(
@@ -750,19 +904,9 @@ export async function handleOrderStatusChanged(
           customerId,
           { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
         );
-        // Receipt AFTER a successful send (a failure leaves it unset so the
-        // delivery retry can still notify once).
-        await db
-          .collection("orders")
-          .doc(orderId)
-          .set(
-            {
-              customerStatusNotifiedKey: notifiedKey,
-              customerStatusNotifiedAtMs: Date.now(),
-            },
-            { merge: true }
-          )
-          .catch(() => undefined);
+        // Receipt was claimed atomically BEFORE the send (including the legacy
+        // `customerStatusNotifiedKey` string marker), so no post-send write can
+        // regress a newer marker.
       }
     } catch (err: any) {
       // Never interpolate raw customerId into log text (PII boundary).
@@ -1176,6 +1320,11 @@ async function claimDeliveryMirrorPush(
     return await firestore.runTransaction(async (tx: any) => {
       const snap = await tx.get(ref);
       const data = snap?.data?.() || {};
+      // A cancel/delivered commit between the pre-check and this transaction
+      // must block the rider push and must NOT write a claim marker.
+      if (snap?.exists !== false && isTerminalOrder(data)) {
+        return { claimed: false };
+      }
       if (deliveredMirrorKeysOf(data).has(transitionKey)) {
         return { claimed: false };
       }
@@ -1278,6 +1427,8 @@ export async function handleOrderDeliveryMirrorChange(
     // whenever the payload itself carries the keys.
   }
   if (!currentOrder) currentOrder = after;
+  // The event's `after` may predate a cancel/terminal commit; honour the live doc.
+  if (isTerminalOrder(currentOrder)) return;
   const deliveredKeys = deliveredMirrorKeysOf(currentOrder);
   for (const key of deliveredMirrorKeysOf(after)) deliveredKeys.add(key);
   const currentMarker = String(currentOrder?.orderNotificationMirror ?? "").trim().toLowerCase();
@@ -1309,6 +1460,22 @@ export async function handleOrderDeliveryMirrorChange(
   try {
     const userDoc = await db.collection("users").doc(customerId).get();
     const fcmTokens: string[] = userDoc?.data?.()?.fcmTokens || [];
+    // Final cheap read after the user-doc await (and covering environments
+    // whose transaction fallback is best-effort): a cancel that landed after
+    // the claim must still suppress the rider push.
+    try {
+      const latest = await db.collection("orders").doc(orderId).get();
+      if (
+        latest?.exists !== false &&
+        typeof latest?.data === "function" &&
+        isTerminalOrder(latest.data())
+      ) {
+        await clearDeliveryMirrorClaim(orderId);
+        return;
+      }
+    } catch {
+      // The in-transaction terminal check already guarded the claim.
+    }
     const customer = { id: orderId, orderNumber, fulfillmentType: after?.fulfillment || "delivery" };
     const message = buildCustomerOrderUpdateMessage(fcmTokens[0] || "", customer, "OUT_FOR_DELIVERY");
     // The shared sender persists the inbox row BEFORE FCM, so a customer with no

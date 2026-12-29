@@ -63,6 +63,10 @@ const cheeseGroups = [
   {
     id: "g_addons",
     name: "Add-ons",
+    // Client maps an omitted maxSelections to max(min, 1) = 1 (single-select);
+    // this multi-option group declares the cap it was written to exercise.
+    minSelections: 0,
+    maxSelections: 2,
     options: [
       { id: "opt_cheese", name: "Cheese", price: 30 },
       { id: "opt_sauce", name: "Sauce", price: 15 },

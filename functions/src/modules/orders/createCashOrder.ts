@@ -471,6 +471,11 @@ export async function createCashOrder(
           // (`inStock:true, isAvailable:false`); refuse any sibling `false`.
           product.isAvailable === false ||
           product.available === false ||
+          // POS tombstones beat a stale `inStock: true` from menuSyncWebhook
+          // (soldOutTimer.scheduler isPosDelisted parity).
+          product.delistedFromPos === true ||
+          product.ghostRetired === true ||
+          product.deleted === true ||
           typeof product.price !== "number" ||
           !Number.isFinite(product.price) ||
           product.price < 0 ||

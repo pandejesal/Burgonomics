@@ -939,7 +939,10 @@ describe("Petpooja POS Bridge Service", () => {
       const line = info.OrderItem.details[0];
       expect(line.name).toBe("Bad Burger Now");
       expect(line.description).toBe("extra cheese now");
-      expect(info.Order.details.description).toBe("no onion");
+      // Order-level note stays first and verbatim; the item-level note is now
+      // also mirrored onto Order.description because Petpooja prints no
+      // OrderItem.description on the KOT.
+      expect(info.Order.details.description).toBe("no onion; 1x Bad Burger Now: extra cheese now");
       expect(info.Order.details.table_no).toBe("T-1 EVIL");
       expect(info.Customer.details.name).toBe("Evil Name");
       expect(info.Customer.details.address).toBe("Line1 Injected, Line2, Surat, 395007");

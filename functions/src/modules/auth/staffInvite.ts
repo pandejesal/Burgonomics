@@ -146,10 +146,15 @@ export async function inviteStaffMember(
     reusedAccount = existing as ExistingAuthUser;
   } catch (err: any) {
     if (err?.code !== "auth/user-not-found") throw err;
+    // SECURITY: bind staff Auth accounts by EMAIL only. `input.phone` is only
+    // regex-validated E.164 with no OTP proof; attaching it as Auth
+    // `phoneNumber` would make an unverified phone a live sign-in identifier
+    // for a staff-privileged uid (or fail the invite with
+    // `auth/phone-number-already-exists` when the number belongs to someone
+    // else). Phone is stored on the Firestore profile below for contact only.
     const created = await auth.createUser({
       email: input.email,
       displayName: input.name,
-      ...(input.phone ? { phoneNumber: input.phone } : {}),
     });
     uid = created.uid;
     invited = true;

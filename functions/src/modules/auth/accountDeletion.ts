@@ -26,9 +26,9 @@ const LIVE_ORDER_CODES: ReadonlySet<string> = new Set([
   "IN_TRANSIT",
 ]);
 
-/** One bound for the live-order probe; a history longer than this still has
- *  every recent order in range, and PII deferral (see accountAnonymisation)
- *  keeps a missed live order safe either way. */
+/** One bound for the live-order probe (no orderBy: doc-id order, not recency).
+ *  For histories above this bound a live order can fall outside the window;
+ *  PII deferral (see accountAnonymisation) keeps its PII safe until it closes. */
 export const ACCOUNT_DELETION_LIVE_ORDER_SCAN = 50;
 
 /** True while the order still needs the customer's name/phone/address. */

@@ -228,6 +228,14 @@ export function computeItemUnitPrice(item: PricingLineItem): number {
 }
 
 /** Branch config (royalty/packaging) lives in the shared helper. */
+/** Catalog option identity shared by selection validation and price lookup. */
+function catalogOptionId(option: any): string {
+  return (
+    String(option?.id ?? "").trim() ||
+    String(option?.optionId ?? "").trim()
+  );
+}
+
 /**
  * PAY-16: builds { optionId → catalog price } from a product document's
  * `customizations` groups (the exact data the customer app maps in
@@ -242,7 +250,7 @@ export function catalogOptionPrices(
   for (const group of productCustomizations) {
     const options = Array.isArray(group?.options) ? group.options : [];
     for (const option of options) {
-      const id = String(option?.id ?? option?.optionId ?? "").trim();
+      const id = catalogOptionId(option);
       if (!id) continue;
       const raw = option?.price;
       const price = typeof raw === "number" ? raw : Number(raw ?? 0);
@@ -305,10 +313,12 @@ export function validateOptionSelections(
     const options: any[] = Array.isArray(group.options) ? group.options : [];
     const groupId = String(group.id ?? "");
     const selectedInGroup = options.filter((option) =>
-      selectedIds.has(String(option?.id ?? option?.optionId ?? "").trim())
+      selectedIds.has(catalogOptionId(option))
     );
 
-    const minSelections = Number(group.minSelections) || 0;
+    // Client min parity (menuService.mapToCustomizationGroups).
+    const minSelections =
+      Number(group.minSelections ?? group.minSelect ?? 0) || 0;
     const required = minSelections > 0 || group.required === true;
     if (required && selectedInGroup.length === 0) {
       throw itemOptionError(
@@ -328,10 +338,21 @@ export function validateOptionSelections(
       );
     }
 
-    const maxSelections = Number(group.maxSelections);
+    // Client effective-max parity (menuService.ts:132-138 + customizerSelection):
+    //   min = Number(group.minSelections ?? group.minSelect ?? 0) || 0
+    //   rawMax = Number(group.maxSelections ?? group.maxSelect ?? 0) || 0
+    //   max = rawMax > 0 ? rawMax : Math.max(min, 1)
+    //   selection = max > 1 ? "multi" : "single" (single caps at 1; multi caps
+    //   at floor(max), or unlimited when max is Infinity).
+    // So absent, zero, negative or NaN maxSelections is NOT unlimited: it
+    // resolves to Math.max(min, 1) on the customer menu too.
+    const rawMax =
+      Number(group.maxSelections ?? group.maxSelect ?? 0) || 0;
+    const clientMax = rawMax > 0 ? rawMax : Math.max(minSelections, 1);
+    const maxSelections =
+      clientMax > 1 ? Math.floor(clientMax) : 1;
     if (
       Number.isFinite(maxSelections) &&
-      maxSelections > 0 &&
       selectedInGroup.length > maxSelections
     ) {
       throw itemOptionError(
@@ -341,8 +362,24 @@ export function validateOptionSelections(
       );
     }
 
+    // Client `outOfStock` flag parity (menuService.ts:141-166): strict `===
+    // false` / `=== true` checks only — an omitted `inStock` or `available` is
+    // NOT treated as out of stock on the customer menu either. Group flags
+    // mark every option in the group out of stock.
+    const groupUnavailable =
+      group.isAvailable === false ||
+      group.inStock === false ||
+      group.available === false ||
+      group.disabled === true;
     for (const option of selectedInGroup) {
-      if (option?.isAvailable === false) {
+      if (
+        groupUnavailable ||
+        option?.isAvailable === false ||
+        option?.outOfStock === true ||
+        option?.inStock === false ||
+        option?.available === false ||
+        option?.disabled === true
+      ) {
         throw itemOptionError(
           "ITEM_OPTION_UNAVAILABLE",
           itemName,
@@ -577,6 +614,10 @@ export interface SnapshotProduct {
   price: number;
   /** Sellable ONLY when explicitly `true` — the engine's fail-closed rule. */
   inStock: unknown;
+  /** POS tombstones (soldOutTimer.scheduler isPosDelisted): any `true` blocks sale. */
+  delistedFromPos?: boolean;
+  ghostRetired?: boolean;
+  deleted?: boolean;
   /** The product's own option groups, when the doc carries them (PAY-16). */
   customizations?: any[];
 }
@@ -742,7 +783,14 @@ export function computeSnapshotPricing(
     }
     // Money-time ELIGIBILITY: only an explicit boolean true is sellable, so a
     // doc that predates the availability field cannot be sold on an assumption.
-    if (product.inStock !== true) {
+    // POS tombstones (delistedFromPos / ghostRetired / deleted) refuse sale even
+    // when menuSyncWebhook left a stale `inStock: true` behind.
+    if (
+      product.inStock !== true ||
+      product.delistedFromPos === true ||
+      product.ghostRetired === true ||
+      product.deleted === true
+    ) {
       throw pricingInputError(
         409,
         "ITEM_UNAVAILABLE",
@@ -1010,6 +1058,17 @@ export async function calculateOrderPricing(
   // Captured under the canonical triplet AND (`effectiveStockValue`), so a
   // staff 86 recorded in `isAvailable`/`available` alone also refuses.
   const catalogAvailability = new Map<string, unknown>();
+  // POS tombstones ride alongside availability from the SAME product snapshot,
+  // so `calculateOrderPricing` cannot sell a delisted item with stale inStock:true.
+  const catalogTombstones = new Map<
+    string,
+    { delistedFromPos: boolean; ghostRetired: boolean; deleted: boolean }
+  >();
+  const tombstonesOf = (data: any) => ({
+    delistedFromPos: data?.delistedFromPos === true,
+    ghostRetired: data?.ghostRetired === true,
+    deleted: data?.deleted === true,
+  });
   // PAY-16: the product document's OWN option data (the `customizations`
   // groups the customer app reads), so a selection's price comes from the
   // catalog instead of the cart's priceDelta.
@@ -1039,6 +1098,7 @@ export async function calculateOrderPricing(
             if (snap.exists && typeof data?.price === "number") {
               catalogPrices.set(snap.id, data.price);
               catalogAvailability.set(snap.id, effectiveStockValue(data));
+              catalogTombstones.set(snap.id, tombstonesOf(data));
               catalogCustomizations.set(snap.id, data?.customizations);
             }
           }
@@ -1051,6 +1111,7 @@ export async function calculateOrderPricing(
               if (snap.exists && typeof data?.price === "number") {
                 catalogPrices.set(id as string, data.price);
                 catalogAvailability.set(id as string, effectiveStockValue(data));
+                catalogTombstones.set(id as string, tombstonesOf(data));
                 catalogCustomizations.set(id as string, data?.customizations);
               }
             } catch {
@@ -1067,6 +1128,7 @@ export async function calculateOrderPricing(
             if (snap.exists && typeof data?.price === "number") {
               catalogPrices.set(id as string, data.price);
               catalogAvailability.set(id as string, effectiveStockValue(data));
+              catalogTombstones.set(id as string, tombstonesOf(data));
               catalogCustomizations.set(id as string, data?.customizations);
             }
           } catch {
@@ -1142,6 +1204,7 @@ export async function calculateOrderPricing(
     snapshotProducts.set(id, {
       price,
       inStock: catalogAvailability.get(id),
+      ...catalogTombstones.get(id),
       customizations: catalogCustomizations.get(id),
     });
   }

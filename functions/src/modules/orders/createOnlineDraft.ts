@@ -601,6 +601,9 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
             // recorded in a sibling flag alone (`inStock:true, isAvailable:false`).
             // Checking inStock alone would sell a marked-sold-out item.
             product.isAvailable === false || product.available === false ||
+            // POS tombstones beat a stale `inStock: true` from menuSyncWebhook
+            // (soldOutTimer.scheduler isPosDelisted parity).
+            product.delistedFromPos === true || product.ghostRetired === true || product.deleted === true ||
             typeof product.price !== "number" || !Number.isFinite(product.price) || product.price < 0 ||
             product.price > 100000 || typeof product.name !== "string" || !product.name.trim() || product.priceAvailable === false) {
           throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");

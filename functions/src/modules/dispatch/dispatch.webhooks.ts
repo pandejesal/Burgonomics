@@ -1043,6 +1043,106 @@ function parseEventTimestampValue(raw: any): number | null {
   return null;
 }
 
+const DISPATCH_WEBHOOK_CLAIM_LEASE_MS = 5 * 60 * 1000;
+
+type DispatchWebhookClaim = "claimed" | "processed" | "in-flight";
+
+/**
+ * Runs a dedup-doc transaction through `db.runTransaction`, matching the
+ * fallback shape used for the order mutation when a shim lacks transactions.
+ * Only `tx.get` and `tx.set(..., { merge: true })` are used so fake Firestore
+ * harnesses (which implement `get`/`set`) support these transactions.
+ */
+async function runDedupTransaction<T>(
+  database: any,
+  fn: (tx: any) => Promise<T>
+): Promise<T> {
+  if (database && typeof database.runTransaction === "function") {
+    return database.runTransaction(fn);
+  }
+  return fn({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+  });
+}
+
+/**
+ * Atomically claims `dispatch_webhook_events/{parkId}` for processing so two
+ * concurrent redeliveries cannot both apply order side effects / push FCM.
+ *
+ * - `processed` is terminal for dedup: returns `"processed"`.
+ * - A live `processing` lease younger than `leaseMs` returns `"in-flight"`.
+ * - Missing, parked, failed, or expired `processing` rows are (re)claimed as
+ *   `status: "processing"` and return `"claimed"` (the single claim winner).
+ */
+async function claimDispatchWebhookEvent(
+  database: any,
+  parkId: string,
+  leaseMs: number = DISPATCH_WEBHOOK_CLAIM_LEASE_MS
+): Promise<DispatchWebhookClaim> {
+  const ref = database.collection("dispatch_webhook_events").doc(parkId);
+  return runDedupTransaction(database, async (tx: any) => {
+    const snap = await tx.get(ref);
+    const data = snap?.data ? snap.data() : undefined;
+    if (data?.status === "processed") return "processed";
+
+    const nowMs = Date.now();
+    if (data?.status === "processing") {
+      const startedAt = Number(data?.processingStartedAtMs ?? data?.updatedAtMs ?? 0);
+      if (Number.isFinite(startedAt) && startedAt > 0 && nowMs - startedAt < leaseMs) {
+        return "in-flight";
+      }
+    }
+
+    tx.set(
+      ref,
+      {
+        eventId: parkId,
+        status: "processing",
+        processingStartedAtMs: nowMs,
+        updatedAtMs: nowMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return "claimed";
+  });
+}
+
+/**
+ * Releases a still-held `processing` lease (e.g. after the order transaction
+ * threw) so an immediate provider retry can re-claim instead of waiting out the
+ * 5-minute lease. Never clobbers a `parked` or `processed` terminal write.
+ */
+async function releaseDispatchWebhookClaim(
+  database: any,
+  parkId: string
+): Promise<void> {
+  try {
+    await runDedupTransaction(database, async (tx: any) => {
+      const ref = database.collection("dispatch_webhook_events").doc(parkId);
+      const snap = await tx.get(ref);
+      const status = snap?.data ? snap.data()?.status : undefined;
+      if (status !== "processing") return;
+      tx.set(
+        ref,
+        {
+          status: "failed",
+          processingStartedAtMs: 0,
+          updatedAtMs: Date.now(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (err: any) {
+    console.error(
+      `[Dispatch Webhook] failed to release claim for ${parkId}:`,
+      err?.message || err
+    );
+  }
+}
+
 async function parkDispatchEvent(
   provider: DispatchWebhookProvider,
   parkId: string,
@@ -1057,19 +1157,8 @@ async function parkDispatchEvent(
   // event is lost (no review trail, no dedup state) and the provider has been
   // told it was handled. The snapshot below stays best-effort - once the row
   // exists, an alert failure must not make the provider re-send the event.
-  let alreadyParked = false;
+  let firstPark = false;
   try {
-    // A redelivery of an already-parked event re-parks it — that re-attempt is
-    // the point of finding 3 — but it must NOT re-alert. The operator already
-    // has the row; only a first park raises a snapshot (review finding on
-    // 39efc40: the snapshot ran once per redelivery).
-    const preState = await db
-      .collection("dispatch_webhook_events")
-      .doc(parkId)
-      .get()
-      .catch(() => null);
-    alreadyParked = preState?.data?.()?.status === "parked";
-
     await db
       .collection("unmatched_dispatch_events")
       .doc(parkId)
@@ -1082,6 +1171,30 @@ async function parkDispatchEvent(
         },
         { merge: true }
       );
+
+    // Atomic park + alert claim on the dedup doc: only the delivery that moves
+    // an un-parked row to `parked` raises a snapshot. `parkSnapshotSent`
+    // additionally survives the outer claim's `status: "processing"` overwrite
+    // so a parked event's provider redelivery never re-alerts either.
+    const dedupRef = db.collection("dispatch_webhook_events").doc(parkId);
+    firstPark = await runDedupTransaction(db, async (tx: any) => {
+      const snap = await tx.get(dedupRef);
+      const existing = snap?.data ? snap.data() : undefined;
+      if (existing?.status === "parked" || existing?.parkSnapshotSent === true) {
+        return false;
+      }
+      tx.set(
+        dedupRef,
+        {
+          status: "parked",
+          parkSnapshotSent: true,
+          updatedAtMs: Date.now(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return true;
+    });
   } catch (err: any) {
     console.warn(`[Dispatch Webhook/${provider}] failed to park event:`, err?.message || err);
     const retryErr: any = new Error(
@@ -1093,7 +1206,7 @@ async function parkDispatchEvent(
   }
 
   try {
-    if (options.snapshot !== false && !alreadyParked) {
+    if (options.snapshot !== false && firstPark) {
       await captureErrorSnapshot({
         source: "dispatch",
         severity,
@@ -1295,21 +1408,27 @@ export async function handleDispatchWebhook(
     rawBody
   );
 
-  // Status-gated dedup (same pattern as porter): datastore-missing docs still
-  // proceed on first delivery; true redeliveries skip.
+  // Atomic status-gated claim: `processed` and live `processing` rows ack
+  // without side effects; only the single claim winner (`claimed`) proceeds.
+  // Parked / failed / lease-expired rows stay re-attemptable on redelivery.
+  let claim: DispatchWebhookClaim;
   try {
-    const seen = await db.collection("dispatch_webhook_events").doc(parkId).get();
-    if (seen.data?.()?.status === "processed") {
-      log(`Duplicate ${rawEvent} delivery skipped (${parkId})`);
-      return;
-    }
+    claim = await claimDispatchWebhookEvent(db, parkId);
   } catch (err: any) {
-    console.error(`[Dispatch Webhook/${provider}] Dedup read failed for ${parkId}:`, err?.message || err);
-    throw new Error(`Dedup read failed: ${err?.message || err}`);
+    console.error(`[Dispatch Webhook/${provider}] Dedup claim failed for ${parkId}:`, err?.message || err);
+    throw new Error(`Dedup claim failed: ${err?.message || err}`);
+  }
+  if (claim === "processed") {
+    log(`Duplicate ${rawEvent} delivery skipped (${parkId})`);
+    return;
+  }
+  if (claim === "in-flight") {
+    log(`Concurrent ${rawEvent} delivery already in progress (${parkId}) — acknowledged without side effects`);
+    return;
   }
   const markProcessed = async () => {
-    try {
-      await db.collection("dispatch_webhook_events").doc(parkId).set(
+    const writeProcessed = () =>
+      db.collection("dispatch_webhook_events").doc(parkId).set(
         {
           provider,
           rawEvent: rawEvent || null,
@@ -1320,8 +1439,24 @@ export async function handleDispatchWebhook(
         },
         { merge: true }
       );
-    } catch {
-      // Best-effort: the order write is the durable trail.
+    try {
+      await writeProcessed();
+    } catch (err: any) {
+      console.error(
+        `[Dispatch Webhook/${provider}] markProcessed failed for ${parkId}; retrying once:`,
+        err?.message || err
+      );
+      try {
+        await writeProcessed();
+      } catch (retryErr: any) {
+        // Never throw after the order transaction committed (and before/around
+        // its push): a 5XX here would trigger provider redelivery of an order
+        // whose side effects already ran.
+        console.error(
+          `[Dispatch Webhook/${provider}] markProcessed retry failed for ${parkId}:`,
+          retryErr?.message || retryErr
+        );
+      }
     }
   };
 
@@ -1355,24 +1490,50 @@ export async function handleDispatchWebhook(
     }
   };
 
-  // Freshness: a stale event must not rewind newer order state. Past-stale is
-  // fenced here only for LOCATION-ONLY noise; a state-changing event lets the
-  // in-transaction provider clock decide (a vendor RETRY carries the ORIGINAL
-  // timestamp, so re-parking it on our wall clock answered 200 and ended the
-  // retries of an event we never applied - Borzo has no poller). DELIVERED stays
-  // exempt: it is forward-only and the terminal guard still refuses it on a
-  // cancelled booking. FUTURE skew stays fenced for every event because the
-  // transaction stamps `lastProviderEventAtMs` from this timestamp, and a future
-  // stamp would park every later genuine event as stale.
-  const eventTs = eventTimestampMs(payload);
-  const locationOnly = event === "RIDER_LOCATION_UPDATE";
-  if (eventTs !== null && event !== "DELIVERED") {
-    const skew = Date.now() - eventTs;
-    if (
-      (skew > DISPATCH_WEBHOOK_FRESHNESS_MS && locationOnly) ||
-      skew < -DISPATCH_WEBHOOK_FUTURE_SKEW_MS
-    ) {
-      log(`Stale event ${rawEvent} parked (skew ${Math.round(skew / 1000)}s)`);
+  try {
+    // Freshness: a stale event must not rewind newer order state. Past-stale is
+    // fenced here only for LOCATION-ONLY noise; a state-changing event lets the
+    // in-transaction provider clock decide (a vendor RETRY carries the ORIGINAL
+    // timestamp, so re-parking it on our wall clock answered 200 and ended the
+    // retries of an event we never applied - Borzo has no poller). DELIVERED stays
+    // exempt: it is forward-only and the terminal guard still refuses it on a
+    // cancelled booking. FUTURE skew stays fenced for every event because the
+    // transaction stamps `lastProviderEventAtMs` from this timestamp, and a future
+    // stamp would park every later genuine event as stale.
+    const eventTs = eventTimestampMs(payload);
+    const locationOnly = event === "RIDER_LOCATION_UPDATE";
+    if (eventTs !== null && event !== "DELIVERED") {
+      const skew = Date.now() - eventTs;
+      if (
+        (skew > DISPATCH_WEBHOOK_FRESHNESS_MS && locationOnly) ||
+        skew < -DISPATCH_WEBHOOK_FUTURE_SKEW_MS
+      ) {
+        log(`Stale event ${rawEvent} parked (skew ${Math.round(skew / 1000)}s)`);
+        await parkDispatchEvent(
+          provider,
+          parkId,
+          {
+            orderId: orderIdHint,
+            providerOrderId,
+            rawEvent: rawEvent || null,
+            reason: "stale_event",
+          },
+          `Stale ${provider} event ${rawEvent || "unknown"} parked (no state rewind)`,
+          "medium"
+        );
+        await markParked("stale_event");
+        return;
+      }
+    }
+
+    // The Shadowfax static-header compatibility path (contractVerified only,
+    // see verifyDispatchWebhookSignature) is NOT body-bound, so a captured
+    // callback can be replayed verbatim. When the payload carries no vendor
+    // timestamp there is no freshness proof at all: park state-changing
+    // callbacks for review instead of applying them. Borzo's HMAC path and
+    // Porter are deliberately untouched (their contracts pass).
+    if (provider === "shadowfax" && eventTs === null && event !== null) {
+      log(`Timestamp-less ${rawEvent} parked (no freshness proof)`);
       await parkDispatchEvent(
         provider,
         parkId,
@@ -1380,156 +1541,210 @@ export async function handleDispatchWebhook(
           orderId: orderIdHint,
           providerOrderId,
           rawEvent: rawEvent || null,
-          reason: "stale_event",
+          reason: "missing_timestamp",
         },
-        `Stale ${provider} event ${rawEvent || "unknown"} parked (no state rewind)`,
+        `Timestamp-less ${provider} event ${rawEvent || "unknown"} parked — no state change without freshness proof`,
         "medium"
       );
-      await markParked("stale_event");
+      await markParked("missing_timestamp");
       return;
     }
-  }
 
-  // The Shadowfax static-header compatibility path (contractVerified only,
-  // see verifyDispatchWebhookSignature) is NOT body-bound, so a captured
-  // callback can be replayed verbatim. When the payload carries no vendor
-  // timestamp there is no freshness proof at all: park state-changing
-  // callbacks for review instead of applying them. Borzo's HMAC path and
-  // Porter are deliberately untouched (their contracts pass).
-  if (provider === "shadowfax" && eventTs === null && event !== null) {
-    log(`Timestamp-less ${rawEvent} parked (no freshness proof)`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      {
-        orderId: orderIdHint,
-        providerOrderId,
-        rawEvent: rawEvent || null,
-        reason: "missing_timestamp",
-      },
-      `Timestamp-less ${provider} event ${rawEvent || "unknown"} parked — no state change without freshness proof`,
-      "medium"
-    );
-    await markParked("missing_timestamp");
-    return;
-  }
+    if (!event && isIgnoredDispatchEvent(rawEvent)) {
+      // Known-but-inert lifecycle noise (Borzo order `new`/`available`, envelope
+      // types): acknowledge so provider retries stop, without a park or alert.
+      log(`Ignored lifecycle event ${rawEvent}`);
+      await markProcessed();
+      return;
+    }
 
-  if (!event && isIgnoredDispatchEvent(rawEvent)) {
-    // Known-but-inert lifecycle noise (Borzo order `new`/`available`, envelope
-    // types): acknowledge so provider retries stop, without a park or alert.
-    log(`Ignored lifecycle event ${rawEvent}`);
-    await markProcessed();
-    return;
-  }
+    if (!event && isUnmappedLifecycleStatus(rawEvent)) {
+      // Documented return/reattempt lifecycle status: traceable in
+      // `unmatched_dispatch_events`, never an error snapshot (finding 16). The
+      // order is untouched — we do not pretend the status maps to a canonical
+      // event.
+      log(`Unmapped lifecycle status ${rawEvent} recorded (no canonical event)`);
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        {
+          orderId: orderIdHint,
+          providerOrderId,
+          rawEvent: rawEvent || null,
+          reason: "unmapped_lifecycle_status",
+        },
+        `${provider} ${rawEvent || "unknown"} is a documented lifecycle status with no canonical mapping — recorded, no alert`,
+        "low",
+        { snapshot: false }
+      );
+      await markParked("unmapped_lifecycle_status");
+      return;
+    }
 
-  if (!event && isUnmappedLifecycleStatus(rawEvent)) {
-    // Documented return/reattempt lifecycle status: traceable in
-    // `unmatched_dispatch_events`, never an error snapshot (finding 16). The
-    // order is untouched — we do not pretend the status maps to a canonical
-    // event.
-    log(`Unmapped lifecycle status ${rawEvent} recorded (no canonical event)`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      {
-        orderId: orderIdHint,
-        providerOrderId,
-        rawEvent: rawEvent || null,
-        reason: "unmapped_lifecycle_status",
-      },
-      `${provider} ${rawEvent || "unknown"} is a documented lifecycle status with no canonical mapping — recorded, no alert`,
-      "low",
-      { snapshot: false }
-    );
-    await markParked("unmapped_lifecycle_status");
-    return;
-  }
+    if (!event) {
+      log(`Unknown event parked: ${rawEvent}`);
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        { orderId: orderIdHint, providerOrderId, rawEvent: rawEvent || null, reason: "unknown_event" },
+        `Unknown ${provider} event ${rawEvent || "unknown"} parked — order untouched`,
+        "medium"
+      );
+      await markParked("unknown_event");
+      return;
+    }
 
-  if (!event) {
-    log(`Unknown event parked: ${rawEvent}`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      { orderId: orderIdHint, providerOrderId, rawEvent: rawEvent || null, reason: "unknown_event" },
-      `Unknown ${provider} event ${rawEvent || "unknown"} parked — order untouched`,
-      "medium"
-    );
-    await markParked("unknown_event");
-    return;
-  }
+    if (!providerOrderId && !orderIdHint) {
+      log(`Dropping event with no order reference: ${rawEvent}`);
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        { rawEvent: rawEvent || null, reason: "no_order_reference" },
+        `${provider} webhook with no order reference parked`,
+        "medium"
+      );
+      await markParked("no_order_reference");
+      return;
+    }
 
-  if (!providerOrderId && !orderIdHint) {
-    log(`Dropping event with no order reference: ${rawEvent}`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      { rawEvent: rawEvent || null, reason: "no_order_reference" },
-      `${provider} webhook with no order reference parked`,
-      "medium"
-    );
-    await markParked("no_order_reference");
-    return;
-  }
+    // ---- Order resolution: server map first, hint only when confirmed. ----
+    let orderRef: DocumentReference | null = null;
+    let mappedOrderId: string | null = null;
+    // The map document the resolution came from (qualified or legacy); the
+    // correlated transaction fences on THIS ref.
+    let mappedRef: any = null;
 
-  // ---- Order resolution: server map first, hint only when confirmed. ----
-  let orderRef: DocumentReference | null = null;
-  let mappedOrderId: string | null = null;
-  // The map document the resolution came from (qualified or legacy); the
-  // correlated transaction fences on THIS ref.
-  let mappedRef: any = null;
+    // A webhook-derived provider id is a Firestore document id here. A "/" would
+    // throw (500 → provider retry storm) or address a different path namespace.
+    // The same guard already protects the raw token and the order-id hint.
+    if (providerOrderId && !isSafeDocId(String(providerOrderId))) {
+      await captureErrorSnapshot({
+        source: "dispatch",
+        severity: "high",
+        message: `Dispatch webhook carried an unsafe provider order id (${String(providerOrderId).slice(0, 64)}) — parked, nothing applied`,
+      }).catch(() => undefined);
+      await markParked("unsafe_provider_order_id");
+      return;
+    }
 
-  // A webhook-derived provider id is a Firestore document id here. A "/" would
-  // throw (500 → provider retry storm) or address a different path namespace.
-  // The same guard already protects the raw token and the order-id hint.
-  if (providerOrderId && !isSafeDocId(String(providerOrderId))) {
-    await captureErrorSnapshot({
-      source: "dispatch",
-      severity: "high",
-      message: `Dispatch webhook carried an unsafe provider order id (${String(providerOrderId).slice(0, 64)}) — parked, nothing applied`,
-    }).catch(() => undefined);
-    await markParked("unsafe_provider_order_id");
-    return;
-  }
-
-  if (providerOrderId) {
-    try {
-      // Prefer the provider-qualified binding, then the legacy id-only row.
-      const resolved = await readDispatchOrderMap(provider, String(providerOrderId));
-      const mapped = resolved.data;
-      mappedRef = resolved.ref;
-      if (mapped && typeof mapped.orderId === "string" && mapped.orderId) {
-        // Fail-closed provider binding (F7): the map row names a DIFFERENT
-        // provider than the callback — e.g. two couriers minted the same
-        // providerOrderId and one silently rebound the key. Another carrier's
-        // callback must never mutate this order (deliveryStatus / rider fields
-        // / the terminal DELIVERED flip), so park high BEFORE any resolution.
-        // A row without a provider field is NOT a mismatch (we cannot guess a
-        // legacy row's provider); it stays governed by the evidence-based
-        // orderId/hint binding checks below.
-        if (typeof mapped.provider === "string" && mapped.provider && mapped.provider !== provider) {
-          log(`provider mismatch parked: map says provider=${mapped.provider}, callback is ${provider}`);
-          await parkDispatchEvent(
-            provider,
-            parkId,
-            {
-              orderId: mapped.orderId,
-              providerOrderId,
-              mappedOrderId: mapped.orderId,
-              mappedProvider: mapped.provider,
-              callbackProvider: provider,
-              rawEvent: rawEvent || null,
-              reason: "order_id_conflict",
-            },
-            `${provider} webhook provider mismatch parked (map row bound to ${mapped.provider}) — no state flipped`,
-            "high"
-          );
-          await markParked("order_id_conflict");
-          return;
+    if (providerOrderId) {
+      try {
+        // Prefer the provider-qualified binding, then the legacy id-only row.
+        const resolved = await readDispatchOrderMap(provider, String(providerOrderId));
+        const mapped = resolved.data;
+        mappedRef = resolved.ref;
+        if (mapped && typeof mapped.orderId === "string" && mapped.orderId) {
+          // Fail-closed provider binding (F7): the map row names a DIFFERENT
+          // provider than the callback — e.g. two couriers minted the same
+          // providerOrderId and one silently rebound the key. Another carrier's
+          // callback must never mutate this order (deliveryStatus / rider fields
+          // / the terminal DELIVERED flip), so park high BEFORE any resolution.
+          // A row without a provider field is NOT a mismatch (we cannot guess a
+          // legacy row's provider); it stays governed by the evidence-based
+          // orderId/hint binding checks below.
+          if (typeof mapped.provider === "string" && mapped.provider && mapped.provider !== provider) {
+            log(`provider mismatch parked: map says provider=${mapped.provider}, callback is ${provider}`);
+            await parkDispatchEvent(
+              provider,
+              parkId,
+              {
+                orderId: mapped.orderId,
+                providerOrderId,
+                mappedOrderId: mapped.orderId,
+                mappedProvider: mapped.provider,
+                callbackProvider: provider,
+                rawEvent: rawEvent || null,
+                reason: "order_id_conflict",
+              },
+              `${provider} webhook provider mismatch parked (map row bound to ${mapped.provider}) — no state flipped`,
+              "high"
+            );
+            await markParked("order_id_conflict");
+            return;
+          }
+          mappedOrderId = mapped.orderId;
+          if (orderIdHint && orderIdHint !== mappedOrderId) {
+            log(
+              `providerOrderId conflict parked: map says ${mappedOrderId}, hint says ${orderIdHint}`
+            );
+            await parkDispatchEvent(
+              provider,
+              parkId,
+              {
+                orderId: orderIdHint,
+                providerOrderId,
+                mappedOrderId,
+                rawEvent: rawEvent || null,
+                reason: "order_id_conflict",
+              },
+              `${provider} webhook order-id conflict parked (hint ${orderIdHint} vs mapped ${mappedOrderId}) — no state flipped`,
+              "high"
+            );
+            await markParked("order_id_conflict");
+            return;
+          }
+          orderRef = db.collection("orders").doc(mappedOrderId);
         }
-        mappedOrderId = mapped.orderId;
-        if (orderIdHint && orderIdHint !== mappedOrderId) {
+      } catch (err: any) {
+        // Fail-closed: a map read failure must not fall through to the hint.
+        console.error(
+          `[Dispatch Webhook/${provider}] Map read failed for providerOrderId=${providerOrderId}:`,
+          err?.message || err
+        );
+        throw new Error(`Map read failed: ${err?.message || err}`);
+      }
+    }
+
+    if (!orderRef && orderIdHint) {
+      if (!isSafeDocId(orderIdHint)) {
+        log(`unsafe order hint parked: ${JSON.stringify(orderIdHint).slice(0, 80)}`);
+        await parkDispatchEvent(
+          provider,
+          parkId,
+          { providerOrderId, rawEvent: rawEvent || null, reason: "unsafe_order_id" },
+          `${provider} webhook unsafe order hint parked`,
+          "medium"
+        );
+        await markParked("unsafe_order_id");
+        return;
+      }
+      const hintDoc = await db.collection("orders").doc(orderIdHint).get();
+      const hintOrder = hintDoc.exists ? hintDoc.data() : undefined;
+      // Hint is trusted ONLY when the order's OWN dispatch binding confirms the
+      // provider order id. An order with NO dispatch binding is not a resolution:
+      // the hint (client_order_id/COID) is attacker-chosen in a forged body, and
+      // accepting it would flip an unbound order to dispatched/delivered
+      // (finding 8). It parks instead — and because a parked event is
+      // re-attemptable on redelivery, a legitimate callback that raced the
+      // `dispatch_order_map` write still resolves on the provider retry. That
+      // retry only happens if we answer non-2XX, so this branch throws
+      // DispatchWebhookRetryRequested after parking (see the class doc).
+      const binding = hintOrder?.dispatchOrderId || hintOrder?.porterOrderId || null;
+      // DS final-review finding (low, applied): the binding comparison must use
+      // the SAME id normalization as the pre-mutation ownership proof — a
+      // padded/legacy string binding ("0012") and a numeric Borzo callback (12)
+      // name the SAME booking, and resolving the hint path through raw ===
+      // would false-park that genuinely-matching callback HIGH. Fail direction
+      // is closed either way; this only removes a false park.
+      const boundHintId = normalizeProviderOrderId(binding);
+      const callbackHintId = normalizeProviderOrderId(providerOrderId);
+      // A real binding that matches is the ONLY resolution. `!binding` parks
+      // (finding 8): an unbound order must not be flipped by an attacker-chosen
+      // hint. This branch is ordered BEFORE the conflict branch so an unbound
+      // order reports `unbound_order` rather than a conflict against `null`.
+      if (hintOrder && boundHintId && callbackHintId && boundHintId === callbackHintId) {
+        // F7 (DS review) hint-path extension: binding-equality alone proves this
+        // providerOrderId points HERE, not that this PROVIDER owns the order —
+        // on a re-dispatch the stale provider's callback can name the old
+        // providerOrderId and still resolve. A stored dispatchProvider that
+        // differs from the callback provider must park high exactly like the
+        // map-row mismatch guard; an ABSENT dispatchProvider (legacy/manual
+        // dispatch row) keeps the binding evidence path.
+        const boundProvider =
+          typeof hintOrder.dispatchProvider === "string" ? hintOrder.dispatchProvider : "";
+        if (boundProvider && boundProvider !== provider) {
           log(
-            `providerOrderId conflict parked: map says ${mappedOrderId}, hint says ${orderIdHint}`
+            `hint provider mismatch parked: order ${orderIdHint} bound to provider ${boundProvider}, callback is ${provider}`
           );
           await parkDispatchEvent(
             provider,
@@ -1537,193 +1752,194 @@ export async function handleDispatchWebhook(
             {
               orderId: orderIdHint,
               providerOrderId,
-              mappedOrderId,
+              // DS final-review (low, applied): keep mappedOrderId for OUR order
+              // ids only; the order-side provider booking id rides boundOrderId.
+              boundOrderId: boundHintId,
+              mappedProvider: boundProvider,
+              callbackProvider: provider,
               rawEvent: rawEvent || null,
               reason: "order_id_conflict",
             },
-            `${provider} webhook order-id conflict parked (hint ${orderIdHint} vs mapped ${mappedOrderId}) — no state flipped`,
+            `${provider} webhook provider mismatch parked (order binding held by ${boundProvider}) — no state flipped`,
             "high"
           );
           await markParked("order_id_conflict");
           return;
         }
-        orderRef = db.collection("orders").doc(mappedOrderId);
-      }
-    } catch (err: any) {
-      // Fail-closed: a map read failure must not fall through to the hint.
-      console.error(
-        `[Dispatch Webhook/${provider}] Map read failed for providerOrderId=${providerOrderId}:`,
-        err?.message || err
-      );
-      throw new Error(`Map read failed: ${err?.message || err}`);
-    }
-  }
+        orderRef = hintDoc.ref;
+      } else if (hintOrder && !binding) {
+        if (correlationInfo) {
+          // Explicit correlation token matched in dispatch_correlation_map!
+          if (providerOrderId == null) {
+            log(
+              `correlated callback for order ${correlationInfo.orderId} carries no provider order id — parking (no binding)`
+            );
+            await parkDispatchEvent(
+              provider,
+              parkId,
+              {
+                orderId: correlationInfo.orderId,
+                rawEvent: rawEvent || null,
+                reason: "no_matching_order",
+              },
+              `${provider} webhook correlation for order ${correlationInfo.orderId} has no provider order id — parked, no state flipped`,
+              "medium"
+            );
+            await markParked("no_matching_order");
+            return;
+          }
+          const targetOrderId = correlationInfo.orderId;
+          const targetOrderRef = db.collection("orders").doc(targetOrderId);
+          const mapDocRef =
+            mappedRef ?? db.collection("dispatch_order_map").doc(String(providerOrderId));
 
-  if (!orderRef && orderIdHint) {
-    if (!isSafeDocId(orderIdHint)) {
-      log(`unsafe order hint parked: ${JSON.stringify(orderIdHint).slice(0, 80)}`);
-      await parkDispatchEvent(
-        provider,
-        parkId,
-        { providerOrderId, rawEvent: rawEvent || null, reason: "unsafe_order_id" },
-        `${provider} webhook unsafe order hint parked`,
-        "medium"
-      );
-      await markParked("unsafe_order_id");
-      return;
-    }
-    const hintDoc = await db.collection("orders").doc(orderIdHint).get();
-    const hintOrder = hintDoc.exists ? hintDoc.data() : undefined;
-    // Hint is trusted ONLY when the order's OWN dispatch binding confirms the
-    // provider order id. An order with NO dispatch binding is not a resolution:
-    // the hint (client_order_id/COID) is attacker-chosen in a forged body, and
-    // accepting it would flip an unbound order to dispatched/delivered
-    // (finding 8). It parks instead — and because a parked event is
-    // re-attemptable on redelivery, a legitimate callback that raced the
-    // `dispatch_order_map` write still resolves on the provider retry. That
-    // retry only happens if we answer non-2XX, so this branch throws
-    // DispatchWebhookRetryRequested after parking (see the class doc).
-    const binding = hintOrder?.dispatchOrderId || hintOrder?.porterOrderId || null;
-    // DS final-review finding (low, applied): the binding comparison must use
-    // the SAME id normalization as the pre-mutation ownership proof — a
-    // padded/legacy string binding ("0012") and a numeric Borzo callback (12)
-    // name the SAME booking, and resolving the hint path through raw ===
-    // would false-park that genuinely-matching callback HIGH. Fail direction
-    // is closed either way; this only removes a false park.
-    const boundHintId = normalizeProviderOrderId(binding);
-    const callbackHintId = normalizeProviderOrderId(providerOrderId);
-    // A real binding that matches is the ONLY resolution. `!binding` parks
-    // (finding 8): an unbound order must not be flipped by an attacker-chosen
-    // hint. This branch is ordered BEFORE the conflict branch so an unbound
-    // order reports `unbound_order` rather than a conflict against `null`.
-    if (hintOrder && boundHintId && callbackHintId && boundHintId === callbackHintId) {
-      // F7 (DS review) hint-path extension: binding-equality alone proves this
-      // providerOrderId points HERE, not that this PROVIDER owns the order —
-      // on a re-dispatch the stale provider's callback can name the old
-      // providerOrderId and still resolve. A stored dispatchProvider that
-      // differs from the callback provider must park high exactly like the
-      // map-row mismatch guard; an ABSENT dispatchProvider (legacy/manual
-      // dispatch row) keeps the binding evidence path.
-      const boundProvider =
-        typeof hintOrder.dispatchProvider === "string" ? hintOrder.dispatchProvider : "";
-      if (boundProvider && boundProvider !== provider) {
-        log(
-          `hint provider mismatch parked: order ${orderIdHint} bound to provider ${boundProvider}, callback is ${provider}`
-        );
-        await parkDispatchEvent(
-          provider,
-          parkId,
-          {
-            orderId: orderIdHint,
-            providerOrderId,
-            // DS final-review (low, applied): keep mappedOrderId for OUR order
-            // ids only; the order-side provider booking id rides boundOrderId.
-            boundOrderId: boundHintId,
-            mappedProvider: boundProvider,
-            callbackProvider: provider,
-            rawEvent: rawEvent || null,
-            reason: "order_id_conflict",
-          },
-          `${provider} webhook provider mismatch parked (order binding held by ${boundProvider}) — no state flipped`,
-          "high"
-        );
-        await markParked("order_id_conflict");
-        return;
-      }
-      orderRef = hintDoc.ref;
-    } else if (hintOrder && !binding) {
-      if (correlationInfo) {
-        // Explicit correlation token matched in dispatch_correlation_map!
-        if (providerOrderId == null) {
-          log(
-            `correlated callback for order ${correlationInfo.orderId} carries no provider order id — parking (no binding)`
-          );
-          await parkDispatchEvent(
-            provider,
-            parkId,
-            {
-              orderId: correlationInfo.orderId,
-              rawEvent: rawEvent || null,
-              reason: "no_matching_order",
-            },
-            `${provider} webhook correlation for order ${correlationInfo.orderId} has no provider order id — parked, no state flipped`,
-            "medium"
-          );
-          await markParked("no_matching_order");
-          return;
-        }
-        const targetOrderId = correlationInfo.orderId;
-        const targetOrderRef = db.collection("orders").doc(targetOrderId);
-        const mapDocRef =
-          mappedRef ?? db.collection("dispatch_order_map").doc(String(providerOrderId));
+          if (db && typeof (db as any).runTransaction === "function") {
+            const outcome: any = await (db as any).runTransaction(async (tx: any) => {
+              const freshOrderSnap = await tx.get(targetOrderRef);
+              const freshOrder = freshOrderSnap.exists ? freshOrderSnap.data() : undefined;
+              if (!freshOrder) return { missing: true as const };
 
-        if (db && typeof (db as any).runTransaction === "function") {
-          const outcome: any = await (db as any).runTransaction(async (tx: any) => {
-            const freshOrderSnap = await tx.get(targetOrderRef);
-            const freshOrder = freshOrderSnap.exists ? freshOrderSnap.data() : undefined;
-            if (!freshOrder) return { missing: true as const };
+              const freshMapSnap = await tx.get(mapDocRef);
+              const freshMapData = freshMapSnap.exists ? freshMapSnap.data() : undefined;
 
-            const freshMapSnap = await tx.get(mapDocRef);
-            const freshMapData = freshMapSnap.exists ? freshMapSnap.data() : undefined;
+              // Map collision check on fresh snapshot:
+              if (freshMapData && freshMapData.orderId && freshMapData.orderId !== targetOrderId) {
+                return { mapConflict: freshMapData };
+              }
 
-            // Map collision check on fresh snapshot:
-            if (freshMapData && freshMapData.orderId && freshMapData.orderId !== targetOrderId) {
-              return { mapConflict: freshMapData };
-            }
+              // Terminal state check on fresh snapshot (prevents regressing concurrent DELIVERED):
+              const terminal = terminalDeliveryStatus(freshOrder);
+              if (terminal) return { terminal };
 
-            // Terminal state check on fresh snapshot (prevents regressing concurrent DELIVERED):
-            const terminal = terminalDeliveryStatus(freshOrder);
-            if (terminal) return { terminal };
-
-            // Duplicate convergence on fresh snapshot: a booking landing
-            // between the pre-read and this transaction must not drop the
-            // racing event. Apply its patch (RIDER_CANCELLED/DELIVERED incl.
-            // COD settlement) to the now-bound booking instead of merely
-            // marking the event processed.
-            //
-            // But only when the binding belongs to THIS provider: a signed
-            // callback from B naming an id that now belongs to A must never
-            // apply B's event (including DELIVERED/COD settlement) to A's
-            // booking.
-            const boundProvider =
-              typeof freshOrder.dispatchProvider === "string" && freshOrder.dispatchProvider
-                ? freshOrder.dispatchProvider
-                : "";
-            if (boundProvider && boundProvider !== provider) {
-              return { foreignProvider: boundProvider };
-            }
-            const curProviderId = freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null;
-            if (
-              freshOrder.deliveryStatus === "dispatched" &&
-              curProviderId &&
-              normalizeProviderOrderId(curProviderId) === normalizeProviderOrderId(providerOrderId)
-            ) {
-              // F6-sticky parity with applyEvent: a contained manual-review
-              // order must not be overwritten by a late non-DELIVERED callback
-              // (e.g. a generic cancel arming auto-rebook over customer_cancelled).
-              if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
+              // Duplicate convergence on fresh snapshot: a booking landing
+              // between the pre-read and this transaction must not drop the
+              // racing event. Apply its patch (RIDER_CANCELLED/DELIVERED incl.
+              // COD settlement) to the now-bound booking instead of merely
+              // marking the event processed.
+              //
+              // But only when the binding belongs to THIS provider: a signed
+              // callback from B naming an id that now belongs to A must never
+              // apply B's event (including DELIVERED/COD settlement) to A's
+              // booking.
+              const boundProvider =
+                typeof freshOrder.dispatchProvider === "string" && freshOrder.dispatchProvider
+                  ? freshOrder.dispatchProvider
+                  : "";
+              if (boundProvider && boundProvider !== provider) {
+                return { foreignProvider: boundProvider };
+              }
+              const curProviderId = freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null;
+              if (
+                freshOrder.deliveryStatus === "dispatched" &&
+                curProviderId &&
+                normalizeProviderOrderId(curProviderId) === normalizeProviderOrderId(providerOrderId)
+              ) {
+                // F6-sticky parity with applyEvent: a contained manual-review
+                // order must not be overwritten by a late non-DELIVERED callback
+                // (e.g. a generic cancel arming auto-rebook over customer_cancelled).
+                if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
+                  return {
+                    alreadyBound: true as const,
+                    ignoredAfter:
+                      typeof freshOrder.deliveryStatus === "string" && freshOrder.deliveryStatus
+                        ? freshOrder.deliveryStatus
+                        : "needs_review",
+                    freshOrder,
+                  };
+                }
+                const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
+                const storedClock = Number(freshOrder.lastProviderEventAtMs);
+                if (
+                  eventTs !== null &&
+                  event !== "DELIVERED" &&
+                  storedScope &&
+                  storedScope === normalizeProviderOrderId(providerOrderId) &&
+                  Number.isFinite(storedClock) &&
+                  eventTs < storedClock
+                ) {
+                  return { alreadyBound: true as const, staleProviderEvent: true as const, freshOrder };
+                }
+                const boundPatch = computeWebhookEventPatch(
+                  freshOrder,
+                  event,
+                  rawEvent,
+                  provider,
+                  providerOrderId,
+                  payload,
+                  driver,
+                  composedDriverName,
+                  riderGps
+                );
+                if (boundPatch.ignoredAfter) {
+                  return {
+                    alreadyBound: true as const,
+                    ignoredAfter: boundPatch.ignoredAfter,
+                    freshOrder,
+                  };
+                }
+                let boundCashSettlement: Awaited<
+                  ReturnType<typeof applyProviderDeliveredCashSettlementInTx>
+                > | null = null;
+                if (event === "DELIVERED") {
+                  boundCashSettlement = await applyProviderDeliveredCashSettlementInTx(
+                    tx,
+                    freshOrder,
+                    targetOrderId
+                  );
+                }
+                tx.set(
+                  targetOrderRef,
+                  {
+                    ...boundPatch.updateData,
+                    ...(boundCashSettlement?.patch ?? {}),
+                    ...(eventTs !== null
+                      ? {
+                          lastProviderEventAtMs: eventTs,
+                          lastProviderEventDispatchOrderId: String(providerOrderId),
+                        }
+                      : {}),
+                    updatedAt: FieldValue.serverTimestamp(),
+                  },
+                  { merge: true }
+                );
                 return {
                   alreadyBound: true as const,
-                  ignoredAfter:
-                    typeof freshOrder.deliveryStatus === "string" && freshOrder.deliveryStatus
-                      ? freshOrder.deliveryStatus
-                      : "needs_review",
                   freshOrder,
+                  riderCancelOutcome: boundPatch.riderCancelOutcome,
+                  statementFlag: boundCashSettlement?.statementFlag ?? null,
                 };
               }
-              const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
-              const storedClock = Number(freshOrder.lastProviderEventAtMs);
-              if (
-                eventTs !== null &&
-                event !== "DELIVERED" &&
-                storedScope &&
-                storedScope === normalizeProviderOrderId(providerOrderId) &&
-                Number.isFinite(storedClock) &&
-                eventTs < storedClock
-              ) {
-                return { alreadyBound: true as const, staleProviderEvent: true as const, freshOrder };
+
+              // Validate pending correlation on fresh order snapshot:
+              const pending = freshOrder.dispatchPendingCorrelation;
+              if (freshOrder.dispatchStatus !== "needs_reconciliation" || !pending) {
+                return { notPending: true as const, freshOrder };
               }
-              const boundPatch = computeWebhookEventPatch(
+
+              // Validate token, provider, branch, generation. The token is
+              // REQUIRED; the provider must match the authoritative provider
+              // stamp on the pending record, or (for legacy rows written before
+              // pre-POST pending stamping) the server-written correlation-map
+              // provider. Neither present => park instead of guessing.
+              if (!pending.token || !rawToken || pending.token !== rawToken) {
+                return { tokenMismatch: true as const };
+              }
+              const expectedProvider = pending.provider || correlationInfo?.provider || "";
+              if (expectedProvider !== provider) {
+                return { foreignProvider: expectedProvider || "(unset)" };
+              }
+              if (pending.branchId && freshOrder.branchId && pending.branchId !== freshOrder.branchId) {
+                return { branchMismatch: true as const };
+              }
+              if (typeof pending.generation === "number" && correlationInfo!.generation < pending.generation) {
+                return { staleGeneration: { pendingGen: pending.generation, callbackGen: correlationInfo!.generation } };
+              }
+              if (typeof pending.generation === "number" && correlationInfo!.generation > pending.generation) {
+                return { futureGeneration: true as const };
+              }
+
+              // Compute the delivery mirror and status/rider patch for this event
+              const eventPatch = computeWebhookEventPatch(
                 freshOrder,
                 event,
                 rawEvent,
@@ -1734,724 +1950,651 @@ export async function handleDispatchWebhook(
                 composedDriverName,
                 riderGps
               );
-              if (boundPatch.ignoredAfter) {
-                return {
-                  alreadyBound: true as const,
-                  ignoredAfter: boundPatch.ignoredAfter,
-                  freshOrder,
-                };
+              const ignoredAfter = eventPatch.ignoredAfter;
+
+              // COD cash: settle in THIS transaction before any write, so a
+              // provider DELIVERED never terminal-completes an unpaid cash order.
+              let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
+              if (event === "DELIVERED" && !ignoredAfter) {
+                cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, targetOrderId);
               }
-              let boundCashSettlement: Awaited<
-                ReturnType<typeof applyProviderDeliveredCashSettlementInTx>
-              > | null = null;
-              if (event === "DELIVERED") {
-                boundCashSettlement = await applyProviderDeliveredCashSettlementInTx(
-                  tx,
-                  freshOrder,
-                  targetOrderId
-                );
-              }
+
+              // Write map + order TOGETHER in transaction:
               tx.set(
-                targetOrderRef,
+                mapDocRef,
                 {
-                  ...boundPatch.updateData,
-                  ...(boundCashSettlement?.patch ?? {}),
-                  ...(eventTs !== null
-                    ? {
-                        lastProviderEventAtMs: eventTs,
-                        lastProviderEventDispatchOrderId: String(providerOrderId),
-                      }
-                    : {}),
+                  orderId: targetOrderId,
+                  provider,
+                  generation: pending.generation,
+                  status: "dispatched",
+                  boundAt: FieldValue.serverTimestamp(),
                   updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
-              return {
-                alreadyBound: true as const,
-                freshOrder,
-                riderCancelOutcome: boundPatch.riderCancelOutcome,
-                statementFlag: boundCashSettlement?.statementFlag ?? null,
-              };
-            }
 
-            // Validate pending correlation on fresh order snapshot:
-            const pending = freshOrder.dispatchPendingCorrelation;
-            if (freshOrder.dispatchStatus !== "needs_reconciliation" || !pending) {
-              return { notPending: true as const, freshOrder };
-            }
-
-            // Validate token, provider, branch, generation. The token is
-            // REQUIRED; the provider must match the authoritative provider
-            // stamp on the pending record, or (for legacy rows written before
-            // pre-POST pending stamping) the server-written correlation-map
-            // provider. Neither present => park instead of guessing.
-            if (!pending.token || !rawToken || pending.token !== rawToken) {
-              return { tokenMismatch: true as const };
-            }
-            const expectedProvider = pending.provider || correlationInfo?.provider || "";
-            if (expectedProvider !== provider) {
-              return { foreignProvider: expectedProvider || "(unset)" };
-            }
-            if (pending.branchId && freshOrder.branchId && pending.branchId !== freshOrder.branchId) {
-              return { branchMismatch: true as const };
-            }
-            if (typeof pending.generation === "number" && correlationInfo!.generation < pending.generation) {
-              return { staleGeneration: { pendingGen: pending.generation, callbackGen: correlationInfo!.generation } };
-            }
-            if (typeof pending.generation === "number" && correlationInfo!.generation > pending.generation) {
-              return { futureGeneration: true as const };
-            }
-
-            // Compute the delivery mirror and status/rider patch for this event
-            const eventPatch = computeWebhookEventPatch(
-              freshOrder,
-              event,
-              rawEvent,
-              provider,
-              providerOrderId,
-              payload,
-              driver,
-              composedDriverName,
-              riderGps
-            );
-            const ignoredAfter = eventPatch.ignoredAfter;
-
-            // COD cash: settle in THIS transaction before any write, so a
-            // provider DELIVERED never terminal-completes an unpaid cash order.
-            let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
-            if (event === "DELIVERED" && !ignoredAfter) {
-              cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, targetOrderId);
-            }
-
-            // Write map + order TOGETHER in transaction:
-            tx.set(
-              mapDocRef,
-              {
-                orderId: targetOrderId,
-                provider,
-                generation: pending.generation,
-                status: "dispatched",
-                boundAt: FieldValue.serverTimestamp(),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true }
-            );
-
-            tx.set(
-              targetOrderRef,
-              {
-                dispatchProvider: provider,
-                dispatchOrderId: providerOrderId,
-                dispatchStatus: "dispatched",
-                dispatchError: null,
-                dispatchPendingCorrelation: null,
-                dispatchedBy: "provider_callback",
-                dispatchedAt: FieldValue.serverTimestamp(),
-                ...(provider === "borzo" ? { borzoOrderId: providerOrderId } : {}),
-                ...(provider === "shadowfax" ? { shadowfaxOrderId: providerOrderId } : {}),
-                ...(ignoredAfter
-                  ? { delivery: eventPatch.ignoredDeliveryMirror }
-                  : { deliveryStatus: "dispatched", ...eventPatch.updateData, ...(cashSettlement?.patch ?? {}) }),
-                // Book/bind time: scope the provider clock to THIS booking.
-                // A surviving lastProviderEventAtMs from a superseded booking
-                // must never park this booking's events as stale.
-                lastProviderEventAtMs: eventTs,
-                lastProviderEventDispatchOrderId: String(providerOrderId),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true }
-            );
-
-            return {
-              ok: true as const,
-              freshOrder,
-              riderCancelOutcome: eventPatch.riderCancelOutcome,
-              ignoredAfter,
-              statementFlag: cashSettlement?.statementFlag ?? null,
-            };
-          });
-
-          // OUTSIDE TRANSACTION: handle outcomes
-          if (outcome?.ignoredAfter) {
-            log(
-              `Late ${rawEvent} after ${outcome.ignoredAfter}: status patch skipped (no rewind), correlation bound`
-            );
-            await markProcessed();
-            return;
-          }
-
-          if (outcome?.mapConflict) {
-            log(`providerOrderId ${providerOrderId} already mapped to order ${outcome.mapConflict.orderId}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                mappedOrderId: outcome.mapConflict.orderId,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook providerOrderId already mapped to another order - no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.foreignProvider) {
-            // The order is bound to a DIFFERENT provider: the signed callback
-            // names a booking another provider owns. Park it HIGH instead of
-            // applying B's state (or COD settlement) to A's booking.
-            log(
-              `foreign provider takeover rejected on the correlated path: binding is ${outcome.foreignProvider}, callback is ${provider}`
-            );
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                boundProvider: outcome.foreignProvider,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook names a booking held by ${outcome.foreignProvider} - no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.terminal) {
-            log(`correlated callback for already terminal order ${targetOrderId} ignored (no regression)`);
-            await markProcessed();
-            return;
-          }
-
-          if (outcome?.foreignProvider) {
-            log(`foreign provider takeover rejected: pending is ${outcome.foreignProvider}, callback is ${provider}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                boundProvider: outcome.foreignProvider,
-                callbackProvider: provider,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook foreign provider takeover rejected — no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.branchMismatch) {
-            log(`foreign branch takeover rejected for order ${targetOrderId}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook foreign branch takeover rejected — no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.staleGeneration || outcome?.tokenMismatch) {
-            log(
-              `stale generation or token mismatch callback rejected for order ${targetOrderId}`
-            );
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                callbackGeneration: outcome.staleGeneration?.callbackGen ?? correlationInfo?.generation ?? null,
-                pendingGeneration: outcome.staleGeneration?.pendingGen ?? null,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook stale generation or token mismatch rejected for order ${targetOrderId} — no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.futureGeneration) {
-            log(`future generation callback rejected for order ${targetOrderId}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                rawEvent: rawEvent || null,
-                reason: "order_id_conflict",
-              },
-              `${provider} webhook future generation callback rejected — no state flipped`,
-              "high"
-            );
-            await markParked("order_id_conflict");
-            return;
-          }
-
-          if (outcome?.staleProviderEvent) {
-            log(`Out-of-order ${rawEvent} ignored on already-bound order ${targetOrderId}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              { orderId: targetOrderId, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
-              `${provider} ${rawEvent || "unknown"} arrived after a newer event — no state rewind`,
-              "low",
-              { snapshot: false }
-            );
-            await markParked("stale_provider_event");
-            return;
-          }
-
-          if (outcome?.alreadyBound) {
-            log(`order ${targetOrderId} already bound to ${providerOrderId} (event patch applied)`);
-            if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
-            await markProcessed();
-            if (outcome.riderCancelOutcome) {
-              try {
-                const branchId = outcome.freshOrder?.branchId;
-                if (typeof branchId === "string" && branchId) {
-                  await dispatchFCM({
-                    topic: `branch_${branchId}_orders`,
-                    ...riderCancelBranchAlert(targetOrderId, outcome.riderCancelOutcome),
-                    purpose: "operational",
-                    actor: { trusted: true },
-                  });
-                }
-              } catch {
-                // Best effort
-              }
-            }
-            return;
-          }
-
-          if (outcome?.notPending) {
-            log(`unproven correlation parked for order ${targetOrderId}`);
-            await parkDispatchEvent(
-              provider,
-              parkId,
-              {
-                orderId: targetOrderId,
-                providerOrderId,
-                rawEvent: rawEvent || null,
-                reason: "unbound_order",
-              },
-              `${provider} webhook unproven correlation for order ${targetOrderId} — parked`,
-              "medium"
-            );
-            await markParked("unbound_order");
-            if (providerOrderId) {
-              throw new DispatchWebhookRetryRequested(
-                `${provider} webhook parked (unproven correlation) for ${String(providerOrderId).slice(0, 64)} - retry requested`
+              tx.set(
+                targetOrderRef,
+                {
+                  dispatchProvider: provider,
+                  dispatchOrderId: providerOrderId,
+                  dispatchStatus: "dispatched",
+                  dispatchError: null,
+                  dispatchPendingCorrelation: null,
+                  dispatchedBy: "provider_callback",
+                  dispatchedAt: FieldValue.serverTimestamp(),
+                  ...(provider === "borzo" ? { borzoOrderId: providerOrderId } : {}),
+                  ...(provider === "shadowfax" ? { shadowfaxOrderId: providerOrderId } : {}),
+                  ...(ignoredAfter
+                    ? { delivery: eventPatch.ignoredDeliveryMirror }
+                    : { deliveryStatus: "dispatched", ...eventPatch.updateData, ...(cashSettlement?.patch ?? {}) }),
+                  // Book/bind time: scope the provider clock to THIS booking.
+                  // A surviving lastProviderEventAtMs from a superseded booking
+                  // must never park this booking's events as stale.
+                  lastProviderEventAtMs: eventTs,
+                  lastProviderEventDispatchOrderId: String(providerOrderId),
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
               );
-            }
-            return;
-          }
 
-          if (outcome?.ok) {
-            if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
-            await markProcessed();
-            if (outcome.riderCancelOutcome) {
-              try {
-                const branchId = outcome.freshOrder?.branchId;
-                if (typeof branchId === "string" && branchId) {
-                  await dispatchFCM({
-                    topic: `branch_${branchId}_orders`,
-                    ...riderCancelBranchAlert(targetOrderId, outcome.riderCancelOutcome),
-                    purpose: "operational",
-                    actor: { trusted: true },
-                  });
-                }
-              } catch {
-                // Best effort
-              }
+              return {
+                ok: true as const,
+                freshOrder,
+                riderCancelOutcome: eventPatch.riderCancelOutcome,
+                ignoredAfter,
+                statementFlag: cashSettlement?.statementFlag ?? null,
+              };
+            });
+
+            // OUTSIDE TRANSACTION: handle outcomes
+            if (outcome?.ignoredAfter) {
+              log(
+                `Late ${rawEvent} after ${outcome.ignoredAfter}: status patch skipped (no rewind), correlation bound`
+              );
+              await markProcessed();
+              return;
             }
-            return;
+
+            if (outcome?.mapConflict) {
+              log(`providerOrderId ${providerOrderId} already mapped to order ${outcome.mapConflict.orderId}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  mappedOrderId: outcome.mapConflict.orderId,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook providerOrderId already mapped to another order - no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.foreignProvider) {
+              // The order is bound to a DIFFERENT provider: the signed callback
+              // names a booking another provider owns. Park it HIGH instead of
+              // applying B's state (or COD settlement) to A's booking.
+              log(
+                `foreign provider takeover rejected on the correlated path: binding is ${outcome.foreignProvider}, callback is ${provider}`
+              );
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  boundProvider: outcome.foreignProvider,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook names a booking held by ${outcome.foreignProvider} - no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.terminal) {
+              log(`correlated callback for already terminal order ${targetOrderId} ignored (no regression)`);
+              await markProcessed();
+              return;
+            }
+
+            if (outcome?.foreignProvider) {
+              log(`foreign provider takeover rejected: pending is ${outcome.foreignProvider}, callback is ${provider}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  boundProvider: outcome.foreignProvider,
+                  callbackProvider: provider,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook foreign provider takeover rejected — no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.branchMismatch) {
+              log(`foreign branch takeover rejected for order ${targetOrderId}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook foreign branch takeover rejected — no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.staleGeneration || outcome?.tokenMismatch) {
+              log(
+                `stale generation or token mismatch callback rejected for order ${targetOrderId}`
+              );
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  callbackGeneration: outcome.staleGeneration?.callbackGen ?? correlationInfo?.generation ?? null,
+                  pendingGeneration: outcome.staleGeneration?.pendingGen ?? null,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook stale generation or token mismatch rejected for order ${targetOrderId} — no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.futureGeneration) {
+              log(`future generation callback rejected for order ${targetOrderId}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  rawEvent: rawEvent || null,
+                  reason: "order_id_conflict",
+                },
+                `${provider} webhook future generation callback rejected — no state flipped`,
+                "high"
+              );
+              await markParked("order_id_conflict");
+              return;
+            }
+
+            if (outcome?.staleProviderEvent) {
+              log(`Out-of-order ${rawEvent} ignored on already-bound order ${targetOrderId}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                { orderId: targetOrderId, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
+                `${provider} ${rawEvent || "unknown"} arrived after a newer event — no state rewind`,
+                "low",
+                { snapshot: false }
+              );
+              await markParked("stale_provider_event");
+              return;
+            }
+
+            if (outcome?.alreadyBound) {
+              log(`order ${targetOrderId} already bound to ${providerOrderId} (event patch applied)`);
+              if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
+              await markProcessed();
+              if (outcome.riderCancelOutcome) {
+                try {
+                  const branchId = outcome.freshOrder?.branchId;
+                  if (typeof branchId === "string" && branchId) {
+                    await dispatchFCM({
+                      topic: `branch_${branchId}_orders`,
+                      ...riderCancelBranchAlert(targetOrderId, outcome.riderCancelOutcome),
+                      purpose: "operational",
+                      actor: { trusted: true },
+                    });
+                  }
+                } catch {
+                  // Best effort
+                }
+              }
+              return;
+            }
+
+            if (outcome?.notPending) {
+              log(`unproven correlation parked for order ${targetOrderId}`);
+              await parkDispatchEvent(
+                provider,
+                parkId,
+                {
+                  orderId: targetOrderId,
+                  providerOrderId,
+                  rawEvent: rawEvent || null,
+                  reason: "unbound_order",
+                },
+                `${provider} webhook unproven correlation for order ${targetOrderId} — parked`,
+                "medium"
+              );
+              await markParked("unbound_order");
+              if (providerOrderId) {
+                throw new DispatchWebhookRetryRequested(
+                  `${provider} webhook parked (unproven correlation) for ${String(providerOrderId).slice(0, 64)} - retry requested`
+                );
+              }
+              return;
+            }
+
+            if (outcome?.ok) {
+              if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
+              await markProcessed();
+              if (outcome.riderCancelOutcome) {
+                try {
+                  const branchId = outcome.freshOrder?.branchId;
+                  if (typeof branchId === "string" && branchId) {
+                    await dispatchFCM({
+                      topic: `branch_${branchId}_orders`,
+                      ...riderCancelBranchAlert(targetOrderId, outcome.riderCancelOutcome),
+                      purpose: "operational",
+                      actor: { trusted: true },
+                    });
+                  }
+                } catch {
+                  // Best effort
+                }
+              }
+              return;
+            }
           }
+        }
+
+        log(`unbound order hint parked: order ${orderIdHint} has no dispatch binding`);
+        await parkDispatchEvent(
+          provider,
+          parkId,
+          {
+            orderId: orderIdHint,
+            providerOrderId,
+            rawEvent: rawEvent || null,
+            reason: "unbound_order",
+          },
+          `${provider} webhook hint names an order with no dispatch binding — parked, no state flipped`,
+          "medium"
+        );
+        await markParked("unbound_order");
+        // A real provider order is named but not bound YET: only a retry can
+        // resolve this, so ask for one instead of answering 200.
+        if (providerOrderId) {
+          throw new DispatchWebhookRetryRequested(
+            `${provider} webhook parked (unbound_order) for ${String(providerOrderId).slice(0, 64)} - retry requested`
+          );
+        }
+        return;
+      } else if (hintOrder && boundHintId && callbackHintId && boundHintId !== callbackHintId) {
+        log(
+          `hint/order conflict parked: order ${orderIdHint} bound to ${binding}, event says ${providerOrderId}`
+        );
+        await parkDispatchEvent(
+          provider,
+          parkId,
+          {
+            orderId: orderIdHint,
+            providerOrderId,
+            mappedOrderId: binding,
+            rawEvent: rawEvent || null,
+            reason: "order_id_conflict",
+          },
+          `${provider} webhook hint/order binding conflict parked — no state flipped`,
+          "high"
+        );
+        await markParked("order_id_conflict");
+        return;
+      }
+    }
+
+    if (!orderRef) {
+      log(`No matching order for event ${rawEvent} (providerOrderId=${providerOrderId || "n/a"})`);
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        { orderId: orderIdHint, providerOrderId, rawEvent: rawEvent || null, reason: "no_matching_order" },
+        `${provider} webhook for unmatched order parked for review`,
+        "medium"
+      );
+      await markParked("no_matching_order");
+      // Bindings are written after the provider's book response, so a callback
+      // that names a real provider order can legitimately arrive before the map
+      // row exists. Retry-signal that case; an event with no usable id at all is
+      // terminal (nothing will ever match it).
+      if (providerOrderId) {
+        throw new DispatchWebhookRetryRequested(
+          `${provider} webhook parked (no_matching_order) for ${String(providerOrderId).slice(0, 64)} - retry requested`
+        );
+      }
+      return;
+    }
+
+    // ONE pre-write order read — it feeds the terminal guard AND the
+    // `order.delivery` mirror merge base below.
+    let currentOrder: Record<string, any> = {};
+    try {
+      const current = await orderRef.get();
+      currentOrder = (current.data() || {}) as Record<string, any>;
+    } catch (err: any) {
+      // Fail closed: if we cannot prove the order is not yet delivered, skip
+      // the flip rather than risk rewinding DELIVERED state.
+      console.error(
+        `[Dispatch Webhook/${provider}] pre-write order read failed:`,
+        err?.message || err
+      );
+      throw new Error(`Pre-write order read failed: ${err?.message || err}`);
+    }
+
+    // ---- P1-D: provider evidence resolves an unconfirmed local release.
+    // A released booking's cancellation callback is EXACTLY the proof that no
+    // rider is on the road for it. It resolves the block stamped by
+    // dispatchCancel (dispatchPendingCancel) and nothing else: the ownership proof
+    // below still parks the callback HIGH instead of mutating the order's delivery
+    // state, because the branch already released that booking.
+    // Scoped to cancellations only — a DELIVERED from a released booking must
+    // never be read as "the order was cancelled".
+    if (event === "RIDER_CANCELLED") {
+      const pendingRecord = currentOrder.dispatchPendingCancel;
+      if (pendingCancelMatchesBooking(pendingRecord, provider, providerOrderId)) {
+        const confirmed = await confirmPendingCancelFromProvider(
+          orderRef.id,
+          provider,
+          providerOrderId,
+          "provider_webhook"
+        );
+        if (confirmed) {
+          log(
+            `provider cancellation confirmed the local release of ${provider}/${String(
+              providerOrderId || "?"
+            )} on order ${orderRef.id} — replacement dispatch re-opened`
+          );
+        }
+      }
+    }
+
+    // ---- Ownership proof (stale-map HIGH fix). The map row and the hint prove
+    // only WHAT THE CALLBACK CLAIMS; the order's CURRENT binding proves what the
+    // order still belongs to. `dispatchBook` rewrites dispatchProvider/
+    // dispatchOrderId on every (re)book and re-binds dispatch_order_map/{newId},
+    // but never deletes the superseded row — so a Borzo->Shadowfax rebook leaves
+    // the old map entry behind and its late DELIVERED/CANCELLED callback can
+    // still resolve here. The predicate is shared with the transaction's fresh
+    // re-read, so a rebook landing between the pre-read and the write cannot let
+    // the old booking's callback flip the new one.
+    const callbackBoundId = normalizeProviderOrderId(providerOrderId);
+    const parkOrderBindingConflict = async (conflict: BindingConflict) => {
+      const { reason, boundProvider, boundOrderId } = conflict;
+      log(
+        reason === "order_binding_released"
+          ? `order ${orderRef!.id} released booking ${provider}/${callbackBoundId || "?"} — parking ${rawEvent} high (reconciliation, no mutation)`
+          : reason === "order_binding_unproven"
+          ? `order ${orderRef!.id} carries no current provider binding — parking ${rawEvent} high (no mutation)`
+          : `order ${orderRef!.id} binding (${boundProvider || "?"} / ${boundOrderId || "?"}) disagrees with callback ${provider} / ${callbackBoundId || "?"} — parking ${rawEvent} high (no mutation)`
+      );
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        {
+          orderId: orderRef!.id,
+          providerOrderId,
+          mappedOrderId: orderRef!.id,
+          boundProvider: boundProvider || null,
+          boundOrderId: boundOrderId || null,
+          callbackProvider: provider,
+          callbackProviderOrderId: callbackBoundId,
+          ...(reason === "order_binding_released"
+            ? { releasedReason: conflict.releasedReason ?? null }
+            : {}),
+          rawEvent: rawEvent || null,
+          reason,
+        },
+        reason === "order_binding_released"
+          ? `${provider} webhook for ${rawEvent || "unknown"} names a RELEASED booking on order ${orderRef!.id} — parked for reconciliation, no state flipped`
+          : `${provider} webhook for ${rawEvent || "unknown"} parked: order ${orderRef!.id}'s current binding does not match the callback — no state flipped`,
+        "high"
+      );
+      await markParked(reason);
+    };
+
+    // The final mutation runs against a FRESH order snapshot inside one
+    // transaction. The previous flow checked binding/terminal/containment on a
+    // plain pre-read and then merged a write; a rebook landing in that window
+    // could apply the superseded provider's DELIVERED/RIDER_CANCELLED to the NEW
+    // booking. Every predicate below is re-evaluated on the transaction read and
+    // the event clock is monotonic per active booking.
+    type WebhookTxOutcome =
+      | { kind: "ok"; riderCancelOutcome: ReturnType<typeof computeWebhookEventPatch>["riderCancelOutcome"]; statementFlag?: any }
+      | { kind: "binding_conflict"; conflict: BindingConflict }
+      | { kind: "terminal" | "contained" | "stale_event" | "missing" | "ignored_after"; ignoredAfter?: string | null };
+
+    const applyEvent = async (tx: any): Promise<WebhookTxOutcome> => {
+      const freshSnap = await tx.get(orderRef);
+      const freshOrder: Record<string, any> = freshSnap.exists
+        ? ((freshSnap.data() || {}) as Record<string, any>)
+        : {};
+      if (!freshSnap.exists) return { kind: "missing" };
+
+      // Re-verify the CURRENT booking owner on the fresh snapshot. A stale map
+      // entry is not ownership; a rebook during the read/write window is now
+      // caught here instead of flipping the new booking.
+      const conflict = providerBindingConflict(freshOrder, provider, callbackBoundId);
+      if (conflict) return { kind: "binding_conflict", conflict };
+
+      // Terminal guard (mission §4): delivered/cancelled are final. The ONLY
+      // exemption is a DELIVERED re-confirm of an already-delivered order — a
+      // late DELIVERED must never turn a CANCELLED order into a paid delivery.
+      // The canonical lock is the ORDER status (a kitchen/customer cancel writes
+      // `status` and leaves `deliveryStatus` at its dispatch value). Checking only
+      // deliveryStatus let a late carrier callback resurrect a CANCELLED order as
+      // DELIVERED / OUT_FOR_DELIVERY. `terminalDeliveryStatus` covers both shapes.
+      const currentTerminal = terminalDeliveryStatus(freshOrder);
+      // Self-confirm only a genuinely delivered-shaped terminal, never a
+      // cancelled-shaped one that happens to carry deliveryStatus "delivered".
+      const terminalSelfConfirm = event === "DELIVERED" && currentTerminal === "delivered";
+      if (currentTerminal !== null && !terminalSelfConfirm) return { kind: "terminal" };
+
+      // F6-sticky: once the ACTIVE booking is contained for manual review, every
+      // non-DELIVERED event is consumed. DELIVERED stays exempt: a real delivery
+      // after a customer called it off wins. A rebook releases containment via
+      // dispatchBook's rewrite, detected on this fresh snapshot.
+      if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
+        return { kind: "contained" };
+      }
+
+      // Monotonic provider clock: a delayed callback whose event time is not
+      // NEWER than the last applied event for this booking must not rewind state.
+      // Timestamp-less Borzo events keep the arrival-order behaviour they had.
+      // The clock is scoped to the active dispatchOrderId: dispatchBook does
+      // not clear lastProviderEventAtMs on rebook, so an unscoped/mismatched
+      // timestamp belongs to a superseded booking and must not park this
+      // booking's events as stale. Legacy unscoped values reset on first use.
+      // DELIVERED is forward-only (Borzo has no status poller, so a late
+      // completion must still close the order / settle COD); the terminal guard
+      // above still refuses it on a cancelled order.
+      const clockDispatchOrderId = normalizeProviderOrderId(
+        freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null
+      );
+      if (eventTs !== null && event !== "DELIVERED") {
+        const stored = Number(freshOrder.lastProviderEventAtMs);
+        const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
+        // Providers commonly stamp events in the same second: equality is NOT
+        // out-of-order. Exact redeliveries are already deduped by event id/body
+        // hash, so a distinct event at the same instant may legitimately advance
+        // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
+        // stale; terminal/containment are re-checked BEFORE this clock guard.
+        const clockDecides =
+          Number.isFinite(stored) &&
+          Boolean(storedScope) &&
+          Boolean(clockDispatchOrderId) &&
+          storedScope === clockDispatchOrderId;
+        if (clockDecides && eventTs < stored) return { kind: "stale_event" };
+        // No scoped clock to compare with (first event, legacy row, or a
+        // rebooked/superseded booking): fall back to the wall clock so an ancient
+        // first event can never apply blind. A RETRY still carries the original
+        // timestamp; this is deliberately not a retryable class.
+        if (!clockDecides && Date.now() - eventTs > DISPATCH_WEBHOOK_FRESHNESS_MS) {
+          return { kind: "stale_event" };
         }
       }
 
-      log(`unbound order hint parked: order ${orderIdHint} has no dispatch binding`);
+      const eventPatch = computeWebhookEventPatch(
+        freshOrder,
+        event,
+        rawEvent,
+        provider,
+        providerOrderId,
+        payload,
+        driver,
+        composedDriverName,
+        riderGps
+      );
+      if (eventPatch.ignoredAfter) {
+        return { kind: "ignored_after", ignoredAfter: eventPatch.ignoredAfter };
+      }
+
+      // COD cash settlement in THIS transaction, before the DELIVERED write.
+      let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
+      if (event === "DELIVERED") {
+        cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, orderRef.id);
+      }
+
+      tx.set(
+        orderRef,
+        {
+          ...eventPatch.updateData,
+          ...(cashSettlement?.patch ?? {}),
+          ...(eventTs !== null
+            ? {
+                lastProviderEventAtMs: eventTs,
+                lastProviderEventDispatchOrderId:
+                  clockDispatchOrderId ?? String(providerOrderId ?? ""),
+              }
+            : {}),
+        },
+        { merge: true }
+      );
+      return { kind: "ok", riderCancelOutcome: eventPatch.riderCancelOutcome, statementFlag: cashSettlement?.statementFlag ?? null };
+    };
+
+    const outcome: WebhookTxOutcome =
+      db && typeof (db as any).runTransaction === "function"
+        ? await (db as any).runTransaction(applyEvent)
+        : // Test shims without transactions still get the same fresh re-check.
+          await applyEvent({
+            get: (ref: any) => ref.get(),
+            set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+          });
+
+    if (outcome.kind === "binding_conflict") {
+      await parkOrderBindingConflict(outcome.conflict);
+      return;
+    }
+    if (outcome.kind === "terminal") {
+      log(`Late ${rawEvent} after terminal delivery status ignored (no rewind)`);
+      await markProcessed();
+      return;
+    }
+    if (outcome.kind === "contained") {
+      log(`${rawEvent} on order ${orderRef.id} ignored: booking already contained for manual review — no rebook flag, no alert, no state overwrite`);
+      await markProcessed();
+      return;
+    }
+    if (outcome.kind === "stale_event") {
+      // A dropped LOCATION update is noise; a dropped STATE-CHANGING event is a
+      // lost fact (a carrier cancel or delivery the order will never record).
+      // The clock rejects it on every redelivery, so nobody would otherwise ever
+      // see it - alert HIGH with a snapshot for the state-changing kinds.
+      const stateChangingStale = new Set([
+        "DRIVER_ALLOCATED",
+        "ARRIVED_AT_PICKUP",
+        "STARTED_DELIVERY",
+        "DELIVERED",
+        "RIDER_CANCELLED",
+      ]).has(event);
+      log(
+        `Out-of-order ${rawEvent} ignored: a newer provider event is already applied` +
+          (stateChangingStale ? " (state-changing event parked for staff review)" : "")
+      );
       await parkDispatchEvent(
         provider,
         parkId,
-        {
-          orderId: orderIdHint,
-          providerOrderId,
-          rawEvent: rawEvent || null,
-          reason: "unbound_order",
-        },
-        `${provider} webhook hint names an order with no dispatch binding — parked, no state flipped`,
+        { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
+        `${provider} ${rawEvent || "unknown"} arrived after a newer event - no state rewind`,
+        stateChangingStale ? "high" : "low",
+        { snapshot: stateChangingStale }
+      );
+      await markParked("stale_provider_event");
+      return;
+    }
+    if (outcome.kind === "missing") {
+      log(`Order vanished before ${rawEvent} could be applied — parking (no write)`);
+      await parkDispatchEvent(
+        provider,
+        parkId,
+        { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "no_matching_order" },
+        `${provider} ${rawEvent || "unknown"} resolved to an order that no longer exists — parked`,
         "medium"
       );
-      await markParked("unbound_order");
-      // A real provider order is named but not bound YET: only a retry can
-      // resolve this, so ask for one instead of answering 200.
-      if (providerOrderId) {
-        throw new DispatchWebhookRetryRequested(
-          `${provider} webhook parked (unbound_order) for ${String(providerOrderId).slice(0, 64)} - retry requested`
-        );
-      }
-      return;
-    } else if (hintOrder && boundHintId && callbackHintId && boundHintId !== callbackHintId) {
-      log(
-        `hint/order conflict parked: order ${orderIdHint} bound to ${binding}, event says ${providerOrderId}`
-      );
-      await parkDispatchEvent(
-        provider,
-        parkId,
-        {
-          orderId: orderIdHint,
-          providerOrderId,
-          mappedOrderId: binding,
-          rawEvent: rawEvent || null,
-          reason: "order_id_conflict",
-        },
-        `${provider} webhook hint/order binding conflict parked — no state flipped`,
-        "high"
-      );
-      await markParked("order_id_conflict");
+      await markParked("no_matching_order");
       return;
     }
-  }
-
-  if (!orderRef) {
-    log(`No matching order for event ${rawEvent} (providerOrderId=${providerOrderId || "n/a"})`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      { orderId: orderIdHint, providerOrderId, rawEvent: rawEvent || null, reason: "no_matching_order" },
-      `${provider} webhook for unmatched order parked for review`,
-      "medium"
-    );
-    await markParked("no_matching_order");
-    // Bindings are written after the provider's book response, so a callback
-    // that names a real provider order can legitimately arrive before the map
-    // row exists. Retry-signal that case; an event with no usable id at all is
-    // terminal (nothing will ever match it).
-    if (providerOrderId) {
-      throw new DispatchWebhookRetryRequested(
-        `${provider} webhook parked (no_matching_order) for ${String(providerOrderId).slice(0, 64)} - retry requested`
-      );
+    if (outcome.kind === "ignored_after") {
+      log(`Late ${rawEvent} after ${outcome.ignoredAfter} ignored (no rewind)`);
+      await markProcessed();
+      return;
     }
-    return;
-  }
+    if (outcome.kind !== "ok") return; // defensive: every rejection is handled above
+    if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
+    const riderCancelOutcome = outcome.riderCancelOutcome;
+    await markProcessed();
 
-  // ONE pre-write order read — it feeds the terminal guard AND the
-  // `order.delivery` mirror merge base below.
-  let currentOrder: Record<string, any> = {};
-  try {
-    const current = await orderRef.get();
-    currentOrder = (current.data() || {}) as Record<string, any>;
-  } catch (err: any) {
-    // Fail closed: if we cannot prove the order is not yet delivered, skip
-    // the flip rather than risk rewinding DELIVERED state.
-    console.error(
-      `[Dispatch Webhook/${provider}] pre-write order read failed:`,
-      err?.message || err
-    );
-    throw new Error(`Pre-write order read failed: ${err?.message || err}`);
-  }
-
-  // ---- P1-D: provider evidence resolves an unconfirmed local release.
-  // A released booking's cancellation callback is EXACTLY the proof that no
-  // rider is on the road for it. It resolves the block stamped by
-  // dispatchCancel (dispatchPendingCancel) and nothing else: the ownership proof
-  // below still parks the callback HIGH instead of mutating the order's delivery
-  // state, because the branch already released that booking.
-  // Scoped to cancellations only — a DELIVERED from a released booking must
-  // never be read as "the order was cancelled".
-  if (event === "RIDER_CANCELLED") {
-    const pendingRecord = currentOrder.dispatchPendingCancel;
-    if (pendingCancelMatchesBooking(pendingRecord, provider, providerOrderId)) {
-      const confirmed = await confirmPendingCancelFromProvider(
-        orderRef.id,
-        provider,
-        providerOrderId,
-        "provider_webhook"
-      );
-      if (confirmed) {
-        log(
-          `provider cancellation confirmed the local release of ${provider}/${String(
-            providerOrderId || "?"
-          )} on order ${orderRef.id} — replacement dispatch re-opened`
-        );
+    // Branch alert so nobody has to notice a silent rebook need. F6: the alert
+    // TEXT follows the cause — a customer-cancelled or returned delivery asks
+    // staff for manual review and carries needsRebook:"false"; only a genuine
+    // carrier/no-rider cancel asks staff to rebook.
+    if (riderCancelOutcome) {
+      try {
+        const snap = await orderRef.get();
+        const branchId = snap.data()?.branchId;
+        if (typeof branchId === "string" && branchId) {
+          await dispatchFCM({
+            topic: `branch_${branchId}_orders`,
+            ...riderCancelBranchAlert(orderRef.id, riderCancelOutcome),
+            purpose: "operational",
+            actor: { trusted: true },
+          });
+        }
+      } catch (err: any) {
+        console.warn(`[Dispatch Webhook/${provider}] branch rebook alert failed:`, err?.message || err);
       }
     }
-  }
-
-  // ---- Ownership proof (stale-map HIGH fix). The map row and the hint prove
-  // only WHAT THE CALLBACK CLAIMS; the order's CURRENT binding proves what the
-  // order still belongs to. `dispatchBook` rewrites dispatchProvider/
-  // dispatchOrderId on every (re)book and re-binds dispatch_order_map/{newId},
-  // but never deletes the superseded row — so a Borzo->Shadowfax rebook leaves
-  // the old map entry behind and its late DELIVERED/CANCELLED callback can
-  // still resolve here. The predicate is shared with the transaction's fresh
-  // re-read, so a rebook landing between the pre-read and the write cannot let
-  // the old booking's callback flip the new one.
-  const callbackBoundId = normalizeProviderOrderId(providerOrderId);
-  const parkOrderBindingConflict = async (conflict: BindingConflict) => {
-    const { reason, boundProvider, boundOrderId } = conflict;
-    log(
-      reason === "order_binding_released"
-        ? `order ${orderRef!.id} released booking ${provider}/${callbackBoundId || "?"} — parking ${rawEvent} high (reconciliation, no mutation)`
-        : reason === "order_binding_unproven"
-        ? `order ${orderRef!.id} carries no current provider binding — parking ${rawEvent} high (no mutation)`
-        : `order ${orderRef!.id} binding (${boundProvider || "?"} / ${boundOrderId || "?"}) disagrees with callback ${provider} / ${callbackBoundId || "?"} — parking ${rawEvent} high (no mutation)`
-    );
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      {
-        orderId: orderRef!.id,
-        providerOrderId,
-        mappedOrderId: orderRef!.id,
-        boundProvider: boundProvider || null,
-        boundOrderId: boundOrderId || null,
-        callbackProvider: provider,
-        callbackProviderOrderId: callbackBoundId,
-        ...(reason === "order_binding_released"
-          ? { releasedReason: conflict.releasedReason ?? null }
-          : {}),
-        rawEvent: rawEvent || null,
-        reason,
-      },
-      reason === "order_binding_released"
-        ? `${provider} webhook for ${rawEvent || "unknown"} names a RELEASED booking on order ${orderRef!.id} — parked for reconciliation, no state flipped`
-        : `${provider} webhook for ${rawEvent || "unknown"} parked: order ${orderRef!.id}'s current binding does not match the callback — no state flipped`,
-      "high"
-    );
-    await markParked(reason);
-  };
-
-  // The final mutation runs against a FRESH order snapshot inside one
-  // transaction. The previous flow checked binding/terminal/containment on a
-  // plain pre-read and then merged a write; a rebook landing in that window
-  // could apply the superseded provider's DELIVERED/RIDER_CANCELLED to the NEW
-  // booking. Every predicate below is re-evaluated on the transaction read and
-  // the event clock is monotonic per active booking.
-  type WebhookTxOutcome =
-    | { kind: "ok"; riderCancelOutcome: ReturnType<typeof computeWebhookEventPatch>["riderCancelOutcome"]; statementFlag?: any }
-    | { kind: "binding_conflict"; conflict: BindingConflict }
-    | { kind: "terminal" | "contained" | "stale_event" | "missing" | "ignored_after"; ignoredAfter?: string | null };
-
-  const applyEvent = async (tx: any): Promise<WebhookTxOutcome> => {
-    const freshSnap = await tx.get(orderRef);
-    const freshOrder: Record<string, any> = freshSnap.exists
-      ? ((freshSnap.data() || {}) as Record<string, any>)
-      : {};
-    if (!freshSnap.exists) return { kind: "missing" };
-
-    // Re-verify the CURRENT booking owner on the fresh snapshot. A stale map
-    // entry is not ownership; a rebook during the read/write window is now
-    // caught here instead of flipping the new booking.
-    const conflict = providerBindingConflict(freshOrder, provider, callbackBoundId);
-    if (conflict) return { kind: "binding_conflict", conflict };
-
-    // Terminal guard (mission §4): delivered/cancelled are final. The ONLY
-    // exemption is a DELIVERED re-confirm of an already-delivered order — a
-    // late DELIVERED must never turn a CANCELLED order into a paid delivery.
-    // The canonical lock is the ORDER status (a kitchen/customer cancel writes
-    // `status` and leaves `deliveryStatus` at its dispatch value). Checking only
-    // deliveryStatus let a late carrier callback resurrect a CANCELLED order as
-    // DELIVERED / OUT_FOR_DELIVERY. `terminalDeliveryStatus` covers both shapes.
-    const currentTerminal = terminalDeliveryStatus(freshOrder);
-    // Self-confirm only a genuinely delivered-shaped terminal, never a
-    // cancelled-shaped one that happens to carry deliveryStatus "delivered".
-    const terminalSelfConfirm = event === "DELIVERED" && currentTerminal === "delivered";
-    if (currentTerminal !== null && !terminalSelfConfirm) return { kind: "terminal" };
-
-    // F6-sticky: once the ACTIVE booking is contained for manual review, every
-    // non-DELIVERED event is consumed. DELIVERED stays exempt: a real delivery
-    // after a customer called it off wins. A rebook releases containment via
-    // dispatchBook's rewrite, detected on this fresh snapshot.
-    if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
-      return { kind: "contained" };
-    }
-
-    // Monotonic provider clock: a delayed callback whose event time is not
-    // NEWER than the last applied event for this booking must not rewind state.
-    // Timestamp-less Borzo events keep the arrival-order behaviour they had.
-    // The clock is scoped to the active dispatchOrderId: dispatchBook does
-    // not clear lastProviderEventAtMs on rebook, so an unscoped/mismatched
-    // timestamp belongs to a superseded booking and must not park this
-    // booking's events as stale. Legacy unscoped values reset on first use.
-    // DELIVERED is forward-only (Borzo has no status poller, so a late
-    // completion must still close the order / settle COD); the terminal guard
-    // above still refuses it on a cancelled order.
-    const clockDispatchOrderId = normalizeProviderOrderId(
-      freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null
-    );
-    if (eventTs !== null && event !== "DELIVERED") {
-      const stored = Number(freshOrder.lastProviderEventAtMs);
-      const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
-      // Providers commonly stamp events in the same second: equality is NOT
-      // out-of-order. Exact redeliveries are already deduped by event id/body
-      // hash, so a distinct event at the same instant may legitimately advance
-      // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
-      // stale; terminal/containment are re-checked BEFORE this clock guard.
-      const clockDecides =
-        Number.isFinite(stored) &&
-        Boolean(storedScope) &&
-        Boolean(clockDispatchOrderId) &&
-        storedScope === clockDispatchOrderId;
-      if (clockDecides && eventTs < stored) return { kind: "stale_event" };
-      // No scoped clock to compare with (first event, legacy row, or a
-      // rebooked/superseded booking): fall back to the wall clock so an ancient
-      // first event can never apply blind. A RETRY still carries the original
-      // timestamp; this is deliberately not a retryable class.
-      if (!clockDecides && Date.now() - eventTs > DISPATCH_WEBHOOK_FRESHNESS_MS) {
-        return { kind: "stale_event" };
-      }
-    }
-
-    const eventPatch = computeWebhookEventPatch(
-      freshOrder,
-      event,
-      rawEvent,
-      provider,
-      providerOrderId,
-      payload,
-      driver,
-      composedDriverName,
-      riderGps
-    );
-    if (eventPatch.ignoredAfter) {
-      return { kind: "ignored_after", ignoredAfter: eventPatch.ignoredAfter };
-    }
-
-    // COD cash settlement in THIS transaction, before the DELIVERED write.
-    let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
-    if (event === "DELIVERED") {
-      cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, orderRef.id);
-    }
-
-    tx.set(
-      orderRef,
-      {
-        ...eventPatch.updateData,
-        ...(cashSettlement?.patch ?? {}),
-        ...(eventTs !== null
-          ? {
-              lastProviderEventAtMs: eventTs,
-              lastProviderEventDispatchOrderId:
-                clockDispatchOrderId ?? String(providerOrderId ?? ""),
-            }
-          : {}),
-      },
-      { merge: true }
-    );
-    return { kind: "ok", riderCancelOutcome: eventPatch.riderCancelOutcome, statementFlag: cashSettlement?.statementFlag ?? null };
-  };
-
-  const outcome: WebhookTxOutcome =
-    db && typeof (db as any).runTransaction === "function"
-      ? await (db as any).runTransaction(applyEvent)
-      : // Test shims without transactions still get the same fresh re-check.
-        await applyEvent({
-          get: (ref: any) => ref.get(),
-          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
-        });
-
-  if (outcome.kind === "binding_conflict") {
-    await parkOrderBindingConflict(outcome.conflict);
-    return;
-  }
-  if (outcome.kind === "terminal") {
-    log(`Late ${rawEvent} after terminal delivery status ignored (no rewind)`);
-    await markProcessed();
-    return;
-  }
-  if (outcome.kind === "contained") {
-    log(`${rawEvent} on order ${orderRef.id} ignored: booking already contained for manual review — no rebook flag, no alert, no state overwrite`);
-    await markProcessed();
-    return;
-  }
-  if (outcome.kind === "stale_event") {
-    // A dropped LOCATION update is noise; a dropped STATE-CHANGING event is a
-    // lost fact (a carrier cancel or delivery the order will never record).
-    // The clock rejects it on every redelivery, so nobody would otherwise ever
-    // see it - alert HIGH with a snapshot for the state-changing kinds.
-    const stateChangingStale = new Set([
-      "DRIVER_ALLOCATED",
-      "ARRIVED_AT_PICKUP",
-      "STARTED_DELIVERY",
-      "DELIVERED",
-      "RIDER_CANCELLED",
-    ]).has(event);
-    log(
-      `Out-of-order ${rawEvent} ignored: a newer provider event is already applied` +
-        (stateChangingStale ? " (state-changing event parked for staff review)" : "")
-    );
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
-      `${provider} ${rawEvent || "unknown"} arrived after a newer event - no state rewind`,
-      stateChangingStale ? "high" : "low",
-      { snapshot: stateChangingStale }
-    );
-    await markParked("stale_provider_event");
-    return;
-  }
-  if (outcome.kind === "missing") {
-    log(`Order vanished before ${rawEvent} could be applied — parking (no write)`);
-    await parkDispatchEvent(
-      provider,
-      parkId,
-      { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "no_matching_order" },
-      `${provider} ${rawEvent || "unknown"} resolved to an order that no longer exists — parked`,
-      "medium"
-    );
-    await markParked("no_matching_order");
-    return;
-  }
-  if (outcome.kind === "ignored_after") {
-    log(`Late ${rawEvent} after ${outcome.ignoredAfter} ignored (no rewind)`);
-    await markProcessed();
-    return;
-  }
-  if (outcome.kind !== "ok") return; // defensive: every rejection is handled above
-  if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
-  const riderCancelOutcome = outcome.riderCancelOutcome;
-  await markProcessed();
-
-  // Branch alert so nobody has to notice a silent rebook need. F6: the alert
-  // TEXT follows the cause — a customer-cancelled or returned delivery asks
-  // staff for manual review and carries needsRebook:"false"; only a genuine
-  // carrier/no-rider cancel asks staff to rebook.
-  if (riderCancelOutcome) {
-    try {
-      const snap = await orderRef.get();
-      const branchId = snap.data()?.branchId;
-      if (typeof branchId === "string" && branchId) {
-        await dispatchFCM({
-          topic: `branch_${branchId}_orders`,
-          ...riderCancelBranchAlert(orderRef.id, riderCancelOutcome),
-          purpose: "operational",
-          actor: { trusted: true },
-        });
-      }
-    } catch (err: any) {
-      console.warn(`[Dispatch Webhook/${provider}] branch rebook alert failed:`, err?.message || err);
-    }
+  } catch (err) {
+    // Order transaction / park / pre-write failure: release our `processing`
+    // lease so an immediate provider retry is not blocked for 5 minutes.
+    // (Already-parked/processed rows are untouched by the release.)
+    await releaseDispatchWebhookClaim(db, parkId);
+    throw err;
   }
 }

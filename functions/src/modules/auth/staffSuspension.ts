@@ -4,7 +4,11 @@ import { auth, db } from "../../core/firebase";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { staffSuspensionSchema, type StaffSuspensionInput } from "./staffSuspension.schema";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
-import { validateAndNormalizeRole } from "./claimsManager";
+import {
+  validateAndNormalizeRole,
+  hasOtherActiveBrandOwner,
+  lastBrandOwnerConflictError,
+} from "./claimsManager";
 import { authoritativeBranchScope } from "../notifications/topics";
 import {
   emptyChannelCleanup,
@@ -236,6 +240,34 @@ export async function setStaffActive(
     const effectiveRole = registryRole || targetRole;
     if (!(STAFF_ROLES as readonly string[]).includes(canonicalRole(effectiveRole))) {
       throw refusal("TARGET_NOT_STAFF", "Only staff accounts can be suspended here.", 409);
+    }
+
+    if (canonicalRole(effectiveRole) === "brand_owner") {
+      // Only a brand_owner actor may suspend/reactivate another brand_owner;
+      // a developer must not deactivate the tier that outranks it.
+      if (actorRole !== "brand_owner") {
+        throw refusal(
+          "FORBIDDEN",
+          "Only a brand owner may change suspension for another brand owner.",
+          403
+        );
+      }
+      // Last-active-owner floor, atomic in THIS transaction and evaluated
+      // before any write: suspending the sole remaining active brand_owner
+      // leaves nobody with the authority to mint a replacement brand_owner.
+      if (!input.active) {
+        const targetCurrentlyActive =
+          targetAdmin?.active !== false &&
+          targetSnap.exists &&
+          target.active === true;
+        if (targetCurrentlyActive) {
+          const hasOther = await hasOtherActiveBrandOwner(
+            (refOrQuery) => tx.get(refOrQuery),
+            input.targetUid
+          );
+          if (!hasOther) throw lastBrandOwnerConflictError();
+        }
+      }
     }
 
     const scopeList = (value: unknown): string[] =>

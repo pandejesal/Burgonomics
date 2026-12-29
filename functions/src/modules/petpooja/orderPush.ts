@@ -82,6 +82,13 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 const PRINTED_NAME_MAX = 120;
 const PRINTED_GROUP_MAX = 80;
 const PRINTED_TEXT_MAX = 500;
+// Order-level instructions keep their existing PRINTED_TEXT_MAX budget; the
+// appended per-item note block gets its own budget so total `description`
+// stays bounded without ever truncating order-level notes to make room.
+const PRINTED_ORDER_DESCRIPTION_MAX = 1000;
+const PRINTED_ITEM_NOTES_BLOCK_MAX = 480;
+const PRINTED_ITEM_NOTE_NAME_MAX = 60;
+const PRINTED_ITEM_NOTE_TEXT_MAX = 180;
 const PRINTED_TABLE_MAX = 32;
 const PRINTED_ADDRESS_MAX = 500;
 const PRINTED_CONTACT_MAX = 254;
@@ -135,6 +142,86 @@ function joinPrintedInstructions(...candidates: unknown[]): string {
     parts.push(text);
   }
   return sanitizePrintedText(parts.join("; "), PRINTED_TEXT_MAX);
+}
+
+/**
+ * Append a compact `<qty>x <itemName>: <note>` summary of line-level
+ * instructions to the order-level KOT `description`. Petpooja's OrderItem
+ * contract has no `description` field (only Order.details.description prints
+ * special instructions on the KOT), so line-only notes from legacy/API/direct
+ * orders must ride here too. Order-level instructions come FIRST and are
+ * never truncated to make room: only the appended item-note block is capped
+ * and truncated to fit the remaining budget. Returns `orderLevelText`
+ * byte-identically when no line contributes a non-duplicate note.
+ */
+function appendItemNotesToOrderDescription(
+  orderLevelText: string,
+  lines: ReadonlyArray<{ name: string; quantity: string; note: string }>
+): string {
+  const orderLevelLower = orderLevelText.toLowerCase();
+  const orderSegments = new Set(
+    orderLevelLower === "" ? [] : orderLevelLower.split("; ").map((s) => s.trim())
+  );
+  const entries: Array<{ prefix: string; text: string }> = [];
+  for (const line of lines) {
+    const note = sanitizePrintedText(line.note, PRINTED_TEXT_MAX);
+    if (note === "") continue;
+    const remainingSegments = note
+      .split("; ")
+      .map((part) => part.trim())
+      .filter((part) => {
+        if (part === "") return false;
+        const key = part.toLowerCase();
+        return (
+          !orderSegments.has(key) &&
+          !(orderLevelLower !== "" && orderLevelLower.includes(key))
+        );
+      });
+    if (remainingSegments.length === 0) continue;
+    const name = sanitizePrintedText(line.name, PRINTED_ITEM_NOTE_NAME_MAX) || "Item";
+    const qty = sanitizePrintedText(line.quantity, PRINTED_GROUP_MAX) || "1";
+    const cleanNote = sanitizePrintedText(
+      remainingSegments.join("; "),
+      PRINTED_ITEM_NOTE_TEXT_MAX
+    );
+    if (cleanNote === "") continue;
+    const prefix = `${qty}x ${name}: `;
+    entries.push({ prefix, text: `${prefix}${cleanNote}` });
+  }
+  if (entries.length === 0) return orderLevelText;
+
+  const separator = orderLevelText !== "" ? "; " : "";
+  const remainingTotalBudget =
+    PRINTED_ORDER_DESCRIPTION_MAX -
+    [...orderLevelText].length -
+    [...separator].length;
+  const blockBudget = Math.min(PRINTED_ITEM_NOTES_BLOCK_MAX, remainingTotalBudget);
+  if (blockBudget <= 0) return orderLevelText;
+
+  const kept: string[] = [];
+  let used = 0;
+  for (const entry of entries) {
+    const entryLen = [...entry.text].length;
+    const cost = entryLen + (kept.length > 0 ? 2 : 0);
+    if (used + cost <= blockBudget) {
+      kept.push(entry.text);
+      used += cost;
+      continue;
+    }
+    // Truncate ONLY the trailing item note to fill the remaining budget.
+    const avail = blockBudget - used - (kept.length > 0 ? 2 : 0);
+    const prefixLen = [...entry.prefix].length;
+    if (avail > prefixLen) {
+      const partialNote = [...entry.text.slice(entry.prefix.length)]
+        .slice(0, avail - prefixLen)
+        .join("")
+        .trimEnd();
+      if (partialNote !== "") kept.push(entry.prefix + partialNote);
+    }
+    break;
+  }
+  if (kept.length === 0) return orderLevelText;
+  return orderLevelText + separator + kept.join("; ");
 }
 
 /**
@@ -2288,10 +2375,17 @@ export function formatPetpoojaOrderPayload(
     // `fulfillmentInstructions`, but cooking/allergy `notes` can coexist with
     // it — join every distinct non-empty source instead of dropping all but
     // the first.
-    description: joinPrintedInstructions(
-      order.fulfillmentInstructions,
-      order.notes,
-      order.specialInstructions
+    description: appendItemNotesToOrderDescription(
+      joinPrintedInstructions(
+        order.fulfillmentInstructions,
+        order.notes,
+        order.specialInstructions
+      ),
+      orderItems.map((line: any) => ({
+        name: line.name,
+        quantity: line.quantity,
+        note: line.description,
+      }))
     ),
     created_on: createdOn,
     // Documented contract: 1 only when the restaurant's own rider delivers

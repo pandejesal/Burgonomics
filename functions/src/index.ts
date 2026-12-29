@@ -4387,7 +4387,7 @@ app.post(
       // not be retried, when the correct action is "retry shortly". Mirrors
       // /auth/setClaims above; untyped crashes still answer opaque 500.
       const status =
-        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
+        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 409 || err.statusCode === 503
           ? err.statusCode
           : err.message?.includes("Permission denied")
             ? 403
@@ -4418,7 +4418,7 @@ app.post(
       // Same typed-status honouring as /auth/assignRole: a deliberate 503/400
       // from the claims service must not be re-labelled by message sniffing.
       const status =
-        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
+        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 409 || err.statusCode === 503
           ? err.statusCode
           : err.message?.includes("Permission denied")
             ? 403

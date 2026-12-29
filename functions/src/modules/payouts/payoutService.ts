@@ -88,6 +88,13 @@ export const PAYOUT_AUDIT_SCAN_LIMIT = 500;
  */
 export const STALE_CLAIM_RELEASE_MS = 30 * 60 * 1000;
 
+/**
+ * Fraud window after a branch bank-account edit during which automated
+ * RazorpayX payouts (Contact/Fund Account creation + /v1/payouts) are blocked.
+ * Manual `markSettlementPaid` and statement reads are unaffected.
+ */
+export const PAYOUT_BANK_CHANGE_COOLING_OFF_MS = 24 * 60 * 60 * 1000;
+
 const TERMINAL_REFUND_STATUSES = new Set([
   "COMPLETED",
   "FAILED",
@@ -390,7 +397,13 @@ export function payoutErrorResponse(err: any): {
 function toMillis(value: unknown): number {
   if (value === null || value === undefined) return NaN;
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  const candidate = value as { toMillis?: () => number; toDate?: () => Date; seconds?: number };
+  if (value instanceof Date) return value.getTime();
+  const candidate = value as {
+    toMillis?: () => number;
+    toDate?: () => Date;
+    seconds?: number;
+    _seconds?: number;
+  };
   if (typeof candidate?.toMillis === "function") {
     const ms = Number(candidate.toMillis());
     return Number.isFinite(ms) ? ms : NaN;
@@ -402,8 +415,34 @@ function toMillis(value: unknown): number {
   if (typeof candidate?.seconds === "number" && Number.isFinite(candidate.seconds)) {
     return Math.round(candidate.seconds * 1000);
   }
+  if (typeof candidate?._seconds === "number" && Number.isFinite(candidate._seconds)) {
+    return Math.round(candidate._seconds * 1000);
+  }
   const parsed = Date.parse(String(value));
   return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/**
+ * Refuses automated RazorpayX disbursement inside the 24h bank-change window.
+ * Legacy documents without a parseable `bankUpdatedAt` are not blocked here.
+ */
+function assertBankChangeCoolingOff(
+  secrets: Record<string, unknown> | null | undefined,
+  nowMs: number
+): void {
+  const raw = secrets?.bankUpdatedAt;
+  if (raw === undefined || raw === null) return;
+  const bankUpdatedMs = toMillis(raw);
+  if (!Number.isFinite(bankUpdatedMs)) return;
+  const remainingMs = PAYOUT_BANK_CHANGE_COOLING_OFF_MS - (nowMs - bankUpdatedMs);
+  if (remainingMs <= 0) return;
+  const remainingHours = (remainingMs / (60 * 60 * 1000)).toFixed(1);
+  throw new PayoutError(
+    "BANK_CHANGE_COOLING_OFF",
+    `Payout blocked for 24 hours after bank account change — ${remainingHours} h remaining to protect against unauthorised bank changes`,
+    409,
+    { remainingMs }
+  );
 }
 
 function asStatement(data: any): SettlementStatement | null {
@@ -907,6 +946,15 @@ export async function initiateSettlementPayout(
     db: firestore,
   });
 
+  // Bank-change cooling-off BEFORE Contact / Fund Account creation or any claim:
+  // a freshly replaced account gets a 24h window for fraud detection first.
+  const bankSecretsRef = firestore.collection(BRANCH_SECRETS).doc(preStatement.branchId);
+  const preBankSecretsSnap = await bankSecretsRef.get();
+  assertBankChangeCoolingOff(
+    preBankSecretsSnap?.exists ? (preBankSecretsSnap.data?.() as Record<string, unknown>) : null,
+    now
+  );
+
   // Ensure Contact & Fund Account exist for current bank details in branch_secrets.
   const client = createRazorpayXPayoutClient({ transport: input.transport });
   const ensured = await ensureBranchFundAccount({
@@ -923,12 +971,14 @@ export async function initiateSettlementPayout(
   // CLAIM TRANSACTION (BEFORE HTTP POST /v1/payouts).
   const claimOutcome = await (firestore as any).runTransaction(async (tx: any) => {
     // 1. ALL READS FIRST.
-    const [txStmtSnap, txVersionsSnap, txRegenSnap, txLedgerSnap] = await Promise.all([
-      tx.get(stmtRef),
-      tx.get(versionsRef),
-      tx.get(regenRef),
-      tx.get(ledgerRef),
-    ]);
+    const [txStmtSnap, txVersionsSnap, txRegenSnap, txLedgerSnap, txBankSecretsSnap] =
+      await Promise.all([
+        tx.get(stmtRef),
+        tx.get(versionsRef),
+        tx.get(regenRef),
+        tx.get(ledgerRef),
+        tx.get(bankSecretsRef),
+      ]);
     const txLedgerData = (txLedgerSnap?.exists ? txLedgerSnap.data?.() : null) as any;
     // A blocked ledger is a manual-review hold (late-settle conflict). No new
     // claim may be made until an operator resolves the marker.
@@ -1003,6 +1053,14 @@ export async function initiateSettlementPayout(
       tx,
     });
 
+    // Re-verify the bank-change cooling-off on the transactional snapshot too,
+    // so an edit committed between pre-check and claim cannot slip through.
+    assertBankChangeCoolingOff(
+      txBankSecretsSnap?.exists
+        ? (txBankSecretsSnap.data?.() as Record<string, unknown>)
+        : null,
+      now
+    );
     const txBankFingerprint = await readBankFingerprint(firestore, current.branchId, tx);
     if (txBankFingerprint !== ensured.bankFingerprint) {
       throw new PayoutError(
