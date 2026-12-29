@@ -520,9 +520,12 @@ changes, no authz weakening):
     `store_write_resolved` row to `admin_audit_logs` (`actorUid`, `actorEmail`,
     `targetId`, `branchId`, `closurePreserved`), mirroring `store_status_changed`
     (`resolveStoreWrite.ts` / `resolveStoreWriteRoute.ts`).
-  - **Accepted residuals:** regional `chats` `where('branchId','in',...)`
-    collection list stays 403 by Firestore list-rule semantics (needs a
-    per-branch directory/index design + emulator proof); Partner branch board
+  - **Fixed 2026-12-29 (partner `8f829b2c`):** regional manager `chats` thread
+    loading no longer runs the rules-unprovable `where('branchId','in',...)`
+    collection LIST; `subscribeToRegionalThreads` now subscribes per-branch
+    document listeners on `chats/channel_<branchId>` (rules `get` provability;
+    regional doc GET already covered in `rules.chat-regional.emulator.test.ts`).
+  - **Accepted residuals:** Partner branch board
     reads `createdAt`-only (`placedAt`-only lane requires an owner-approved
     composite index deploy); KDS scope-switch arrival-cue race (deliberately
     primes first owned snapshot silently so scope switches never re-chime

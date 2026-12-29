@@ -1175,6 +1175,7 @@ app.use(
   [
     "/payments/createPaymentOrder",
     "/payments/verifyPayment",
+    "/payments/recheckPayment",
     "/checkout/fees",
     "/payments/refund",
     "/refunds/dispose",
