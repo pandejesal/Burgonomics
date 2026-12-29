@@ -9,23 +9,100 @@
  * when `deliveryOtpVersion` is absent.
  *
  * Dry-run is the DEFAULT; writing requires an explicit `--apply` AND
- * `OTP_HMAC_SECRET` (the same secret the Cloud Functions verifier uses).
+ * `OTP_HMAC_SECRET` (the same secret the Cloud Functions verifier uses), an
+ * explicit target project (`BACKFIRE_PROJECT` or `--project <id>`), and a
+ * non-empty receipt path (`BACKFILL_RECEIPT_PATH` or `--receipt <path>`).
+ * Production additionally requires `ALLOW_PROD_OTP_SCRUB=true` AND
+ * `--project burgonomics-prod` on the command line.
  * A consumed order, or one that already has a verifier, only gets its
  * redundant plaintext scrubbed — its live verifier is never replaced.
  *
  *   DRY RUN (no writes):
- *     OTP_HMAC_SECRET=... GOOGLE_APPLICATION_CREDENTIALS=... \
+ *     OTP_HMAC_SECRET=... BACKFIRE_PROJECT=burgonomics-7faa8 \
  *       node scripts/backfill/dist/deliveryOtpBackfill.js
  *   APPLY:
- *     OTP_HMAC_SECRET=... GOOGLE_APPLICATION_CREDENTIALS=... \
- *       node scripts/backfill/dist/deliveryOtpBackfill.js --apply
+ *     OTP_HMAC_SECRET=... BACKFIRE_PROJECT=burgonomics-7faa8 \
+ *       BACKFILL_RECEIPT_PATH=./otp-receipt.json \
+ *       node scripts/backfill/dist/deliveryOtpBackfill.js --apply --project burgonomics-7faa8
  *
  * Build first: `npm --prefix functions run backfill:delivery-otp` runs a
- * dry-run; append `-- --apply` (npm passes it through) to write.
+ * dry-run; append `-- --apply --project <id>` (npm passes it through) to write.
  */
 import { createHmac } from "crypto";
-import { getApps, initializeApp } from "firebase-admin/app";
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
+import * as fs from "fs";
+import * as path from "path";
+
+export const STAGING_PROJECT = "burgonomics-7faa8";
+export const PRODUCTION_PROJECT = "burgonomics-prod";
+
+/** Named app per target project: never uses an ambient default app. */
+export function backfillAppName(projectId: string): string {
+  return `delivery-otp-backfill-${projectId}`;
+}
+
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): App {
+  const targetProject = String(projectId || "").trim();
+  assertNoAmbientProjectMismatch(targetProject, env);
+  const name = backfillAppName(targetProject);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (existing.options?.projectId !== targetProject) {
+      throw new Error(`Refusing: named app ${name} does not match ${targetProject}`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId: targetProject }, name);
+}
+
+/**
+ * Binds the OTP migration to an explicit, validated target project. Production
+ * is never touched from an env var alone: it needs BOTH `ALLOW_PROD_OTP_SCRUB=true`
+ * and the literal CLI flag `--project burgonomics-prod`.
+ */
+export function assertOtpBackfillTarget(options: {
+  projectId?: string;
+  explicitProjectFlag?: boolean;
+  allowProdOtpScrub?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): string {
+  const env = options.env ?? process.env;
+  const projectId = String(options.projectId || "").trim();
+  if (!projectId) {
+    throw new Error(
+      "Refusing: an explicit target project is required (set BACKFIRE_PROJECT=<projectId> or pass --project <id>)"
+    );
+  }
+  assertNoAmbientProjectMismatch(projectId, env);
+  if (projectId === PRODUCTION_PROJECT) {
+    const allowProd = options.allowProdOtpScrub === true || env.ALLOW_PROD_OTP_SCRUB === "true";
+    if (!allowProd || options.explicitProjectFlag !== true) {
+      throw new Error(
+        `Refusing: target ${PRODUCTION_PROJECT} requires ALLOW_PROD_OTP_SCRUB=true AND --project ${PRODUCTION_PROJECT}`
+      );
+    }
+  }
+  return projectId;
+}
 
 export const PLAINTEXT_FIELD = "deliveryOtp";
 export const HASH_FIELD = "deliveryOtpHash";
@@ -117,12 +194,22 @@ function summarize(mode: "plan" | "apply", plans: readonly DeliveryOtpBackfillPl
  * Applies plans with a fresh per-document read: an order changed since planning
  * is re-evaluated and can never get a stale hash written over a new verifier.
  */
+function writeOtpReceipt(receiptPath: string, summary: DeliveryOtpBackfillSummary): void {
+  const dir = path.dirname(receiptPath);
+  if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${receiptPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(summary, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, receiptPath);
+}
+
 export async function applyDeliveryOtpBackfill(
   db: any,
   plans: readonly DeliveryOtpBackfillPlan[],
-  secret: string
+  secret: string,
+  options: { receiptPath?: string } = {}
 ): Promise<DeliveryOtpBackfillSummary> {
   assertOtpHmacSecret(secret);
+  const receiptPath = String(options.receiptPath || "").trim();
   const applied: DeliveryOtpBackfillPlan[] = [];
   for (const planned of plans) {
     const ref = db.collection("orders").doc(planned.orderId);
@@ -143,39 +230,139 @@ export async function applyDeliveryOtpBackfill(
     await ref.update(patch);
     applied.push(current);
   }
-  return summarize("apply", applied);
+  const summary = summarize("apply", applied);
+  if (receiptPath) writeOtpReceipt(receiptPath, summary);
+  return summary;
+}
+
+export interface DeliveryOtpCliArgs {
+  mode: "plan" | "apply";
+  projectId?: string;
+  explicitProjectFlag: boolean;
+  receiptPath?: string;
+}
+
+export function parseBackfillArgs(argv: readonly string[]): DeliveryOtpCliArgs {
+  const args = argv.filter((arg) => arg.length > 0);
+  let mode: "plan" | "apply" = "plan";
+  let projectId: string | undefined;
+  let explicitProjectFlag = false;
+  let receiptPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--apply") {
+      mode = "apply";
+      continue;
+    }
+    if (arg === "--project" || arg === "--receipt") {
+      const value = String(args[i + 1] || "").trim();
+      if (!value || value.startsWith("--")) {
+        throw new Error(`Refusing: ${arg} requires a non-empty value`);
+      }
+      i += 1;
+      if (arg === "--project") {
+        projectId = value;
+        explicitProjectFlag = true;
+      } else {
+        receiptPath = value;
+      }
+      continue;
+    }
+    if (arg.startsWith("--project=") || arg.startsWith("--receipt=")) {
+      const eq = arg.indexOf("=");
+      const value = arg.slice(eq + 1).trim();
+      if (!value) throw new Error(`Refusing: ${arg.slice(0, eq)} requires a non-empty value`);
+      if (arg.startsWith("--project=")) {
+        projectId = value;
+        explicitProjectFlag = true;
+      } else {
+        receiptPath = value;
+      }
+      continue;
+    }
+    throw new Error(
+      "Refusing: dry-run is the default; pass only --apply, --project <id> and --receipt <path>"
+    );
+  }
+  return { mode, projectId, explicitProjectFlag, receiptPath };
 }
 
 export function parseBackfillMode(argv: readonly string[]): "plan" | "apply" {
-  const args = argv.filter((arg) => arg.length > 0);
-  if (args.length === 0) return "plan";
-  if (args.length === 1 && args[0] === "--apply") return "apply";
-  throw new Error("Refusing: dry-run is the default; pass only --apply to write");
+  return parseBackfillArgs(argv).mode;
+}
+
+export interface DeliveryOtpRunOptions {
+  projectId?: string;
+  explicitProjectFlag?: boolean;
+  receiptPath?: string;
+  allowProdOtpScrub?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function runDeliveryOtpBackfill(
   db: any,
   argv: readonly string[],
-  secret: string | undefined
+  secret: string | undefined,
+  options: DeliveryOtpRunOptions = {}
 ): Promise<DeliveryOtpBackfillSummary> {
   assertOtpHmacSecret(secret);
-  const mode = parseBackfillMode(argv);
-  if (mode === "plan") return planDeliveryOtpBackfillAll(db, secret);
+  const args = parseBackfillArgs(argv);
+  if (args.mode === "plan") return planDeliveryOtpBackfillAll(db, secret);
+
+  const env = options.env ?? process.env;
+  const projectId = assertOtpBackfillTarget({
+    projectId: options.projectId ?? args.projectId ?? env.BACKFIRE_PROJECT,
+    explicitProjectFlag: options.explicitProjectFlag ?? args.explicitProjectFlag,
+    allowProdOtpScrub: options.allowProdOtpScrub,
+    env,
+  });
+  const receiptPath = String(
+    options.receiptPath || args.receiptPath || env.BACKFILL_RECEIPT_PATH || ""
+  ).trim();
+  if (!receiptPath) {
+    throw new Error(
+      `Refusing: apply on ${projectId} needs a non-empty receipt path (BACKFILL_RECEIPT_PATH or --receipt <path>) before any write`
+    );
+  }
   const planned = await planDeliveryOtpBackfillAll(db, secret);
-  return applyDeliveryOtpBackfill(db, planned.plans, secret);
+  return applyDeliveryOtpBackfill(db, planned.plans, secret, { receiptPath });
 }
 
-if (require.main === module) {
-  void (async () => {
-    assertOtpHmacSecret(process.env.OTP_HMAC_SECRET);
-    if (getApps().length === 0) initializeApp();
-    const summary = await runDeliveryOtpBackfill(
-      getFirestore(), process.argv.slice(2), process.env.OTP_HMAC_SECRET
+export async function cli(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2)
+): Promise<void> {
+  assertOtpHmacSecret(env.OTP_HMAC_SECRET);
+  const args = parseBackfillArgs(argv);
+  const projectId = assertOtpBackfillTarget({
+    projectId: args.projectId || env.BACKFIRE_PROJECT,
+    explicitProjectFlag: args.explicitProjectFlag,
+    allowProdOtpScrub: env.ALLOW_PROD_OTP_SCRUB === "true",
+    env,
+  });
+  const receiptPath = String(args.receiptPath || env.BACKFILL_RECEIPT_PATH || "").trim();
+  if (args.mode === "apply" && !receiptPath) {
+    throw new Error(
+      "Refusing: --apply requires BACKFILL_RECEIPT_PATH or --receipt <path> before any write"
     );
-    // Hashes are credential derivatives: report decisions, never the hash.
-    const publicPlans = summary.plans.map(({ orderId, action, reason }) => ({ orderId, action, reason }));
-    console.log(JSON.stringify({ ...summary, plans: publicPlans }));
-  })().catch((error) => {
+  }
+  // Named app bound to the validated target project — never ambient default ADC.
+  const app = initialiseBackfillApp(projectId, env);
+  const db = getFirestore(app);
+  const summary = await runDeliveryOtpBackfill(db, argv, env.OTP_HMAC_SECRET, {
+    projectId,
+    explicitProjectFlag: args.explicitProjectFlag,
+    receiptPath,
+    allowProdOtpScrub: env.ALLOW_PROD_OTP_SCRUB === "true",
+    env,
+  });
+  // Hashes are credential derivatives: report decisions, never the hash.
+  const publicPlans = summary.plans.map(({ orderId, action, reason }) => ({ orderId, action, reason }));
+  console.log(JSON.stringify({ ...summary, projectId, plans: publicPlans }));
+}
+
+if (typeof require !== "undefined" && require.main === module) {
+  void cli().catch((error) => {
     console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
   });

@@ -52,9 +52,49 @@
  *     BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./capture-ops-receipt.json \
  *     npm --prefix functions run backfill:capture-ops
  */
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import { isDeepStrictEqual } from "util";
+
+const STAGING_PROJECT = "burgonomics-7faa8";
+
+/** Named app per target project: never uses an ambient default app. */
+export function backfillAppName(projectId: string): string {
+  return `retire-refunded-capture-ops-backfill-${projectId}`;
+}
+
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): App {
+  const targetProject = String(projectId || "").trim();
+  assertNoAmbientProjectMismatch(targetProject, env);
+  const name = backfillAppName(targetProject);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (existing.options?.projectId !== targetProject) {
+      throw new Error(`Refusing: named app ${name} does not match ${targetProject}`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId: targetProject }, name);
+}
 
 type Patch = Record<string, unknown>;
 
@@ -628,45 +668,57 @@ export async function rollbackBackfill(db: any, receipt: CaptureOpsReceiptEntry[
   return reverted;
 }
 
-function assertStaging(): void {
-  const confirm = process.env.STAGING_BACKFILL_CONFIRM === "yes";
-  const project = String(process.env.BACKFIRE_PROJECT || "");
-  if (!confirm || project !== "burgonomics-7faa8") {
+export function assertStaging(env: NodeJS.ProcessEnv = process.env): void {
+  const confirm = env.STAGING_BACKFILL_CONFIRM === "yes";
+  const project = String(env.BACKFIRE_PROJECT || "");
+  if (!confirm || project !== STAGING_PROJECT) {
     throw new Error(
       "Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=burgonomics-7faa8"
     );
   }
 }
 
-export function resolveMode(argv: string[]): "plan" | "apply" | "rollback" {
+export function resolveMode(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): "plan" | "apply" | "rollback" {
   const flag = argv.includes("--apply") ? "apply" : argv.includes("--rollback") ? "rollback" : "";
-  const env = String(process.env.BACKFILL_MODE || "").trim().toLowerCase();
-  const mode = flag || env || "plan";
+  const rawEnv = String(env.BACKFILL_MODE || "").trim().toLowerCase();
+  const mode = flag || rawEnv || "plan";
   if (mode === "apply" || mode === "rollback" || mode === "plan") return mode;
   throw new Error(`Unknown BACKFILL_MODE "${mode}" — use plan | apply | rollback`);
 }
 
-async function cli(): Promise<void> {
-  assertStaging();
-  const mode = resolveMode(process.argv.slice(2));
-  const db = getFirestore();
+export async function cli(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2)
+): Promise<void> {
+  assertStaging(env);
+  const mode = resolveMode(argv, env);
+  const receiptPath = String(env.BACKFILL_RECEIPT_PATH || "").trim();
+  const rollbackPath = String(env.BACKFILL_ROLLBACK || "").trim();
+  // Fail before creating an app/client when a write lacks its audit/rollback file.
+  if (mode === "apply" && !receiptPath) {
+    throw new Error("BACKFILL_RECEIPT_PATH=<file> is required for an apply run");
+  }
+  if (mode === "rollback" && !rollbackPath) {
+    throw new Error("BACKFILL_ROLLBACK=<receipt.json> is required for rollback");
+  }
+  assertNoAmbientProjectMismatch(STAGING_PROJECT, env);
+  const app = initialiseBackfillApp(STAGING_PROJECT, env);
+  const db = getFirestore(app);
   if (mode === "rollback") {
-    const path = process.env.BACKFILL_ROLLBACK;
-    if (!path) throw new Error("BACKFILL_ROLLBACK=<receipt.json> is required for rollback");
-    const receipt = JSON.parse(fs.readFileSync(path, "utf8"));
+    const receipt = JSON.parse(fs.readFileSync(rollbackPath, "utf8"));
     const reverted = await rollbackBackfill(db, receipt.receipt ?? receipt);
-    console.log(JSON.stringify({ mode, reverted }));
+    console.log(JSON.stringify({ mode, projectId: STAGING_PROJECT, reverted }));
     return;
   }
   const apply = mode === "apply";
-  const receiptPath = process.env.BACKFILL_RECEIPT_PATH;
-  if (apply && !receiptPath) {
-    throw new Error("BACKFILL_RECEIPT_PATH=<file> is required for an apply run");
-  }
-  const result = await runBackfill(db, { apply, receiptPath });
+  const result = await runBackfill(db, { apply, receiptPath: receiptPath || undefined });
   console.log(
     JSON.stringify({
       mode,
+      projectId: STAGING_PROJECT,
       scanned: result.scanned,
       ordersWritten: result.ordersWritten,
       casesWritten: result.casesWritten,
@@ -676,7 +728,7 @@ async function cli(): Promise<void> {
   );
 }
 
-if (require.main === module) {
+if (typeof require !== "undefined" && require.main === module) {
   void cli().catch((err) => {
     console.error(err);
     process.exitCode = 1;

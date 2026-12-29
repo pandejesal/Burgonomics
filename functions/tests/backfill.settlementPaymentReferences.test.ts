@@ -1,4 +1,23 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+/**
+ * Operational-safety update: `runBackfill` now refuses apply without a non-empty
+ * `receiptPath` (previously staging apply could write unreceipted claims). The
+ * apply tests below supply temp receipt paths; the unreceipted refusal is pinned
+ * explicitly in its own test below.
+ */
+const tmpDirs: string[] = [];
+function tempReceiptPath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "settlement-refs-backfill-"));
+  tmpDirs.push(dir);
+  return path.join(dir, "receipt.json");
+}
+afterEach(() => {
+  while (tmpDirs.length) fs.rmSync(tmpDirs.pop() as string, { recursive: true, force: true });
+});
 
 /**
  * W12-R6-F1 (P2) — the settlement payment-reference backfill must never
@@ -99,7 +118,7 @@ describe("settlementPaymentReferences backfill", () => {
   it("apply creates one claim for a normalised reference", async () => {
     const { db, docs, writes } = makeFakeDb([["settlement_payments/br1_2026-11", ledger()]]);
 
-    const result = await runBackfill(db, { apply: true });
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
 
     expect(result.written).toBe(1);
     expect(result.alreadyClaimed).toBe(0);
@@ -128,6 +147,13 @@ describe("settlementPaymentReferences backfill", () => {
     expect(writes).toHaveLength(0);
   });
 
+  it("refuses an apply without a non-empty receipt path (zero writes)", async () => {
+    const { db, writes } = makeFakeDb([["settlement_payments/br1_2026-11", ledger()]]);
+    await expect(runBackfill(db, { apply: true })).rejects.toThrow(/receiptPath/);
+    await expect(runBackfill(db, { apply: true, receiptPath: "  " })).rejects.toThrow(/receiptPath/);
+    expect(writes).toHaveLength(0);
+  });
+
   it("a claim created between the read and the write is never overwritten", async () => {
     const original = {
       referenceKey: "UTR 123",
@@ -144,7 +170,7 @@ describe("settlementPaymentReferences backfill", () => {
       },
     });
 
-    const result = await runBackfill(db, { apply: true });
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
 
     expect(result.written).toBe(0);
     expect(result.conflicts).toHaveLength(1);
@@ -160,8 +186,8 @@ describe("settlementPaymentReferences backfill", () => {
   it("replaying the same plan is a no-op, not a conflict", async () => {
     const { db, writes } = makeFakeDb([["settlement_payments/br1_2026-11", ledger()]]);
 
-    const first = await runBackfill(db, { apply: true });
-    const second = await runBackfill(db, { apply: true });
+    const first = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+    const second = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
 
     expect(first.written).toBe(1);
     expect(second.written).toBe(0);

@@ -38,15 +38,64 @@
  *    ensureCancelledPaidRefundObligation can create a refund review row (and
  *    alert claim). A backfill must never trigger a refund or a provider call.
  *
- *   STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
- *     BACKFILL_RECEIPT_PATH=./receipt.json \
- *     npx ts-node scripts/backfill/settlementEffectiveAt.ts
+ *   DRY RUN (default; zero Firestore writes):
+ *     STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+ *       npx ts-node scripts/backfill/settlementEffectiveAt.ts
+ *
+ *   APPLY (writes; requires explicit --apply or BACKFILL_MODE=apply AND a receipt):
+ *     STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+ *       BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./receipt.json \
+ *       npx ts-node scripts/backfill/settlementEffectiveAt.ts
  *
  * Rollback: set BACKFILL_ROLLBACK=receipt.json with the same confirm/project.
+ *
+ * The CLI binds a NAMED Admin app initialised with the validated BACKFIRE_PROJECT
+ * (`getFirestore(app)`), never an ambient default project, and refuses when
+ * `GCLOUD_PROJECT`/`GOOGLE_CLOUD_PROJECT` points at a different project.
  */
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import { isDeepStrictEqual } from "util";
+
+export const STAGING_PROJECT = "burgonomics-7faa8";
+
+/** Named app per target project so repeated runs never collide or redirect. */
+export function backfillAppName(projectId: string): string {
+  return `settlement-effective-at-backfill-${projectId}`;
+}
+
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): App {
+  const targetProject = String(projectId || "").trim();
+  assertNoAmbientProjectMismatch(targetProject, env);
+  const name = backfillAppName(targetProject);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (existing.options?.projectId !== targetProject) {
+      throw new Error(`Refusing: named app ${name} does not match ${targetProject}`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId: targetProject }, name);
+}
 
 export const SETTLEMENT_FIELDS = [
   "settlementEffectiveAtMs",
@@ -207,11 +256,20 @@ export interface BackfillReceiptEntry {
 }
 
 export interface BackfillResult {
+  mode: "plan" | "apply";
   scanned: number;
+  /** Planned rows in dry-run; equals `written` in apply. */
+  planned: number;
   written: number;
   unresolved: number;
   excluded: string[];
   receipt: BackfillReceiptEntry[];
+}
+
+export interface SettlementBackfillOptions {
+  /** Explicit opt-in: dry-run is the default even when a receipt path is given. */
+  apply?: boolean;
+  receiptPath?: string;
 }
 
 /**
@@ -224,13 +282,36 @@ function persistReceipt(receiptPath: string, result: BackfillResult): void {
   fs.renameSync(tmp, receiptPath);
 }
 
-export async function runBackfill(db: any, receiptPath?: string): Promise<BackfillResult> {
-  const result: BackfillResult = { scanned: 0, written: 0, unresolved: 0, excluded: [], receipt: [] };
-  // The receipt is the rollback source: when a path is given, every entry is
-  // journaled BEFORE its transaction and updated after it, so a crash
-  // mid-apply never loses a write. A run without a path writes no file.
+export async function runBackfill(
+  db: any,
+  optionsOrReceiptPath: SettlementBackfillOptions | string = {}
+): Promise<BackfillResult> {
+  const options: SettlementBackfillOptions =
+    typeof optionsOrReceiptPath === "string"
+      ? { receiptPath: optionsOrReceiptPath }
+      : optionsOrReceiptPath || {};
+  // Dry-run is the default in EVERY call form; a receipt path alone never implies apply.
+  const apply = options.apply === true;
+  const receiptPath = String(options.receiptPath || "").trim() || undefined;
+  if (apply && !receiptPath) {
+    throw new Error(
+      "Refusing: apply needs a non-empty receiptPath (BACKFILL_RECEIPT_PATH) so every write is rollback-able"
+    );
+  }
+  const result: BackfillResult = {
+    mode: apply ? "apply" : "plan",
+    scanned: 0,
+    planned: 0,
+    written: 0,
+    unresolved: 0,
+    excluded: [],
+    receipt: [],
+  };
+  // The receipt is the rollback source: in apply every entry is journaled
+  // BEFORE its transaction and updated after it, so a crash mid-apply never
+  // loses a write. Dry-run never writes a receipt file.
   const persist = () => {
-    if (receiptPath) persistReceipt(receiptPath, result);
+    if (apply && receiptPath) persistReceipt(receiptPath, result);
   };
   let cursor: any = null;
   for (;;) {
@@ -241,6 +322,26 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
     if (!docs.length) break;
     for (const doc of docs) {
       result.scanned += 1;
+      if (!apply) {
+        // Read-only plan: compute what an apply would do from the page read,
+        // record it as `skipped` (never applied, so rollback leaves it alone),
+        // and touch NO document and NO receipt file.
+        const data = doc.data?.() || {};
+        const plan = planSettlementPatch(data);
+        if (plan.skip) {
+          if (plan.skip === "cancelled_razorpay_refund_reconcile") {
+            result.excluded.push(doc.path || `orders/${doc.id}`);
+          }
+          continue;
+        }
+        const before = snapshot(data);
+        const after: Record<string, unknown> = { ...before };
+        for (const [field, value] of Object.entries(plan.patch)) after[field] = value;
+        result.planned += 1;
+        if (plan.patch.settlementCaptureUnresolved === true) result.unresolved += 1;
+        result.receipt.push({ id: doc.id, before, after, status: "skipped" });
+        continue;
+      }
       const ref = doc.ref || db.collection("orders").doc(doc.id);
       // Journal BEFORE the transaction: the entry (with the planned BEFORE
       // values) must be durable before the write it describes. The
@@ -309,6 +410,7 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
         result.receipt.push({ id: doc.id, before: outcome.before!, after: outcome.after! });
       }
       result.written += 1;
+      result.planned += 1;
       if (outcome.unresolved) result.unresolved += 1;
       if (journaled) persist();
     }
@@ -363,26 +465,69 @@ export async function rollbackBackfill(db: any, receipt: BackfillReceiptEntry[])
   return reverted;
 }
 
-function assertStaging(): void {
-  const confirm = process.env.STAGING_BACKFILL_CONFIRM === "yes";
-  const project = String(process.env.BACKFIRE_PROJECT || "");
-  if (!confirm || project !== "burgonomics-7faa8") {
+export function assertStaging(env: NodeJS.ProcessEnv = process.env): void {
+  const confirm = env.STAGING_BACKFILL_CONFIRM === "yes";
+  const project = String(env.BACKFIRE_PROJECT || "");
+  if (!confirm || project !== STAGING_PROJECT) {
     throw new Error("Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=burgonomics-7faa8");
   }
 }
 
-async function cli(): Promise<void> {
-  assertStaging();
-  const rollback = process.env.BACKFILL_ROLLBACK;
-  const db = getFirestore();
-  if (rollback) {
+/** Same staging target assertion contract as the sibling backfills. */
+export function assertionForTarget(env: NodeJS.ProcessEnv = process.env): "staging" {
+  assertStaging(env);
+  return "staging";
+}
+
+export function resolveCliMode(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2)
+): "plan" | "apply" | "rollback" {
+  if (String(env.BACKFILL_ROLLBACK || "").trim()) return "rollback";
+  const flag = argv.includes("--apply") ? "apply" : argv.includes("--rollback") ? "rollback" : "";
+  const rawEnv = String(env.BACKFILL_MODE || "").trim().toLowerCase();
+  const selected = flag || rawEnv || "plan";
+  if (selected === "plan" || selected === "apply" || selected === "rollback") return selected;
+  throw new Error(`Refusing: unknown BACKFILL_MODE ${JSON.stringify(rawEnv)} (plan | apply | rollback)`);
+}
+
+export async function cli(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2)
+): Promise<void> {
+  const target = assertionForTarget(env);
+  const mode = resolveCliMode(env, argv);
+  const receiptPath = String(env.BACKFILL_RECEIPT_PATH || "").trim();
+  // Validate receipt requirements BEFORE creating any Firebase app or client.
+  if (mode === "apply" && !receiptPath) {
+    throw new Error("Refusing: apply needs BACKFILL_RECEIPT_PATH=<receipt.json> so every write is rollback-able");
+  }
+  if (mode === "rollback" && !String(env.BACKFILL_ROLLBACK || "").trim()) {
+    throw new Error("Refusing: rollback needs BACKFILL_ROLLBACK=<receipt.json>");
+  }
+  assertNoAmbientProjectMismatch(STAGING_PROJECT, env);
+  const projectId = STAGING_PROJECT;
+  const app = initialiseBackfillApp(projectId, env);
+  const db = getFirestore(app);
+  if (mode === "rollback") {
+    const rollback = String(env.BACKFILL_ROLLBACK);
     const receipt = JSON.parse(fs.readFileSync(rollback, "utf8"));
-    console.log(JSON.stringify({ reverted: await rollbackBackfill(db, receipt.receipt ?? receipt) }));
+    console.log(
+      JSON.stringify({
+        mode: "rollback",
+        projectId,
+        reverted: await rollbackBackfill(db, receipt.receipt ?? receipt),
+      })
+    );
     return;
   }
-  const result = await runBackfill(db, process.env.BACKFILL_RECEIPT_PATH);
+  const result = await runBackfill(db, { apply: mode === "apply", receiptPath: receiptPath || undefined });
   console.log(JSON.stringify({
+    target,
+    projectId,
+    mode: result.mode,
     scanned: result.scanned,
+    planned: result.planned,
     written: result.written,
     unresolved: result.unresolved,
     excluded: result.excluded,
@@ -390,7 +535,7 @@ async function cli(): Promise<void> {
   }));
 }
 
-if (require.main === module) {
+if (typeof require !== "undefined" && require.main === module) {
   void cli().catch((err) => {
     console.error(err);
     process.exitCode = 1;

@@ -51,14 +51,22 @@ this script hashes the legacy plaintext with the OTP HMAC secret and deletes
 the plaintext field. It never invents a code. Consumed orders and orders that
 already have a verifier are only scrubbed of the redundant plaintext.
 
-Dry-run is the default and BOTH modes require `OTP_HMAC_SECRET`:
+Dry-run is the default and BOTH modes require `OTP_HMAC_SECRET` AND an explicit
+target project (`BACKFIRE_PROJECT` or `--project <id>`). The CLI initialises a
+named Admin app bound to that `projectId` (`getFirestore(app)`), never an ambient
+default project, and refuses if `GCLOUD_PROJECT`/`GOOGLE_CLOUD_PROJECT` points at
+a different project. Apply additionally requires `BACKFILL_RECEIPT_PATH` (or
+`--receipt <path>`). Production refuses unless `ALLOW_PROD_OTP_SCRUB=true` AND
+`--project burgonomics-prod` are both supplied:
 
 ```bash
 # Dry run: prints per-order decisions (no hashes, no writes).
-OTP_HMAC_SECRET=... npm --prefix functions run backfill:delivery-otp
+OTP_HMAC_SECRET=... BACKFIRE_PROJECT=burgonomics-7faa8 \
+  npm --prefix functions run backfill:delivery-otp
 
-# Reviewed write pass (npm forwards --apply after --):
-OTP_HMAC_SECRET=... npm --prefix functions run backfill:delivery-otp -- --apply
+# Reviewed write pass (npm forwards flags after --):
+OTP_HMAC_SECRET=... BACKFILL_RECEIPT_PATH=./otp-receipt.json \
+  npm --prefix functions run backfill:delivery-otp -- --apply --project burgonomics-7faa8
 ```
 
 After a hash-only backfill the code cannot be reopened on the customer screen
@@ -223,10 +231,16 @@ One-off, reviewed, STAGING-ONLY stamp of the canonical settlement fields
 provider-confirmed capture instant. It never guesses a month: a row it cannot
 resolve is stamped unresolved instead.
 
-When `BACKFILL_RECEIPT_PATH` is set, the receipt is a JOURNAL: every entry is
-written to disk atomically as `pending` BEFORE its transaction and updated to
-`applied`/`skipped` after it, so a crash mid-apply still leaves every committed
-write rollback-able. A run without a receipt path writes no receipt. Rollback
+Dry-run is the DEFAULT (`BACKFILL_MODE=plan` or no mode flag): it reports what
+would be stamped with zero Firestore writes and no receipt file. Writing requires
+an explicit `--apply` flag (or `BACKFILL_MODE=apply`) AND a non-empty
+`BACKFILL_RECEIPT_PATH`; apply without one refuses before any write.
+
+On apply, the receipt is a JOURNAL: every entry is written to disk atomically as
+`pending` BEFORE its transaction and updated to `applied`/`skipped` after it, so
+a crash mid-apply still leaves every committed write rollback-able. Rollback
 (`BACKFILL_ROLLBACK`) restores an entry only while the live document still holds
-the values the run wrote, and never restores a `skipped` entry. See the source
-header for the staging confirmation variables.
+the values the run wrote, and never restores a `skipped` entry. The CLI binds a
+named Admin app initialised with `BACKFIRE_PROJECT` (`burgonomics-7faa8` +
+`STAGING_BACKFILL_CONFIRM=yes`) via `getFirestore(app)` and refuses a mismatched
+`GCLOUD_PROJECT`/`GOOGLE_CLOUD_PROJECT`.

@@ -127,6 +127,17 @@ async function mod() {
   return await import("../../scripts/backfill/settlementEffectiveAt");
 }
 
+/**
+ * Operational-safety update: dry-run is now the default for `runBackfill` (even
+ * when a receipt path is supplied), and apply refuses without a receipt path.
+ * Tests that exercise the write/rollback path therefore pass `{ apply: true, receiptPath }`
+ * explicitly; tests for the default/receipt guard live below and in
+ * `backfill.operational-safety.test.ts`.
+ */
+function applyRun(receiptPath = path.join(tempDir(), "receipt.json")) {
+  return { apply: true as const, receiptPath };
+}
+
 describe("settlementEffectiveAt backfill", () => {
   it("online with no capture gets no numeric key and is unresolved", async () => {
     const m = await mod();
@@ -210,16 +221,16 @@ describe("settlementEffectiveAt backfill", () => {
   it("re-running writes zero documents", async () => {
     const m = await mod();
     savedDocs["orders/a"] = { paymentChannel: "cash", createdAt: "2026-11-20T10:00:00.000Z" };
-    const first = await m.runBackfill(mockDb);
+    const first = await m.runBackfill(mockDb, applyRun());
     expect(first.written).toBe(1);
-    const second = await m.runBackfill(mockDb);
+    const second = await m.runBackfill(mockDb, applyRun());
     expect(second.written).toBe(0);
   });
 
   it("rollback removes exactly the written settlement fields", async () => {
     const m = await mod();
     savedDocs["orders/b"] = { paymentChannel: "razorpay", payment: { capturedAmountPaise: 50000 } };
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
     expect(result.written).toBe(1);
     expect(savedDocs["orders/b"].settlementCaptureUnresolved).toBe(true);
     await m.rollbackBackfill(mockDb, result.receipt);
@@ -236,7 +247,7 @@ describe("settlementEffectiveAt backfill", () => {
       payment: { capturedAmountPaise: 50000 },
       settlementCaptureState: "legacy_confirmed",
     };
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
     expect(result.written).toBe(1);
     expect(savedDocs["orders/d"].settlementCaptureState).toBe("unknown");
     expect(savedDocs["orders/d"].settlementCaptureUnresolved).toBe(true);
@@ -263,10 +274,14 @@ describe("settlementEffectiveAt backfill", () => {
       };
     };
 
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
 
     expect(result.written).toBe(0);
-    expect(result.receipt).toHaveLength(0);
+    // With a receipt path (now mandatory for apply), the pre-transaction journal
+    // entry exists but is marked `skipped` because the fresh tx read saw the
+    // concurrent settlement stamp — rollback therefore restores nothing.
+    expect(result.receipt.every((entry) => entry.status === "skipped")).toBe(true);
+    expect(result.receipt.filter((entry) => entry.status !== "skipped")).toHaveLength(0);
     expect(savedDocs["orders/e"].settlementEffectiveAtMs).toBe(1_760_000_000_000);
     expect(savedDocs["orders/e"].settlementCaptureState).toBe("confirmed");
     expect(savedDocs["orders/e"].settlementCaptureUnresolved).toBe(false);
@@ -278,7 +293,7 @@ describe("settlementEffectiveAt backfill", () => {
       paymentChannel: "cash",
       createdAt: "2026-11-20T10:00:00.000Z",
     };
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
     expect(result.written).toBe(1);
 
     savedDocs["orders/f"] = {
@@ -305,7 +320,7 @@ describe("settlementEffectiveAt backfill", () => {
       delete savedDocs["orders/h"];
     };
 
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
 
     expect(result.written).toBe(0);
     expect(savedDocs["orders/h"]).toBeUndefined();
@@ -317,7 +332,7 @@ describe("settlementEffectiveAt backfill", () => {
       paymentChannel: "cash",
       createdAt: "2026-11-20T10:00:00.000Z",
     };
-    const result = await m.runBackfill(mockDb);
+    const result = await m.runBackfill(mockDb, applyRun());
     delete savedDocs["orders/g"];
 
     const reverted = await m.rollbackBackfill(mockDb, result.receipt);
@@ -341,7 +356,7 @@ describe("settlementEffectiveAt backfill", () => {
     // The first transaction commits, the second one crashes the run.
     txState.failTransaction = (index) => index === 1;
 
-    await expect(m.runBackfill(mockDb, receiptPath)).rejects.toThrow(/fake transaction 1 aborted/);
+    await expect(m.runBackfill(mockDb, { apply: true, receiptPath })).rejects.toThrow(/fake transaction 1 aborted/);
 
     // The receipt is on disk BEFORE the crash outcome is known: the committed
     // first write is already recorded, and the crashed second attempt is
@@ -366,7 +381,7 @@ describe("settlementEffectiveAt backfill", () => {
     expect(savedDocs["orders/j2"].settlementEffectiveAtMs).toBeUndefined();
   });
 
-  it("writes no receipt file when no receipt path is given (plan run)", async () => {
+  it("defaults to a read-only plan (zero writes, no receipt file) and refuses an unreceipted apply", async () => {
     const m = await mod();
     const dir = tempDir();
     savedDocs["orders/p1"] = {
@@ -374,11 +389,35 @@ describe("settlementEffectiveAt backfill", () => {
       createdAt: "2026-11-20T10:00:00.000Z",
     };
 
+    // Default runBackfill(db) is now a dry run (previously it wrote immediately).
     const result = await m.runBackfill(mockDb);
-
-    expect(result.written).toBe(1);
+    expect(result.mode).toBe("plan");
+    expect(result.written).toBe(0);
+    expect(result.planned).toBe(1);
     expect(result.receipt).toHaveLength(1);
+    // Plan entries are marked `skipped` so they can never be rolled back as writes.
+    expect(result.receipt[0].status).toBe("skipped");
+    expect(savedDocs["orders/p1"].settlementEffectiveAtMs).toBeUndefined();
     expect(fs.readdirSync(dir)).toEqual([]);
+
+    // Even passing a receipt path alone never implies apply.
+    const receiptPath = path.join(dir, "receipt.json");
+    const pathOnly = await m.runBackfill(mockDb, receiptPath);
+    expect(pathOnly.written).toBe(0);
+    expect(savedDocs["orders/p1"].settlementEffectiveAtMs).toBeUndefined();
+    expect(fs.existsSync(receiptPath)).toBe(false);
+
+    // Apply without a receipt path (or with a blank one) is refused with 0 writes.
+    await expect(m.runBackfill(mockDb, { apply: true })).rejects.toThrow(/receiptPath/);
+    await expect(m.runBackfill(mockDb, { apply: true, receiptPath: "   " })).rejects.toThrow(/receiptPath/);
+    expect(savedDocs["orders/p1"].settlementEffectiveAtMs).toBeUndefined();
+
+    // Clean apply with a receipt path writes and records applied journal entries.
+    const applied = await m.runBackfill(mockDb, { apply: true, receiptPath });
+    expect(applied.mode).toBe("apply");
+    expect(applied.written).toBe(1);
+    expect(fs.existsSync(receiptPath)).toBe(true);
+    expect(savedDocs["orders/p1"].settlementEffectiveAtMs).toBe(Date.parse("2026-11-20T10:00:00.000Z"));
   });
 
   it("cancelled razorpay rows are excluded because refund reconcile can act on them", async () => {

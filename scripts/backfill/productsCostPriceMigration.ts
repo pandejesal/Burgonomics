@@ -44,6 +44,11 @@
  *    already present in `products_private` (including explicit `null` — the
  *    `in` check, not truthiness, decides), copies missing fields before
  *    deleting the public field, and refreshes the receipt after each doc.
+ *  - Phase 2 (private copy + public strip) runs inside ONE Firestore
+ *    transaction that re-reads the public doc first and verifies every field
+ *    still equals its Phase-1 receipt snapshot. A concurrent edit aborts the
+ *    strip for that doc (`concurrentEdit: true`, `skippedConcurrentEdit` count)
+ *    so a newer value is never deleted while only a stale value sits in private.
  *  - Rollback never re-publishes values onto `products`, and only restores
  *    fields this run actually copied into `products_private` (when
  *    `copiedFields` is present), so a newer admin-only value is not clobbered.
@@ -52,6 +57,7 @@ import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import * as path from "path";
+import { isDeepStrictEqual } from "util";
 
 export const PRIVATE_PRODUCT_FIELDS = ["costPrice"] as const;
 
@@ -68,8 +74,27 @@ export function backfillAppName(projectId: string): string {
   return `products-cost-price-backfill-${projectId}`;
 }
 
-export function initialiseBackfillApp(target: BackfillTarget): App {
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  target: BackfillTarget,
+  env: NodeJS.ProcessEnv = process.env
+): App {
   const projectId = target === "staging" ? STAGING_PROJECT : PRODUCTION_PROJECT;
+  assertNoAmbientProjectMismatch(projectId, env);
   const name = backfillAppName(projectId);
   const existing = getApps().find((app) => app.name === name);
   if (existing) {
@@ -98,6 +123,8 @@ export interface ProductPrivateReceiptEntry {
   copiedFields: string[];
   /** Set once the public fields were deleted. */
   applied?: boolean;
+  /** Set when a concurrent edit since Phase 1 aborted the strip (nothing written). */
+  concurrentEdit?: boolean;
 }
 
 export interface ProductPrivateResult {
@@ -106,12 +133,35 @@ export interface ProductPrivateResult {
   planned: number;
   written: number;
   skipped: number;
+  skippedConcurrentEdit: number;
   entries: ProductPrivatePlan[];
   receipt: ProductPrivateReceiptEntry[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Firestore value equality (Timestamp/GeoPoint `isEqual` + deep strict). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a && b && typeof (a as any).isEqual === "function") {
+    try {
+      return !!(a as any).isEqual(b);
+    } catch {
+      return false;
+    }
+  }
+  return isDeepStrictEqual(a, b);
+}
+
+/** Uses `db.runTransaction` in production; simple ref shims in unit doubles. */
+function runInTransaction<T>(db: any, fn: (tx: any) => Promise<T>): Promise<T> {
+  if (db && typeof db.runTransaction === "function") return db.runTransaction(fn);
+  return fn({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+    update: (ref: any, data: any) => ref.update(data),
+  });
 }
 
 /**
@@ -160,6 +210,7 @@ export async function planProductsCostPriceMigration(
     planned: 0,
     written: 0,
     skipped: 0,
+    skippedConcurrentEdit: 0,
     entries: [],
     receipt: [],
   };
@@ -220,10 +271,15 @@ export function writeReceipt(
  * Applies the plans in strict safety order:
  *   1. Re-read `products/{id}` and `products_private/{id}`, compute fields
  *      missing on the private doc, and write the receipt BEFORE any write.
- *   2. Merge only the missing private fields into `products_private/{id}`
- *      (never overwrite a newer admin-only value, including explicit `null`).
- *   3. Delete the private fields from `products/{id}`.
- *   4. Refresh the receipt with `applied: true`.
+ *   2. In ONE transaction per document: re-read `products/{id}` and verify
+ *      every field to strip still equals the Phase-1 snapshot; then merge only
+ *      the missing private fields into `products_private/{id}` (never overwrite
+ *      a newer admin-only value, including explicit `null`) and delete the
+ *      public fields atomically.
+ *      A concurrent edit since Phase 1 writes NOTHING and marks the receipt
+ *      entry `concurrentEdit: true` (+ `skippedConcurrentEdit` in the summary),
+ *      so a newer value is never deleted and rollback has nothing to undo.
+ *   3. Refresh the receipt after each document.
  */
 export async function applyProductsCostPriceMigration(
   db: any,
@@ -236,10 +292,11 @@ export async function applyProductsCostPriceMigration(
     planned: plans.length,
     written: 0,
     skipped: 0,
+    skippedConcurrentEdit: 0,
     entries: plans,
     receipt: [],
   };
-  if (!receiptPath) {
+  if (!receiptPath || !receiptPath.trim()) {
     throw new Error("Refusing: apply needs BACKFILL_RECEIPT_PATH=<receipt.json>");
   }
 
@@ -272,25 +329,56 @@ export async function applyProductsCostPriceMigration(
       result.skipped += 1;
       continue;
     }
+    const copied = Array.isArray(entry.copiedFields) ? entry.copiedFields : [];
     const toCopy: Record<string, unknown> = {};
-    for (const field of entry.copiedFields) {
+    for (const field of copied) {
       if (field in entry.removed) toCopy[field] = entry.removed[field];
     }
-    if (Object.keys(toCopy).length > 0) {
-      await db.collection(PRIVATE_COLLECTION).doc(entry.productId).set(
-        {
-          ...toCopy,
-          migratedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+    const sourceRef = db.collection(SOURCE_COLLECTION).doc(entry.productId);
+    const privateRef = db.collection(PRIVATE_COLLECTION).doc(entry.productId);
+
+    const outcome = await runInTransaction(db, async (tx: any) => {
+      // Firestore requires ALL reads before the first write in a transaction.
+      const freshSnap = await tx.get(sourceRef);
+      if (!freshSnap || !freshSnap.exists) return { status: "missing" as const };
+      const fresh = freshSnap.data?.() || {};
+      for (const field of fields) {
+        // Field vanished or changed since Phase 1: NEVER delete a value that
+        // was not the exact value snapshotted/copied to private in Phase 1.
+        if (!(field in fresh) || fresh[field] === undefined || !sameValue(fresh[field], entry.removed[field])) {
+          return { status: "concurrentEdit" as const };
+        }
+      }
+      if (Object.keys(toCopy).length > 0) {
+        await tx.set(
+          privateRef,
+          {
+            ...toCopy,
+            migratedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      const strip: Record<string, unknown> = {};
+      for (const field of fields) strip[field] = FieldValue.delete();
+      if (typeof tx.update === "function") await tx.update(sourceRef, strip);
+      else await tx.set(sourceRef, strip, { merge: true });
+      return { status: "applied" as const };
+    });
+
+    if (outcome.status === "applied") {
+      entry.applied = true;
+      result.written += 1;
+    } else if (outcome.status === "concurrentEdit") {
+      entry.concurrentEdit = true;
+      // Phase 2 wrote nothing for this doc, so rollback must restore nothing.
+      entry.copiedFields = [];
+      result.skipped += 1;
+      result.skippedConcurrentEdit += 1;
+    } else {
+      result.skipped += 1;
     }
-    const strip: Record<string, unknown> = {};
-    for (const field of fields) strip[field] = FieldValue.delete();
-    await db.collection(SOURCE_COLLECTION).doc(entry.productId).update(strip);
-    entry.applied = true;
-    result.written += 1;
     writeReceipt(receiptPath, result.receipt);
   }
   return result;
@@ -375,7 +463,7 @@ function errorCode(err: unknown): string {
 
 export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const target = assertMigrationTarget(env);
-  const app = initialiseBackfillApp(target);
+  const app = initialiseBackfillApp(target, env);
   const db = getFirestore(app);
   const selected = mode(env);
 
@@ -421,6 +509,7 @@ export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
       planned: applied.planned,
       written: applied.written,
       skipped: applied.skipped,
+      skippedConcurrentEdit: applied.skippedConcurrentEdit,
       receiptPath,
     })
   );

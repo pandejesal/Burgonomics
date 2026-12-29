@@ -40,11 +40,49 @@
  * existing claim that names a DIFFERENT tuple is reported as a conflict and is
  * never overwritten (by the script or by anyone else).
  */
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 
-const STAGING_PROJECT = "burgonomics-7faa8";
-const PRODUCTION_PROJECT = "burgonomics-prod";
+export const STAGING_PROJECT = "burgonomics-7faa8";
+export const PRODUCTION_PROJECT = "burgonomics-prod";
+
+/** Named app per target project: never uses an ambient default app. */
+export function backfillAppName(projectId: string): string {
+  return `settlement-payment-references-backfill-${projectId}`;
+}
+
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): App {
+  const targetProject = String(projectId || "").trim();
+  assertNoAmbientProjectMismatch(targetProject, env);
+  const name = backfillAppName(targetProject);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (existing.options?.projectId !== targetProject) {
+      throw new Error(`Refusing: named app ${name} does not match ${targetProject}`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId: targetProject }, name);
+}
 
 export const LEDGER_COLLECTION = "settlement_payments";
 export const CLAIM_COLLECTION = "settlement_payment_references";
@@ -331,6 +369,11 @@ export async function runBackfill(
   db: any,
   { apply = false, receiptPath }: { apply?: boolean; receiptPath?: string } = {}
 ): Promise<BackfillResult> {
+  // Receipt is required for EVERY apply (staging too), not just production:
+  // an unreceipted write cannot be audited after the fact.
+  if (apply && !String(receiptPath || "").trim()) {
+    throw new Error("Refusing: apply needs receiptPath (BACKFILL_RECEIPT_PATH) so every write is auditable");
+  }
   const ledgers: LedgerDocLike[] = [];
   let cursor: string | null = null;
   for (;;) {
@@ -423,19 +466,26 @@ export function assertionForTarget(env: NodeJS.ProcessEnv = process.env): string
   );
 }
 
-async function cli(): Promise<void> {
-  const target = assertionForTarget();
-  const apply = String(process.env.BACKFILL_MODE || "").toLowerCase() === "apply";
-  if (apply && target === "production" && process.env.BACKFILL_RECEIPT_PATH === undefined) {
+export async function cli(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2)
+): Promise<void> {
+  const target = assertionForTarget(env);
+  const apply = argv.includes("--apply") || String(env.BACKFILL_MODE || "").toLowerCase() === "apply";
+  const receiptPath = String(env.BACKFILL_RECEIPT_PATH || "").trim();
+  if (apply && !receiptPath) {
     throw new Error("Refusing: APPLY needs BACKFILL_RECEIPT_PATH so every write is auditable");
   }
-  const result = await runBackfill(getFirestore(), {
+  assertNoAmbientProjectMismatch(String(env.BACKFIRE_PROJECT || ""), env);
+  const app = initialiseBackfillApp(String(env.BACKFIRE_PROJECT || ""), env);
+  const result = await runBackfill(getFirestore(app), {
     apply,
-    receiptPath: process.env.BACKFILL_RECEIPT_PATH,
+    receiptPath: receiptPath || undefined,
   });
   console.log(
     JSON.stringify({
       target,
+      projectId: env.BACKFIRE_PROJECT,
       mode: result.mode,
       scannedLedgers: result.scannedLedgers,
       scannedPayments: result.scannedPayments,

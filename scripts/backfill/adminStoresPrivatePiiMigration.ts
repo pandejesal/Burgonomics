@@ -37,19 +37,25 @@
  *  - Plan/CLI output contains document ids and field NAMES only — never a
  *    moved value. The receipt file DOES contain the removed values (it is
  *    the rollback source) and must be stored as a secret.
- *  - Apply writes the receipt BEFORE the first write, writes the private
- *    copy before deleting the public field, and refreshes the receipt
- *    after each document.
+ *  - Apply writes the receipt BEFORE the first write, then runs the private
+ *    copy + public strip for each document inside ONE Firestore transaction.
+ *    That transaction re-reads the public document and refuses to strip any
+ *    field that changed since Phase 1 (`concurrentEdit: true`, counted in
+ *    `skippedConcurrentEdit`), so a newer edit is never deleted while only a
+ *    stale Phase-1 value sits in `admin_stores_private`.
  *  - Rollback never re-publishes values onto the world-readable document;
  *    it restores them into `admin_stores_private` only.
  *
  * After the target guard passes, the CLI initialises a named Admin app
- * `admin-stores-pii-backfill-<projectId>`; the default app is never used.
+ * `admin-stores-pii-backfill-<projectId>` with `{ projectId }` and reads via
+ * `getFirestore(app)`; the default app is never used. A mismatched ambient
+ * `GCLOUD_PROJECT`/`GOOGLE_CLOUD_PROJECT` is refused before app creation.
  */
 import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import * as path from "path";
+import { isDeepStrictEqual } from "util";
 
 /**
  * Exactly the private keys of the partner split
@@ -118,8 +124,27 @@ export function backfillAppName(projectId: string): string {
   return `admin-stores-pii-backfill-${projectId}`;
 }
 
-export function initialiseBackfillApp(target: BackfillTarget): App {
+export function assertNoAmbientProjectMismatch(
+  projectId: string,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!projectId || !projectId.trim()) {
+    throw new Error("Refusing: target projectId must be a non-empty string");
+  }
+  for (const key of ["GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"] as const) {
+    const ambient = String(env[key] || "").trim();
+    if (ambient && ambient !== projectId) {
+      throw new Error(`Refusing: ${key}=${ambient} conflicts with target project ${projectId}`);
+    }
+  }
+}
+
+export function initialiseBackfillApp(
+  target: BackfillTarget,
+  env: NodeJS.ProcessEnv = process.env
+): App {
   const projectId = target === "staging" ? STAGING_PROJECT : PRODUCTION_PROJECT;
+  assertNoAmbientProjectMismatch(projectId, env);
   const name = backfillAppName(projectId);
   const existing = getApps().find((app) => app.name === name);
   if (existing) {
@@ -158,6 +183,8 @@ export interface AdminStorePiiReceiptEntry {
   unknownFields: string[];
   /** Set once the public fields were deleted. */
   applied?: boolean;
+  /** Set when a concurrent edit since Phase 1 aborted the strip (nothing written). */
+  concurrentEdit?: boolean;
 }
 
 export interface AdminStorePiiResult {
@@ -166,6 +193,7 @@ export interface AdminStorePiiResult {
   planned: number;
   written: number;
   skipped: number;
+  skippedConcurrentEdit: number;
   entries: AdminStorePiiPlan[];
   receipt: AdminStorePiiReceiptEntry[];
 }
@@ -190,6 +218,28 @@ const PUBLIC_SET: ReadonlySet<string> = new Set([
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Firestore value equality (Timestamp/GeoPoint `isEqual` + deep strict). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a && b && typeof (a as any).isEqual === "function") {
+    try {
+      return !!(a as any).isEqual(b);
+    } catch {
+      return false;
+    }
+  }
+  return isDeepStrictEqual(a, b);
+}
+
+/** Uses `db.runTransaction` in production; simple ref shims in unit doubles. */
+function runInTransaction<T>(db: any, fn: (tx: any) => Promise<T>): Promise<T> {
+  if (db && typeof db.runTransaction === "function") return db.runTransaction(fn);
+  return fn({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+    update: (ref: any, data: any) => ref.update(data),
+  });
 }
 
 /**
@@ -239,7 +289,7 @@ export async function planAdminStoresPrivatePiiMigration(
   pageSize = 300
 ): Promise<AdminStorePiiResult> {
   const result: AdminStorePiiResult = {
-    mode: "plan", scanned: 0, planned: 0, written: 0, skipped: 0, entries: [], receipt: [],
+    mode: "plan", scanned: 0, planned: 0, written: 0, skipped: 0, skippedConcurrentEdit: 0, entries: [], receipt: [],
   };
   let cursor: any = null;
   for (;;) {
@@ -290,11 +340,14 @@ export function writeReceipt(receiptPath: string, receipt: AdminStorePiiReceiptE
 
 /**
  * Applies the plans. Order is strict for EVERY document:
- *   1. receipt file with the removed VALUES (written before any write),
- *   2. `admin_stores_private/{id}` merge,
- *   3. `FieldValue.delete()` of the private fields on `admin_stores`.
- * Each document is re-read at apply time, so a plan made against stale
- * state cannot strip a value that changed (or vanished) since planning.
+ *   1. Phase 1: receipt file with the removed VALUES (written before any write),
+ *   2. Phase 2: ONE transaction per document that re-reads `admin_stores/{id}`
+ *      and verifies every field to strip still equals the Phase-1 snapshot;
+ *      only then does it merge missing keys into `admin_stores_private` and
+ *      `FieldValue.delete()` the private fields on `admin_stores`.
+ * A field edited (or newly added where absent) since Phase 1 is NEVER deleted:
+ * the strip aborts cleanly for that doc (`concurrentEdit: true`,
+ * `skippedConcurrentEdit` count) and a clean operator re-run migrates the newer value.
  */
 export async function applyAdminStoresPrivatePiiMigration(
   db: any,
@@ -302,10 +355,10 @@ export async function applyAdminStoresPrivatePiiMigration(
   receiptPath: string
 ): Promise<AdminStorePiiResult> {
   const result: AdminStorePiiResult = {
-    mode: "apply", scanned: plans.length, planned: plans.length, written: 0, skipped: 0,
+    mode: "apply", scanned: plans.length, planned: plans.length, written: 0, skipped: 0, skippedConcurrentEdit: 0,
     entries: plans, receipt: [],
   };
-  if (!receiptPath) throw new Error("Refusing: apply needs BACKFILL_RECEIPT_PATH=<receipt.json>");
+  if (!receiptPath || !receiptPath.trim()) throw new Error("Refusing: apply needs BACKFILL_RECEIPT_PATH=<receipt.json>");
 
   // Phase 1: snapshot the current private values, persist the rollback source.
   for (const plan of plans) {
@@ -334,7 +387,7 @@ export async function applyAdminStoresPrivatePiiMigration(
   }
   writeReceipt(receiptPath, result.receipt);
 
-  // Phase 2: private copy first (missing keys only), then delete from public.
+  // Phase 2: transactional private copy + preconditioned public strip.
   for (const entry of result.receipt) {
     const fields = PRIVATE_FIELDS.filter((field) => field in entry.removed);
     if (fields.length === 0) {
@@ -348,21 +401,50 @@ export async function applyAdminStoresPrivatePiiMigration(
     for (const field of fields) {
       if (!allowed || allowed.has(field)) toCopy[field] = entry.removed[field];
     }
-    if (Object.keys(toCopy).length > 0) {
-      await db.collection(PRIVATE_COLLECTION).doc(entry.storeId).set(
-        {
-          ...toCopy,
-          migratedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+    const sourceRef = db.collection(SOURCE_COLLECTION).doc(entry.storeId);
+    const privateRef = db.collection(PRIVATE_COLLECTION).doc(entry.storeId);
+
+    const outcome = await runInTransaction(db, async (tx: any) => {
+      // Firestore requires ALL reads before the first write in a transaction.
+      const freshSnap = await tx.get(sourceRef);
+      if (!freshSnap || !freshSnap.exists) return { status: "missing" as const };
+      const fresh = freshSnap.data?.() || {};
+      for (const field of fields) {
+        // Changed or vanished since Phase 1: never delete the newer value.
+        if (!(field in fresh) || fresh[field] === undefined || !sameValue(fresh[field], entry.removed[field])) {
+          return { status: "concurrentEdit" as const };
+        }
+      }
+      if (Object.keys(toCopy).length > 0) {
+        await tx.set(
+          privateRef,
+          {
+            ...toCopy,
+            migratedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      const strip: Record<string, unknown> = {};
+      for (const field of fields) strip[field] = FieldValue.delete();
+      if (typeof tx.update === "function") await tx.update(sourceRef, strip);
+      else await tx.set(sourceRef, strip, { merge: true });
+      return { status: "applied" as const };
+    });
+
+    if (outcome.status === "applied") {
+      entry.applied = true;
+      result.written += 1;
+    } else if (outcome.status === "concurrentEdit") {
+      entry.concurrentEdit = true;
+      // Nothing was written for this doc, so rollback must restore nothing.
+      entry.copiedFields = [];
+      result.skipped += 1;
+      result.skippedConcurrentEdit += 1;
+    } else {
+      result.skipped += 1;
     }
-    const strip: Record<string, unknown> = {};
-    for (const field of fields) strip[field] = FieldValue.delete();
-    await db.collection(SOURCE_COLLECTION).doc(entry.storeId).update(strip);
-    entry.applied = true;
-    result.written += 1;
     writeReceipt(receiptPath, result.receipt);
   }
   return result;
@@ -448,7 +530,7 @@ export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   // Validate the target BEFORE touching Firebase: a refused project must not
   // create an app or a Firestore client, let alone read a collection.
   const target = assertMigrationTarget(env);
-  const app = initialiseBackfillApp(target);
+  const app = initialiseBackfillApp(target, env);
   const db = getFirestore(app);
   const selected = mode(env);
 
@@ -490,6 +572,7 @@ export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
       planned: applied.planned,
       written: applied.written,
       skipped: applied.skipped,
+      skippedConcurrentEdit: applied.skippedConcurrentEdit,
       receiptPath,
     })
   );

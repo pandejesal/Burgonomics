@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createHmac } from "crypto";
+import { existsSync, mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { FieldValue } from "firebase-admin/firestore";
 import {
   applyDeliveryOtpBackfill,
@@ -100,14 +103,40 @@ describe("delivery OTP backfill CLI contract", () => {
     expect(db.updates).toEqual([]);
   });
 
-  it("writes only the hash and a plaintext deletion in apply mode", async () => {
+  it("writes only the hash and a plaintext deletion in apply mode with explicit target and receipt", async () => {
+    // Operational-safety update: bare `["--apply"]` used to scrub against an
+    // ambient default app with no project guard and no receipt. It now refuses;
+    // apply needs an explicit target project AND a non-empty receipt path.
     const db = fakeDb({ order_1: { deliveryOtp: "1357", status: "out_for_delivery" } });
-    const summary = await runDeliveryOtpBackfill(db, ["--apply"], SECRET);
-    expect(summary).toMatchObject({ mode: "apply", hashed: 1 });
-    expect(db.updates).toHaveLength(1);
-    const patch = db.updates[0].patch as Record<string, unknown>;
-    expect(patch.deliveryOtpHash).toBe(hashOf("1357"));
-    expect(patch.deliveryOtp).toBeInstanceOf(FieldValue);
+    await expect(runDeliveryOtpBackfill(db, ["--apply"], SECRET)).rejects.toThrow(
+      /explicit target project/
+    );
+    expect(db.updates).toEqual([]);
+    await expect(
+      runDeliveryOtpBackfill(db, ["--apply"], SECRET, {
+        projectId: "burgonomics-7faa8",
+        env: {},
+      })
+    ).rejects.toThrow(/receipt path/);
+    expect(db.updates).toEqual([]);
+
+    const dir = mkdtempSync(join(tmpdir(), "otp-backfill-test-"));
+    try {
+      const receiptPath = join(dir, "receipt.json");
+      const summary = await runDeliveryOtpBackfill(db, ["--apply"], SECRET, {
+        projectId: "burgonomics-7faa8",
+        receiptPath,
+        env: {},
+      });
+      expect(summary).toMatchObject({ mode: "apply", hashed: 1 });
+      expect(db.updates).toHaveLength(1);
+      const patch = db.updates[0].patch as Record<string, unknown>;
+      expect(patch.deliveryOtpHash).toBe(hashOf("1357"));
+      expect(patch.deliveryOtp).toBeInstanceOf(FieldValue);
+      expect(existsSync(receiptPath)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("re-plans from a fresh snapshot before applying", async () => {
