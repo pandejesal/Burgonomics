@@ -101,6 +101,14 @@ service cloud.firestore {
       return hasRole(['branch_owner', 'branch_staff']);
     }
 
+    // Keys the Partner branch form writes to `branch_secrets` via SDK (`writeBranchSecrets`):
+    // POS outlet binding and brand commercial fee terms ONLY. Bank account details,
+    // `fundAccountId`, `bankUpdatedAt` and server menu-sync state are Admin SDK only.
+    function branchClientSecretWriteKeys() {
+      return ['branchId', 'updatedAt', 'mirroredAt', 'petpoojaStoreId', 'petpooja', 'restIDs',
+              'monthlyFee', 'settlementFee', 'royaltyPercentage', 'brandRoyaltyPercent'];
+    }
+
     // Scope check only: both arms below are reachable SOLELY through
     // registry-backed hasRole() (sec/rules-demotion-authority), so a demoted
     // caller (no/ineligible admins doc) is already denied before scope is
@@ -604,7 +612,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isUser(userId) || isAdmin();
       allow create: if isUser(userId)
-        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'dateOfBirth'])
+        && !request.resource.data.keys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phoneNumber', 'phoneVerifiedAt', 'dateOfBirth'])
         // First token link is server-stamped by POST /notifications/registerToken.
         && !request.resource.data.keys().hasAny(['fcmTokens'])
         && profileNamesAreNotReserved(request.resource.data);
@@ -618,11 +626,11 @@ service cloud.firestore {
       // ignored it. Suspension now only happens through POST /auth/suspendStaff.
       // PIN state is server-owned too: no route sets or verifies a POS PIN, so a
       // client-asserted `pinSet`/`hashedPin` must never be writable.
-      // P-69: `phone`/`phoneVerifiedAt` are server-owned on update (matches
+      // P-69: `phone`/`phoneNumber`/`phoneVerifiedAt` are server-owned on update (matches
       // `customers/{customerId}`); first-sign-in `allow create` stays intact.
-      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt', 'dateOfBirth']) && profileUpdatedNamesAreNotReserved()) || (
+      allow update: if (isBrandOwner() && fcmTokensRemovalOnly() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneNumber', 'phoneVerifiedAt', 'dateOfBirth']) && profileUpdatedNamesAreNotReserved()) || (
         isUser(userId)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneVerifiedAt', 'dateOfBirth'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner', 'isBrandOwner', 'grillCoins', 'loyaltyPoints', 'branchIds', 'cityIds', 'active', 'suspendedAt', 'suspendedBy', 'isDeleted', 'deletedAt', 'pinSet', 'hashedPin', 'pin', 'phone', 'phoneNumber', 'phoneVerifiedAt', 'dateOfBirth'])
         && fcmTokensRemovalOnly()
         && profileUpdatedNamesAreNotReserved()
       );
@@ -856,7 +864,14 @@ service cloud.firestore {
     // reads it through the Admin SDK (`modules/branches/branchSecrets.ts`,
     // which keeps a legacy read of `branches/*` until the migration lands).
     match /branch_secrets/{branchId} {
-      allow read, write: if isBrandOwner();
+      allow read: if isBrandOwner();
+      // POS-link + commercial fee keys only from the client SDK; bank fields must go
+      // through POST /branches/bankDetails (validates, resets fundAccountId, writes audit log).
+      allow create: if isBrandOwner()
+        && request.resource.data.keys().hasOnly(branchClientSecretWriteKeys());
+      allow update: if isBrandOwner()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(branchClientSecretWriteKeys());
+      allow delete: if false;
     }
 
     // Canonical menu (both apps read; branch staff 86-ing writes).
