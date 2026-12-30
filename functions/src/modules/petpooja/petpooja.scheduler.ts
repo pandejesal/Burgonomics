@@ -16,6 +16,7 @@ import {
   PETPOOJA_PUSH_CLAIM_TTL_MS,
 } from "./orderPush";
 import { isPetpoojaEnabled } from "./client";
+import { config } from "../../config/env";
 import { dispatchFCM } from "../notifications/fcm.service";
 import {
   PETPOOJA_MAX_RETRY_ATTEMPTS,
@@ -294,6 +295,18 @@ export async function syncAllBranchesPetpoojaMenu(): Promise<{
   if (!isPetpoojaEnabled()) {
     logger.info(
       "[Petpooja Menu Scheduler] PETPOOJA_ENABLED=false — bridge disabled, skipping the menu sweep"
+    );
+    return { syncedBranches: 0 };
+  }
+
+  // PUSH-ONLY PRODUCTION MENU MODEL: Petpooja delivers menus via its inbound
+  // menu webhook or portal-triggered push; a blind hourly outbound pull against
+  // an unconfigured PETPOOJA_MENU_URL errors every hour for nothing. Manual
+  // staff-triggered pulls (syncPetpoojaMenu) are unaffected.
+  const menuUrl = String((config as any).petpooja?.menuUrl || "").trim();
+  if (!menuUrl) {
+    logger.info(
+      "[Petpooja Menu Scheduler] PETPOOJA_MENU_URL is unset — skipping hourly outbound menu pull because Petpooja's production menu model is inbound push (menu webhook) / portal-triggered"
     );
     return { syncedBranches: 0 };
   }

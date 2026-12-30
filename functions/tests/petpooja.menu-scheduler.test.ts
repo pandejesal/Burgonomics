@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const { mockDb, branchDocs } = vi.hoisted(() => {
   const branchDocs = [
@@ -8,7 +8,7 @@ const { mockDb, branchDocs } = vi.hoisted(() => {
     { id: "branch_vendor_down" },
   ];
   const mockDb: any = {
-    collection: (col: string) => {
+    collection: vi.fn((col: string) => {
       if (col !== "branches") throw new Error(`unexpected collection ${col}`);
       const query: any = {
         where: () => query,
@@ -18,7 +18,7 @@ const { mockDb, branchDocs } = vi.hoisted(() => {
         get: async () => ({ docs: branchDocs }),
       };
       return query;
-    },
+    }),
   };
   return { mockDb, branchDocs };
 });
@@ -50,10 +50,16 @@ vi.mock("../src/modules/petpooja/orderPush", () => ({
 vi.mock("../src/modules/notifications/fcm.service", () => ({ dispatchFCM: vi.fn() }));
 
 import * as logger from "firebase-functions/logger";
+import { config } from "../src/config/env";
+import { syncPetpoojaMenu } from "../src/modules/petpooja/menuSyncWebhook";
 import { syncAllBranchesPetpoojaMenu } from "../src/modules/petpooja/petpooja.scheduler";
 
 describe("hourly menu sync reporting (OPS-D)", () => {
+  let savedMenuUrl: string;
+
   beforeEach(() => {
+    savedMenuUrl = config.petpooja.menuUrl;
+    config.petpooja.menuUrl = "https://petpooja.example.test/menu";
     branchDocs.splice(
       0,
       branchDocs.length,
@@ -62,8 +68,15 @@ describe("hourly menu sync reporting (OPS-D)", () => {
       { id: "branch_unlinked_2" },
       { id: "branch_vendor_down" }
     );
+    mockDb.collection.mockClear();
+    vi.mocked(syncPetpoojaMenu).mockClear();
     vi.mocked(logger.warn).mockClear();
     vi.mocked(logger.error).mockClear();
+    vi.mocked(logger.info).mockClear();
+  });
+
+  afterEach(() => {
+    config.petpooja.menuUrl = savedMenuUrl;
   });
 
   it("reports unlinked outlets as ONE warning and keeps genuine failures at error", async () => {
@@ -87,5 +100,25 @@ describe("hourly menu sync reporting (OPS-D)", () => {
     await syncAllBranchesPetpoojaMenu();
     expect(logger.warn).not.toHaveBeenCalled();
     expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("skips the outbound hourly pull with zero branch queries when PETPOOJA_MENU_URL is unset", async () => {
+    config.petpooja.menuUrl = "";
+
+    await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
+    expect(mockDb.collection).not.toHaveBeenCalled();
+    expect(syncPetpoojaMenu).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(logger.info).mock.calls[0][0])).toContain("PETPOOJA_MENU_URL");
+  });
+
+  it("treats a whitespace-only PETPOOJA_MENU_URL as unset", async () => {
+    config.petpooja.menuUrl = "   ";
+
+    await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
+    expect(mockDb.collection).not.toHaveBeenCalled();
+    expect(syncPetpoojaMenu).not.toHaveBeenCalled();
   });
 });

@@ -21,8 +21,11 @@ const { mockDb } = vi.hoisted(() => {
       doc: (id: string) => ({
         get: async () => {
           if (col === "products" && /^prod_branch_test_1_\d+$/.test(id)) {
+            const itemId = id.slice("prod_branch_test_1_".length);
             return { exists: true, id, data: () => ({
-              branchId: "branch_test_1", petpoojaItemId: id.slice("prod_branch_test_1_".length),
+              branchId: "branch_test_1", petpoojaItemId: itemId,
+              name: `Synced Fixture Item ${itemId}`, price: 100, inStock: true,
+              customizations: [],
               petpoojaItemTaxIds: ["3928", "3929"], petpoojaTaxInclusive: false,
               petpoojaTaxUnsupported: false, petpoojaGstType: "goods",
             }) };

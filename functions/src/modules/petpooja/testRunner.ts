@@ -745,6 +745,507 @@ interface RelayOutcome {
   reason?: string;
 }
 
+const MAX_CATALOGUE_CANDIDATES = 30;
+
+interface CatalogueProductCandidate {
+  docId: string;
+  petpoojaItemId: string;
+  data: Record<string, any>;
+}
+
+interface AddonChoice {
+  candidate: CatalogueProductCandidate;
+  basePrice: number;
+  modifier: ScenarioModifier;
+}
+
+interface VariationChoice {
+  candidate: CatalogueProductCandidate;
+  unitPrice: number;
+  variation: ScenarioVariation;
+}
+
+function catalogueNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function isPosNumericIdValue(value: unknown): boolean {
+  return /^\d+$/.test(String(value ?? "").trim());
+}
+
+function candidateItemId(
+  docId: string,
+  data: Record<string, any>,
+  branchId: string
+): string {
+  const declared = data.petpoojaItemId ?? data.itemId;
+  if (declared !== undefined && declared !== null && String(declared).trim() !== "") {
+    return String(declared).trim();
+  }
+  const prefix = `prod_${branchId}_`;
+  if (docId.startsWith(prefix)) return docId.slice(prefix.length).trim();
+  return "";
+}
+
+function cleanCandidateName(
+  candidate: CatalogueProductCandidate,
+  fallback = ""
+): string {
+  for (const key of ["name", "title", "itemName", "itemname"]) {
+    const value = candidate.data[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return fallback;
+}
+
+/** Branch-owned, live on the menu, not 86'd, not retired/delisted/deleted. */
+function isSellableBranchCandidate(
+  candidate: CatalogueProductCandidate,
+  branchId: string
+): boolean {
+  const data = candidate.data;
+  if (typeof data.branchId === "string" && data.branchId !== branchId) return false;
+  if (data.delistedFromPos || data.ghostRetired || data.deleted || data.inStock === false) {
+    return false;
+  }
+  return isPosNumericIdValue(candidate.petpoojaItemId);
+}
+
+/**
+ * Loads a BOUNDED branch catalogue from `products`: direct reads of the preset's
+ * preferred doc ids first (so a caller's preferred item is checked on its own
+ * exact doc), then a bounded `branchId` equality query for fallback candidates.
+ * Throws on read failure (callers convert that to BLOCKED_CONFIGURATION).
+ */
+async function loadBranchCatalogueCandidates(
+  branchId: string,
+  preferredIds: string[]
+): Promise<CatalogueProductCandidate[]> {
+  const productsCol: any = (db as any).collection("products");
+  const byDocId = new Map<string, CatalogueProductCandidate>();
+  const addDoc = (docId: string, data: any): void => {
+    if (!data || typeof data !== "object") return;
+    if (typeof data.branchId === "string" && data.branchId !== branchId) return;
+    byDocId.set(docId, {
+      docId,
+      petpoojaItemId: candidateItemId(docId, data, branchId),
+      data,
+    });
+  };
+
+  const directIds = Array.from(
+    new Set(preferredIds.map((id) => String(id || "").trim()).filter(Boolean))
+  ).slice(0, MAX_CATALOGUE_CANDIDATES);
+  if (productsCol && typeof productsCol.doc === "function") {
+    for (const itemId of directIds) {
+      const docId = `prod_${branchId}_${itemId}`;
+      const snap = await productsCol.doc(docId).get();
+      if (snap?.exists) {
+        addDoc(
+          String(snap.id || docId),
+          typeof snap.data === "function" ? snap.data() : undefined
+        );
+      }
+    }
+  }
+
+  if (
+    byDocId.size < MAX_CATALOGUE_CANDIDATES &&
+    productsCol &&
+    typeof productsCol.where === "function"
+  ) {
+    let query: any = productsCol.where("branchId", "==", branchId);
+    if (query && typeof query.limit === "function") {
+      query = query.limit(MAX_CATALOGUE_CANDIDATES);
+    }
+    if (query && typeof query.get === "function") {
+      const snap = await query.get();
+      for (const doc of snap?.docs || []) {
+        if (byDocId.size >= MAX_CATALOGUE_CANDIDATES) break;
+        const docId = String(doc?.id || "");
+        if (!docId || byDocId.has(docId)) continue;
+        addDoc(
+          docId,
+          typeof doc.data === "function" ? doc.data() : undefined
+        );
+      }
+    }
+  }
+
+  return Array.from(byDocId.values()).slice(0, MAX_CATALOGUE_CANDIDATES);
+}
+
+function addonOptionScore(
+  group: any,
+  option: any,
+  preferred: ScenarioModifier[]
+): number {
+  let score = 1;
+  for (const pref of preferred) {
+    if (String(option.id).trim() === String(pref.id).trim()) score += 50;
+    if (Number(group.posGroupId) === Number(pref.groupId)) score += 20;
+    if (
+      pref.name &&
+      typeof option.name === "string" &&
+      option.name.trim().toLowerCase() === pref.name.trim().toLowerCase()
+    ) {
+      score += 10;
+    }
+    if (
+      pref.groupName &&
+      typeof group.name === "string" &&
+      group.name.trim().toLowerCase() === pref.groupName.trim().toLowerCase()
+    ) {
+      score += 5;
+    }
+  }
+  return score;
+}
+
+function addonChoiceForCandidate(
+  candidate: CatalogueProductCandidate,
+  branchId: string,
+  preferred: ScenarioModifier[]
+): AddonChoice | null {
+  if (!isSellableBranchCandidate(candidate, branchId)) return null;
+  const basePrice = catalogueNumber(candidate.data.price);
+  if (basePrice === null || basePrice <= 0) return null;
+
+  let best: { modifier: ScenarioModifier; score: number } | null = null;
+  const groups = Array.isArray(candidate.data.customizations)
+    ? candidate.data.customizations
+    : [];
+  for (const group of groups) {
+    if (!group || group.kind !== "addon") continue;
+    const groupId = catalogueNumber(group.posGroupId);
+    if (groupId === null || !Number.isInteger(groupId) || groupId <= 0) continue;
+    if (!Array.isArray(group.options)) continue;
+    for (const option of group.options) {
+      if (!option || option.isAvailable === false) continue;
+      if (!isPosNumericIdValue(option.id)) continue;
+      const price = catalogueNumber(option.price);
+      if (price === null || price < 0) continue;
+      const modifier: ScenarioModifier = {
+        id: String(option.id).trim(),
+        name: String(option.name || "Add-on"),
+        price,
+        groupId,
+        groupName: String(group.name || "Addons"),
+      };
+      const score = addonOptionScore(group, option, preferred);
+      if (!best || score > best.score) best = { modifier, score };
+    }
+  }
+  return best ? { candidate, basePrice, modifier: best.modifier } : null;
+}
+
+function variationChoiceForCandidate(
+  candidate: CatalogueProductCandidate,
+  branchId: string,
+  preferred?: ScenarioVariation
+): VariationChoice | null {
+  if (!isSellableBranchCandidate(candidate, branchId)) return null;
+  const basePrice = catalogueNumber(candidate.data.price);
+  let best: { choice: VariationChoice; score: number } | null = null;
+  const groups = Array.isArray(candidate.data.customizations)
+    ? candidate.data.customizations
+    : [];
+  for (const group of groups) {
+    if (!group || group.kind !== "variation") continue;
+    if (!Array.isArray(group.options)) continue;
+    for (const option of group.options) {
+      if (!option || option.isAvailable === false) continue;
+      const posVariationId = String(option.posVariationId ?? "").trim();
+      const posItemId = String(option.posItemId ?? option.id ?? "").trim();
+      if (!isPosNumericIdValue(posVariationId) || !isPosNumericIdValue(posItemId)) {
+        continue;
+      }
+      const absolute = catalogueNumber(option.absolutePrice);
+      const delta = catalogueNumber(option.price) ?? 0;
+      const unitPrice =
+        absolute !== null && absolute > 0
+          ? absolute
+          : basePrice !== null
+            ? basePrice + delta
+            : NaN;
+      if (!Number.isFinite(unitPrice) || unitPrice <= 0) continue;
+      let score = 1;
+      if (preferred) {
+        if (posVariationId === String(preferred.id).trim()) score += 50;
+        if (posItemId === String(preferred.itemId ?? "").trim()) score += 30;
+        if (
+          preferred.name &&
+          typeof option.name === "string" &&
+          option.name.trim().toLowerCase() === preferred.name.trim().toLowerCase()
+        ) {
+          score += 10;
+        }
+      }
+      const choice: VariationChoice = {
+        candidate,
+        unitPrice: round2(unitPrice),
+        variation: {
+          id: posVariationId,
+          itemId: posItemId,
+          name: String(option.name || ""),
+        },
+      };
+      if (!best || score > best.score) best = { choice, score };
+    }
+  }
+  return best ? best.choice : null;
+}
+
+function baseScenarioItemFromChoice(
+  source: ScenarioItem,
+  candidate: CatalogueProductCandidate,
+  basePrice: number
+): ScenarioItem {
+  return {
+    id: candidate.petpoojaItemId,
+    name: cleanCandidateName(candidate, source.name),
+    price: basePrice,
+    quantity: source.quantity,
+    isVeg:
+      typeof candidate.data.isVeg === "boolean"
+        ? candidate.data.isVeg
+        : source.isVeg,
+  };
+}
+
+function blockedCatalogueOutcome(
+  field: string,
+  reason: string
+): RelayOutcome {
+  return {
+    ok: false,
+    reason: "BLOCKED_CONFIGURATION",
+    detail: [{ field, reason }],
+  };
+}
+
+/**
+ * LIVE-RELAY ONLY. Binds a preset scenario's lines to THIS outlet's synced
+ * `products` (ids, add-on group ids and variation ids from `customizations`).
+ * Never lets a preset id survive unless a real, eligible product doc proves it,
+ * and never substitutes an addon/variation that the outlet does not publish.
+ */
+async function rebindOrderToBranchCatalogue(
+  order: PetpoojaTestOrder,
+  branchId: string
+): Promise<{ order?: PetpoojaTestOrder; failure?: RelayOutcome }> {
+  let candidates: CatalogueProductCandidate[];
+  try {
+    candidates = await loadBranchCatalogueCandidates(
+      branchId,
+      order.items.map((item) => item.id)
+    );
+  } catch (err: any) {
+    return {
+      failure: blockedCatalogueOutcome(
+        "OrderItem.details[].id",
+        `catalogue read failed for branch ${branchId} — refusing to relay unverified item/add-on/variation ids: ${err?.message || err}`
+      ),
+    };
+  }
+  if (candidates.length === 0) {
+    return {
+      failure: blockedCatalogueOutcome(
+        "OrderItem.details[].id",
+        `branch ${branchId} has zero synced products in products — refusing to relay hardcoded preset item ids`
+      ),
+    };
+  }
+
+  const preset = resolvePetpoojaTestScenario(order.scenarioId);
+  const canonical = preset?.id || order.scenarioId;
+  const needsAddon =
+    canonical === "takeaway-with-modifiers" || canonical === "bulk-party-order";
+  const needsVariation =
+    canonical === "delivery-gst-fee" || canonical === "bulk-party-order";
+  const templateItem: ScenarioItem = order.items[0] || {
+    id: "",
+    name: "",
+    price: 0,
+    quantity: 1,
+    isVeg: true,
+  };
+  const preferredModifiers: ScenarioModifier[] = (preset?.items || order.items)
+    .flatMap((item) => item.modifiers || []);
+  const preferredVariation: ScenarioVariation | undefined = (preset?.items || order.items)
+    .find((item) => item.variation)?.variation;
+
+  const addonGap = () =>
+    blockedCatalogueOutcome(
+      "OrderItem.details[].AddonItem",
+      `this outlet's synced menu has no available add-on configuration (no eligible in-stock product in products for branch ${branchId} has an addon group with a positive Petpooja group id and an available numeric addon option)`
+    );
+  const variationGap = () =>
+    blockedCatalogueOutcome(
+      "OrderItem.details[].variation_id",
+      `this outlet's synced menu has no available variation configuration (no eligible product in products for branch ${branchId} has an available numeric variation id and variation item id)`
+    );
+
+  let reboundItems: ScenarioItem[] = [];
+
+  if (needsAddon && needsVariation) {
+    // Prefer ONE item that genuinely offers both on this outlet. When the
+    // outlet publishes variation and add-on capability on different dishes,
+    // compose two truthful lines (one variation line + one add-on line) so the
+    // case still exercises both capabilities without inventing either id.
+    let combined: ScenarioItem | null = null;
+    for (const candidate of candidates) {
+      if (!cleanCandidateName(candidate)) continue;
+      const variation = variationChoiceForCandidate(candidate, branchId, preferredVariation);
+      const addon = addonChoiceForCandidate(candidate, branchId, preferredModifiers);
+      if (variation && addon) {
+        combined = {
+          ...baseScenarioItemFromChoice(templateItem, candidate, variation.unitPrice),
+          variation: variation.variation,
+          modifiers: [addon.modifier],
+        };
+        break;
+      }
+    }
+    if (combined) {
+      reboundItems = [combined];
+    } else {
+      const variationLine = candidates
+        .map((c) => variationChoiceForCandidate(c, branchId, preferredVariation))
+        .find((choice): choice is VariationChoice => !!choice);
+      const addonLine = candidates
+        .map((c) => addonChoiceForCandidate(c, branchId, preferredModifiers))
+        .find((choice): choice is AddonChoice => !!choice);
+      if (!addonLine) return { failure: addonGap() };
+      if (!variationLine) return { failure: variationGap() };
+      const variationSource =
+        order.items.find((i) => i.variation) || templateItem;
+      const addonSource =
+        order.items.find((i) => (i.modifiers || []).length > 0) || templateItem;
+      reboundItems = [
+        {
+          ...baseScenarioItemFromChoice(
+            variationSource,
+            variationLine.candidate,
+            variationLine.unitPrice
+          ),
+          variation: variationLine.variation,
+        },
+        {
+          ...baseScenarioItemFromChoice(
+            addonSource,
+            addonLine.candidate,
+            addonLine.basePrice
+          ),
+          modifiers: [addonLine.modifier],
+        },
+      ];
+    }
+  } else if (needsAddon) {
+    const addonChoice = candidates
+      .map((c) => addonChoiceForCandidate(c, branchId, preferredModifiers))
+      .find((choice): choice is AddonChoice => !!choice);
+    if (!addonChoice) return { failure: addonGap() };
+    reboundItems = [
+      {
+        ...baseScenarioItemFromChoice(
+          templateItem,
+          addonChoice.candidate,
+          addonChoice.basePrice
+        ),
+        modifiers: [addonChoice.modifier],
+      },
+    ];
+  } else if (needsVariation) {
+    const variationChoice = candidates
+      .map((c) => variationChoiceForCandidate(c, branchId, preferredVariation))
+      .find((choice): choice is VariationChoice => !!choice);
+    if (!variationChoice) return { failure: variationGap() };
+    reboundItems = [
+      {
+        ...baseScenarioItemFromChoice(
+          templateItem,
+          variationChoice.candidate,
+          variationChoice.unitPrice
+        ),
+        variation: variationChoice.variation,
+      },
+    ];
+  } else {
+    const usedDocIds = new Set<string>();
+    for (const item of order.items) {
+      const preferredCandidate = candidates.find(
+        (c) => c.petpoojaItemId === String(item.id).trim()
+      );
+      const preferredBasePrice = preferredCandidate
+        ? catalogueNumber(preferredCandidate.data.price)
+        : null;
+      if (
+        preferredCandidate &&
+        isSellableBranchCandidate(preferredCandidate, branchId) &&
+        preferredBasePrice !== null &&
+        preferredBasePrice > 0
+      ) {
+        usedDocIds.add(preferredCandidate.docId);
+        reboundItems.push(
+          baseScenarioItemFromChoice(item, preferredCandidate, preferredBasePrice)
+        );
+        continue;
+      }
+      const fallback =
+        candidates.find(
+          (c) =>
+            !usedDocIds.has(c.docId) &&
+            isSellableBranchCandidate(c, branchId) &&
+            cleanCandidateName(c) !== "" &&
+            (() => {
+              const p = catalogueNumber(c.data.price);
+              return p !== null && p > 0;
+            })()
+        ) || null;
+      if (!fallback) {
+        return {
+          failure: blockedCatalogueOutcome(
+            "OrderItem.details[].id",
+            `this outlet's synced menu has no eligible available product to bind item "${item.id}" to in branch ${branchId}`
+          ),
+        };
+      }
+      const basePrice = catalogueNumber(fallback.data.price)!;
+      usedDocIds.add(fallback.docId);
+      reboundItems.push(baseScenarioItemFromChoice(item, fallback, basePrice));
+    }
+  }
+
+  const pricingScenario: PetpoojaTestScenario = preset
+    ? { ...preset, items: reboundItems }
+    : {
+        id: order.scenarioId,
+        aliases: [],
+        description: "",
+        orderType: order.orderType,
+        ...(order.tableNumber ? { tableNumber: order.tableNumber } : {}),
+        items: reboundItems,
+        gstRate: order.pricing.foodGst / Math.max(1, order.pricing.itemTotal - order.pricing.discount),
+        deliveryFee: order.pricing.deliveryFee,
+        packagingFee: order.pricing.packagingFee,
+        discount: order.pricing.discount,
+        status: order.status,
+      };
+  return {
+    order: {
+      ...order,
+      items: reboundItems,
+      pricing: computePricing(pricingScenario),
+    },
+  };
+}
+
 /**
  * Live relay to the Petpooja sandbox using the official V2.1.0 contract.
  * Returns a discriminated outcome: `ok: false` on ANY rejection so the caller
@@ -776,6 +1277,15 @@ async function relayScenarioToPetpooja(
     if (partnerBranch) {
       const branchSnap = await (db.collection("branches") as any).doc(partnerBranch).get();
       taxCatalogue = branchSnap?.exists ? branchSnap.data()?.petpoojaTaxes : undefined;
+      // LIVE-RELAY CATALOGUE BINDING: never POST preset item/addon/variation ids
+      // (93021 / 17259 / 14178 / 3067x / 3079x) unless this outlet's synced
+      // products prove them; bind to real branch items/options or block before
+      // any fetch. Mock mode never reaches this function, and is guarded twice.
+      if (!config.mock.petpoojaPos) {
+        const rebound = await rebindOrderToBranchCatalogue(order, partnerBranch);
+        if (rebound.failure) return rebound.failure;
+        if (rebound.order) order = rebound.order;
+      }
       // H1/H2 — the synced product docs carry the captured vendor tax metadata.
       // R4: our menu is restaurant-liable, so an item that predates the capture
       // is still taxable to the restaurant; an explicitly unsupported capture or
