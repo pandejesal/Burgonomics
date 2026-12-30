@@ -79,7 +79,7 @@ a refund fight after launch.
   | "track your order's status" | The tracker renders the order's own status code from Firestore. Deliberately says **status**, not "live GPS" — rider telemetry depends on webhook coverage that is unproven. |
   | "save addresses and reorder" | Address store + `useReorderItems`. |
   | "reach the store or support from the order screen" | `RiderContactCard` "Call store" and the support ticket path (this package fixed the dead Call-store button). |
-  | cancellation window | `functions/src/modules/orders/customerCancel.ts` — PREPARING or earlier, no rider assigned. Copy matches the server, not the old FAQ. |
+  | cancellation window | Owner decision 2026-11-18, enforced by `functions/src/modules/orders/customerCancel.ts` and mirrored on the track screen (`src/routes/orders.$orderId.track.tsx`): cancel in the app while the order is being prepared or earlier and no rider is assigned. Legal pages and FAQs state this same rule. |
   | "refunded to the method you paid with" | `cancelRefundObligation.ts` queues one human-approved refund, then Razorpay returns to the original method. |
   | "5% GST added at checkout" | Pricing config + the terms page; 5% is **exclusive** (owner decision 2026-12-16) — CGST 2.5% + SGST 2.5% are added on food and packaging only, never on the delivery fee. The old "prices include GST" wording was wrong and must not return. |
 

@@ -82,8 +82,71 @@ import {
  * recorded, never silently priced (DR2).
  */
 
-/** Fixed branch-radius for quote contexts without a branch record (DR4). */
-const DEFAULT_SERVICED_RADIUS_KM = 8.0;
+/** Fixed branch-radius fallback for quote contexts without a branch radius config (DR4). */
+export const DEFAULT_SERVICED_RADIUS_KM = 8.0;
+
+/**
+ * Branch-scoped delivery radius (km).
+ *
+ * `deliveryRadiusKm` is the canonical field written by partner branch creation
+ * and branch settings (`useBranches.ts` / `BranchSettingsModal.tsx`); the legacy
+ * brand-only `servicedRadiusKm` is honoured as a fallback. Only a finite,
+ * strictly positive number is accepted — missing, NaN, Infinity, 0 or negative
+ * values fall back to DEFAULT_SERVICED_RADIUS_KM, never an unlimited zone.
+ */
+export function resolveBranchDeliveryRadiusKm(branchData: unknown): number {
+  if (!branchData || typeof branchData !== "object") return DEFAULT_SERVICED_RADIUS_KM;
+  const doc = branchData as Record<string, unknown>;
+  for (const key of ["deliveryRadiusKm", "servicedRadiusKm"] as const) {
+    const value = doc[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      return value;
+    }
+  }
+  return DEFAULT_SERVICED_RADIUS_KM;
+}
+
+/** Read a branch doc's radius config with a default fallback; never throws. */
+async function loadBranchDataForRadius(
+  branchId: unknown
+): Promise<Record<string, any> | null> {
+  if (typeof branchId !== "string" || !isSafeDocId(branchId)) return null;
+  try {
+    const snap = await db.collection("branches").doc(branchId).get();
+    return snap?.exists ? snap.data() || {} : null;
+  } catch (err: any) {
+    console.warn(
+      `[Dispatch] branch ${branchId} radius read failed; using ${DEFAULT_SERVICED_RADIUS_KM}km default:`,
+      err?.message || err
+    );
+    return null;
+  }
+}
+
+/** Resolve branch data for a quote without fan-out N+1 reads (at most once per quote). */
+async function resolveQuoteBranchData(
+  params: DispatchQuoteParams
+): Promise<Record<string, any> | null> {
+  if (params.branchData && typeof params.branchData === "object") {
+    return params.branchData;
+  }
+  if (typeof params.branchId === "string" && isSafeDocId(params.branchId)) {
+    return loadBranchDataForRadius(params.branchId);
+  }
+  if (typeof params.orderId === "string" && isSafeDocId(params.orderId)) {
+    try {
+      const orderSnap = await db.collection("orders").doc(params.orderId).get();
+      const orderBranchId = orderSnap?.exists ? orderSnap.data()?.branchId : null;
+      return loadBranchDataForRadius(orderBranchId);
+    } catch (err: any) {
+      console.warn(
+        `[Dispatch] order ${params.orderId} branch lookup for radius failed:`,
+        err?.message || err
+      );
+    }
+  }
+  return null;
+}
 const QUOTE_TTL_SECONDS = 600;
 
 /** Priority-ordered registry — iteration order IS tie-break + failover order. */
@@ -1031,6 +1094,13 @@ export interface DispatchQuoteParams {
   customerName?: string;
   customerPhone?: string;
   orderId?: string;
+  branchId?: string;
+  /**
+   * Server-only preloaded branch document (e.g. checkoutFees already read it).
+   * Deliberately absent from `dispatchQuoteSchema` so an HTTP caller can never
+   * forge branch config; when absent the branch doc is read once by branchId.
+   */
+  branchData?: Record<string, any> | null;
 }
 
 /**
@@ -1057,12 +1127,14 @@ export async function dispatchQuote(params: DispatchQuoteParams): Promise<any> {
     throw coordinatesInvalidError();
   }
 
+  const branchData = await resolveQuoteBranchData(params);
+  const maxRadiusKm = resolveBranchDeliveryRadiusKm(branchData);
   const gate = checkBranchDeliveryServiceability(
     params.pickupLat,
     params.pickupLng,
     params.dropLat,
     params.dropLng,
-    DEFAULT_SERVICED_RADIUS_KM
+    maxRadiusKm
   );
   if (!gate.isServiced) {
     return {
@@ -1296,12 +1368,14 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     pickupContact
   );
 
+  const branchData = await loadBranchDataForRadius(order?.branchId);
+  const maxRadiusKm = resolveBranchDeliveryRadiusKm(branchData);
   const gate = checkBranchDeliveryServiceability(
     ctx.pickup.lat,
     ctx.pickup.lng,
     ctx.drop.lat,
     ctx.drop.lng,
-    DEFAULT_SERVICED_RADIUS_KM
+    maxRadiusKm
   );
   if (!gate.isServiced) {
     await releaseClaimIdle(orderDoc);

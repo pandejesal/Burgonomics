@@ -22,10 +22,20 @@ describe("CORS origin policy (OPS-01)", () => {
     "https://burgonomics.com",
     "https://www.burgonomics.com",
     "https://partner.burgonomics.com",
-    "https://burgonomics.netlify.app",
   ])("allows %s", (origin) => {
     expect(isCorsOriginAllowed(origin, prod)).toBe(true);
     expect(corsOriginError(origin, prod)).toBeNull();
+  });
+
+  // Netlify is retired (ledger P-85): the dead static host must never be a
+  // trusted API origin in production or development.
+  it("rejects the retired Netlify origin with 403 and keeps it out of APP_ALLOWED_ORIGINS", () => {
+    expect(APP_ALLOWED_ORIGINS.some((o) => o.includes("netlify.app"))).toBe(false);
+    for (const mode of [prod, "development"]) {
+      expect(isCorsOriginAllowed("https://burgonomics.netlify.app", mode)).toBe(false);
+      expect(corsOriginError("https://burgonomics.netlify.app", mode)?.status).toBe(403);
+      expect(corsOriginError("https://burgonomics.netlify.app", mode)?.statusCode).toBe(403);
+    }
   });
 
   it("allows a request with no Origin header", () => {
@@ -53,7 +63,6 @@ describe("CORS origin policy (OPS-01)", () => {
         // accept it as a first-class origin (exact host, never a wildcard).
         "https://www.burgonomics.com",
         "https://partner.burgonomics.com",
-        "https://burgonomics.netlify.app",
         "capacitor://localhost",
       ])
     );

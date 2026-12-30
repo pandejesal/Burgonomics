@@ -328,6 +328,10 @@ export async function resolveCheckoutFees(
     pickupLng: pickup.lng,
     dropLat: Number(input.dropLat),
     dropLng: Number(input.dropLng),
+    // Reuse the ONE canonical branch snapshot already read above: its configured
+    // delivery radius applies without a second branch read.
+    branchId,
+    branchData,
   });
 
   // Out of zone is a 200 with serviceable:false — the address is simply not

@@ -404,6 +404,7 @@ export const dispatchQuoteSchema = z.object({
   customerName: z.string().max(120).optional(),
   customerPhone: z.string().max(32).optional(),
   orderId: firestoreDocIdSchema.optional(),
+  branchId: firestoreDocIdSchema.optional(),
 });
 
 // POST /checkout/fees (owner decision 2026-10-31, R5). DROP pin only: the

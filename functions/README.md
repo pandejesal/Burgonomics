@@ -52,7 +52,7 @@ restaurant in-house riders are the live delivery paths.
 4. **Token Invalidation on Role Changes**:
    - `setUserCustomClaims` automatically executes `auth.revokeRefreshTokens(uid)` upon role assignment.
 5. **Strict CORS Whitelist**:
-   - Exact-origin allowlist in `core/cors.ts` (`APP_ALLOWED_ORIGINS`): the production hosting sites `burgonomics.web.app` / `burgonomics.firebaseapp.com` and `burgonomics-partner-prod.web.app` / `.firebaseapp.com`, the brand domains `burgonomics.com`, `www.burgonomics.com` and `partner.burgonomics.com`, the legacy staging hosts `burgonomics-7faa8.web.app` / `.firebaseapp.com` / `burgonomics-partner.web.app` / `.firebaseapp.com`, `burgonomics.netlify.app`, and the Capacitor shells `capacitor://localhost` / `https://localhost`. Plain-http localhost dev origins are allowed only outside production. No wildcard and no regex.
+   - Exact-origin allowlist in `core/cors.ts` (`APP_ALLOWED_ORIGINS`): the production hosting sites `burgonomics.web.app` / `burgonomics.firebaseapp.com` and `burgonomics-partner-prod.web.app` / `.firebaseapp.com`, the brand domains `burgonomics.com`, `www.burgonomics.com` and `partner.burgonomics.com`, the legacy staging hosts `burgonomics-7faa8.web.app` / `.firebaseapp.com` / `burgonomics-partner.web.app` / `.firebaseapp.com`, and the Capacitor shells `capacitor://localhost` / `https://localhost`. Plain-http localhost dev origins are allowed only outside production. No wildcard and no regex.
 6. **DPDP Act 2023 PII Masking**:
    - Automated masking for customer phone numbers and IDs in error alerts.
 

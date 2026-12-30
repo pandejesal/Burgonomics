@@ -240,7 +240,10 @@ describe("server online draft creation", () => {
       orderId, customerId: CUSTOMER, orderType: "delivery", deliveryQuoteId, items: [],
     });
     h.docs.set("delivery_fee_quotes/quote_fresh_123", { ...quote, fee: 65 });
-    await expect(pay(ORDER, "quote_fresh_123")).rejects.toMatchObject({ code: "DELIVERY_QUOTE_EXPIRED" });
+    // An EXPIRED replacement quote is still refused (a valid fresh quote now
+    // rebinds at payment time and is covered by payments.resume-quote-expired).
+    h.docs.set("delivery_fee_quotes/quote_expired_param_123", { ...quote, fee: 65, expiresAt: 1 });
+    await expect(pay(ORDER, "quote_expired_param_123")).rejects.toMatchObject({ code: "DELIVERY_QUOTE_EXPIRED" });
     expect((await create({ operation: "retire", orderId: ORDER, attemptId: original.attemptId })).status)
       .toHaveBeenCalledWith(200);
     expect(h.docs.get(`orders/${ORDER}`).status).toMatchObject({ code: "CANCELLED", terminal: true });

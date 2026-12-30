@@ -16,7 +16,7 @@ export const APP_ALLOWED_ORIGINS: readonly string[] = [
   // App.entitlements); www is no longer a declared association host.
   "https://www.burgonomics.com",
   "https://partner.burgonomics.com",
-  "https://burgonomics.netlify.app",
+  // Netlify hosting is retired (ledger P-85): never trust the old static host.
   "capacitor://localhost",
   // Capacitor Android serves the bundled web app from https://localhost.
   "https://localhost",

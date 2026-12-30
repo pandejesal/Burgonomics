@@ -56,8 +56,8 @@ import { queueRefundCorrectionInTx } from "./settlementCaptureRecovery";
 // W5-R5-F3: `ensureMonthlyFeeHold` is a deliberately-throwing retired export
 // (monthlyFee.ts keeps it as a tripwire); importing it here was dead weight.
 import { applyRefundToMonthlyFee, type MonthlyFeeHold } from "./monthlyFee";
-import { bindDeliveryQuote, deliveryQuoteError, type BoundDeliveryQuote } from "./deliveryQuotes";
-import { assertServerOnlineDraft } from "../orders/createOnlineDraft";
+import { DELIVERY_FEE_QUOTES, assertDeliveryQuoteBindable, bindDeliveryQuote, deliveryQuoteError, type BoundDeliveryQuote } from "./deliveryQuotes";
+import { assertServerOnlineDraft, onlineDraftBindingHash } from "../orders/createOnlineDraft";
 import { getRazorpayClient, getRazorpayKeyId } from "./razorpayClient";
 import { isOrderTerminalForRouteTransfer } from "./routeTransfers";
 import { posSyncQueueFields } from "./posSyncQueue";
@@ -417,6 +417,118 @@ async function bindDeliveryQuoteForOrder(args: {
   // Shared transactional binder: same rules whether the order is paid online
   // (expiry judged now) or accepted as cash later (R6b, judged at creation).
   return bindDeliveryQuote({ quoteId, orderId, uid, branchId, expiryMode: "now", requireExistingBinding: args.requireExistingBinding });
+}
+
+/**
+ * Rebinds a server online draft to a replacement courier quote supplied to
+ * `createPaymentOrder` (delivery resume after the original quote's ~10 min TTL).
+ *
+ * All validation runs inside ONE Firestore transaction:
+ *   - the order is still an intact, unpaid server draft for THIS customer and
+ *     the same checkout attempt (deliveryQuoteId is part of the draft's binding
+ *     hash, so `onlineDraft.requestHash` is re-derived for the new quote id),
+ *   - the replacement quote passes `assertDeliveryQuoteBindable` for THIS uid,
+ *     THIS branch, the order's frozen drop pin (±1e-6°), expiry judged NOW, and
+ *     single use (`usedByOrderId` null or this order),
+ *   - the replacement quote is claimed (`usedByOrderId = orderId`) in the same
+ *     commit and the previous quote is released ONLY if it was still bound to
+ *     THIS order — so two orders can never claim the same fresh quote.
+ *
+ * The order's re-priced money fields (`pricing`/`totals`/`onlineDraftReceipt`)
+ * are stamped by `createPaymentOrder`'s normal pricing-stamp transaction right
+ * after this returns (using `bound.fee` and `bound.freeDeliveryThresholdPaise`).
+ */
+async function rebindPaymentDeliveryQuote(args: {
+  orderId: string;
+  freshQuoteId: string;
+  previousQuoteId?: string;
+  uid: string;
+  branchId: string;
+  expectedAttemptId?: unknown;
+}): Promise<{ bound: BoundDeliveryQuote; requestHash: string; deliveryQuoteId: string }> {
+  const { orderId, freshQuoteId, previousQuoteId, uid, branchId, expectedAttemptId } = args;
+  if (!db || typeof db.collection !== "function" || typeof (db as any).runTransaction !== "function") {
+    const unavailable: any = new Error("Delivery pricing is temporarily unavailable — please retry checkout.");
+    unavailable.statusCode = 503;
+    unavailable.code = "DELIVERY_QUOTE_UNAVAILABLE";
+    throw unavailable;
+  }
+
+  const orderRef = db.collection("orders").doc(orderId);
+  const freshQuoteRef = db.collection(DELIVERY_FEE_QUOTES).doc(freshQuoteId);
+  const prevQuoteRef =
+    previousQuoteId && previousQuoteId !== freshQuoteId
+      ? db.collection(DELIVERY_FEE_QUOTES).doc(previousQuoteId)
+      : null;
+
+  return (db as any).runTransaction(async (tx: any) => {
+    // Every tx read MUST precede the first tx write (Firestore rule, and
+    // enforced by the strict test transaction doubles).
+    const orderSnap = await tx.get(orderRef);
+    const freshQuoteSnap = await tx.get(freshQuoteRef);
+    const prevQuoteSnap = prevQuoteRef ? await tx.get(prevQuoteRef) : null;
+
+    const live = orderSnap?.exists ? (orderSnap.data() as any) : null;
+    assertServerOnlineDraft(live, orderId, uid);
+    if (
+      (typeof expectedAttemptId === "string" &&
+        live.onlineDraft?.attemptId !== expectedAttemptId) ||
+      (live.deliveryQuoteId !== previousQuoteId &&
+        live.deliveryQuoteId !== freshQuoteId)
+    ) {
+      // The draft or its bound quote moved concurrently (another payment lane
+      // already rebound it to a different quote). Refuse before any write so
+      // the client retries against the now-stored quote.
+      throw deliveryQuoteError(
+        "DELIVERY_QUOTE_EXPIRED",
+        "The checkout delivery price changed — retry with the current quote."
+      );
+    }
+
+    const bound = assertDeliveryQuoteBindable({
+      quote: freshQuoteSnap?.exists ? freshQuoteSnap.data() : null,
+      orderId,
+      uid,
+      branchId,
+      dropLat: live.deliveryAddress?.lat ?? live.address?.lat,
+      dropLng: live.deliveryAddress?.lng ?? live.address?.lng,
+    });
+
+    const freshData = (freshQuoteSnap.data() as any) || {};
+    if (live.deliveryQuoteId === freshQuoteId && freshData.usedByOrderId === orderId) {
+      // Already rebound to this exact quote by an earlier/concurrent attempt.
+      return {
+        bound,
+        requestHash: String(live.onlineDraft.requestHash),
+        deliveryQuoteId: freshQuoteId,
+      };
+    }
+
+    const updatedOrder = { ...live, deliveryQuoteId: freshQuoteId };
+    const nextRequestHash = onlineDraftBindingHash(updatedOrder);
+    const timestamp = FieldValue.serverTimestamp();
+
+    if (prevQuoteRef) {
+      const prevData = prevQuoteSnap?.exists ? prevQuoteSnap.data() : null;
+      if (prevData && prevData.usedByOrderId === orderId) {
+        tx.set(prevQuoteRef, { usedByOrderId: null, usedAt: null }, { merge: true });
+      }
+    }
+    if (freshData.usedByOrderId !== orderId) {
+      tx.set(freshQuoteRef, { usedByOrderId: orderId, usedAt: timestamp }, { merge: true });
+    }
+    tx.set(
+      orderRef,
+      {
+        deliveryQuoteId: freshQuoteId,
+        onlineDraft: { ...live.onlineDraft, requestHash: nextRequestHash },
+        updatedAt: timestamp,
+      },
+      { merge: true }
+    );
+
+    return { bound, requestHash: nextRequestHash, deliveryQuoteId: freshQuoteId };
+  });
 }
 
 /**
@@ -1859,18 +1971,54 @@ export async function createPaymentOrder(params: CreateOrderParams) {
   // is loaded and bound to this order inside a transaction before any gateway
   // order is minted; the client `deliveryFee` and the old static ₹35 are gone.
   // A delivery without a usable quote refuses here — never 0, never a default.
-  const boundDeliveryQuote =
-    orderType === "delivery"
-      ? await bindDeliveryQuoteForOrder({
-          // The server draft resolved and bound this quote. A payment request
-          // cannot substitute another quote or override the draft's address.
-          quoteId: orderData.deliveryQuoteId,
-          orderId: params.orderId,
-          uid: params.customerId,
-          branchId,
-          requireExistingBinding: typeof orderData.onlineDraft.paymentStarted === "boolean",
-        })
-      : undefined;
+  //
+  // Resume exception: `/payment?orderId=...` skips `createOnlineDraft` (the
+  // only client lane that rebinds an expired draft quote) and re-quotes via
+  // `/checkout/fees`, sending that fresh server-minted quote id as
+  // `params.deliveryQuoteId`. When the caller supplies a DIFFERENT quote id,
+  // rebind the draft to it atomically — `rebindPaymentDeliveryQuote` still
+  // enforces same uid, same branch, same drop pin, unexpired and single use.
+  // With no `deliveryQuoteId` (or the same id the draft already names), the
+  // stored-quote binding below runs unchanged and fails closed on expiry.
+  const requestedQuoteId =
+    typeof params.deliveryQuoteId === "string" && params.deliveryQuoteId.trim()
+      ? params.deliveryQuoteId.trim()
+      : "";
+  const storedQuoteId =
+    typeof orderData.deliveryQuoteId === "string" ? orderData.deliveryQuoteId : "";
+  let reboundQuoteId: string | undefined;
+
+  let boundDeliveryQuote: BoundDeliveryQuote | undefined;
+  if (orderType === "delivery") {
+    if (requestedQuoteId && requestedQuoteId !== storedQuoteId) {
+      const rebound = await rebindPaymentDeliveryQuote({
+        orderId: params.orderId!,
+        freshQuoteId: requestedQuoteId,
+        previousQuoteId: storedQuoteId || undefined,
+        uid: params.customerId,
+        branchId,
+        expectedAttemptId: orderData.onlineDraft?.attemptId,
+      });
+      boundDeliveryQuote = rebound.bound;
+      reboundQuoteId = rebound.deliveryQuoteId;
+      // Keep the in-memory draft copy in step with what the rebind committed
+      // so the pricing-stamp transaction below passes its binding-hash and
+      // requestHash equality fences.
+      orderData.deliveryQuoteId = rebound.deliveryQuoteId;
+      orderData.onlineDraft = {
+        ...orderData.onlineDraft,
+        requestHash: rebound.requestHash,
+      };
+    } else {
+      boundDeliveryQuote = await bindDeliveryQuoteForOrder({
+        quoteId: orderData.deliveryQuoteId,
+        orderId: params.orderId,
+        uid: params.customerId,
+        branchId,
+        requireExistingBinding: typeof orderData.onlineDraft.paymentStarted === "boolean",
+      });
+    }
+  }
   const serverDeliveryFee = boundDeliveryQuote?.fee;
 
   const pricing = await calculateOrderPricing({
@@ -1984,6 +2132,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
             // rewrite would leave the gateway amount and the KOT/dispatch/
             // settlement readers quoting different bills.
             ...orderPricingFieldsOf(pricing),
+            ...(reboundQuoteId ? { deliveryQuoteId: reboundQuoteId } : {}),
             ...(receiptBase
               ? { onlineDraftReceipt: refreshedOnlineDraftReceipt(receiptBase, pricing) }
               : {}),

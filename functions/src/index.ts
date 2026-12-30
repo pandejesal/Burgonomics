@@ -180,6 +180,10 @@ import {
 } from "./modules/dispatch/shadowfax.reconcile";
 import { bumpOrderStatus } from "./modules/orders/orderStatus";
 import { cancelOrderAsCustomer } from "./modules/orders/customerCancel";
+import {
+  setOrderWhatsappOptIn,
+  whatsappOptInSchema,
+} from "./modules/orders/whatsappOptIn";
 import { isOrderOwnedByCanonicalUid } from "./modules/orders/orderOwnership";
 import {
   createOrderRating,
@@ -797,6 +801,10 @@ function routeRateLimiter(
 const ticketMessageLimiter = routeRateLimiter("tickets-message");
 const ticketCreateLimiter = routeRateLimiter("tickets-create");
 const recheckPaymentLimiter = routeRateLimiter("payments-recheck", "Too many payment status checks, please try again");
+const orderWhatsappOptInLimiter = routeRateLimiter(
+  "orders-whatsapp-optin",
+  "Too many WhatsApp preference updates, please try again later"
+);
 const notificationsDispatchLimiter = routeRateLimiter("notifications-dispatch");
 const notificationsBroadcastLimiter = routeRateLimiter("notifications-broadcast");
 const staffInviteLimiter = routeRateLimiter("staff-invite");
@@ -1215,6 +1223,8 @@ app.use(
     "/orders/deliveryOtp",
     // Customer rating posts via httpClient (authSetup attaches the header).
     "/orders/rate",
+    // Customer WhatsApp opt-in posts via httpClient (authSetup attaches the header).
+    "/orders/whatsappOptIn",
     "/tickets/create",
     "/tickets/message",
     "/tickets/resolve",
@@ -3147,6 +3157,53 @@ app.post(
         message: "Failed to record the rating",
         code: "RATING_FAILED",
         extra: { ...(err?.code ? { code: err.code } : {}) },
+      });
+    }
+  }
+);
+
+// Customer WhatsApp order-alert opt-in (server-stamped consent evidence).
+//
+// `requireAuth` ONLY, for the same reason as /orders/customerCancel: a role gate
+// here would be a staff gate. Canonical ownership and the consent stamp are
+// written inside `setOrderWhatsappOptIn`'s transaction; the client never
+// supplies `whatsappOptInAt` or a customerId. Guests (Firebase anonymous auth)
+// are refused 403. Enrolled in the App Check list above (mirroring /orders/rate)
+// because `ordersService.setWhatsappOptIn` posts through `httpClient` to
+// `defaultFunctionsBase()`, where `authSetup` attaches X-Firebase-AppCheck.
+app.post(
+  "/orders/whatsappOptIn",
+  requireAuth,
+  orderWhatsappOptInLimiter,
+  validateBody(whatsappOptInSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      if (isAnonymousAuthUser(req.user)) {
+        res.status(403).json({
+          code: "GUEST_NOT_ALLOWED",
+          error: "Sign in to manage WhatsApp updates.",
+        });
+        return;
+      }
+      const result = await setOrderWhatsappOptIn({
+        customerId: req.user!.uid,
+        orderId: req.body.orderId,
+        optIn: req.body.optIn,
+        isAnonymous: isAnonymousAuthUser(req.user),
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      // Typed service refusals (400/403/404) keep their status and code; an
+      // unknown failure is an opaque 500 via respondRouteError.
+      const status =
+        typeof err?.statusCode === "number" && [400, 403, 404].includes(err.statusCode)
+          ? err.statusCode
+          : 500;
+      respondRouteError(res, err, status, {
+        scope: "orders/whatsappOptIn",
+        message: "Failed to update WhatsApp preference",
+        code: "WHATSAPP_OPT_IN_FAILED",
+        extra: { ...(typeof err?.code === "string" ? { code: err.code } : {}) },
       });
     }
   }
