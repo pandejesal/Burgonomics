@@ -45,10 +45,11 @@ is a separate deploy item and still needs the production `APPLE_TEAM_ID` secret.
 > may be submitted** — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. The one open blocking
 > owner item is the per-outlet FSSAI licence (the source constant still holds the
 > mask `1072XXXXXXXXXX`; it is not rendered on customer pages). The privacy/grievance/nodal contact is the temporary
-> monitored `support@burgonomics.com` address (owner decision 2026-12-16); dedicated `privacy@`/`nodal@`
-> mailboxes are not printed, and the operational note is to keep support@ monitored and create those
-> mailboxes later. CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone
-> is not required (owner decision 2026-12-10).
+> monitored `tech@burgonomics.com` address (owner instruction 2026-12-28, Aditya Dave; supersedes the
+> 2026-12-16 `support@burgonomics.com` placeholder because that mailbox does not exist yet); dedicated
+> support@/`privacy@`/`nodal@` mailboxes are not printed, and the operational note is to keep tech@
+> monitored and create those mailboxes later. CIN is resolved (partnership firm, no CIN applies) and
+> a named Grievance Officer/phone is not required (owner decision 2026-12-10).
 
 ---
 

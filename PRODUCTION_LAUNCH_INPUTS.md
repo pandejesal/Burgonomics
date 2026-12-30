@@ -257,7 +257,7 @@ Only the facts listed here were re-verified this evening.
 ### GAPS (owner inputs, unchanged)
 
 - **Production Functions (superseded historical snapshot, 2026-12-03):** at that date Functions were NOT deployed (`cloudfunctions.googleapis.com` / `run.googleapis.com` disabled; API 404 was platform-level). Current state is the 2026-12-18 statement at the top of this file: the old Petpooja-only `api` is deployed; the full API is not. The full rollout is still blocked on live Razorpay keys.
-- **Legal pages (superseded by later legal-facts update — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0):** generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing, 2 facts unverified (1 release-blocking)** — per-outlet FSSAI licence (masked constant omitted; **blocks store submission**) and operational monitoring of the temporary `support@burgonomics.com` contact (owner decision 2026-12-16; dedicated privacy/nodal mailboxes are not printed and remain a follow-up). CIN resolved (partnership firm, no CIN applies); named Grievance Officer/phone not required (owner decision 2026-12-10). Partner Terms/EULA are now drafted in the Partner app `/terms` route (legal review recommended).
+- **Legal pages (superseded by later legal-facts update — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0):** generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing, 2 facts unverified (1 release-blocking)** — per-outlet FSSAI licence (masked constant omitted; **blocks store submission**) and operational monitoring of the temporary `tech@burgonomics.com` contact (owner instruction 2026-12-28, Aditya Dave; supersedes the 2026-12-16 `support@burgonomics.com` placeholder; dedicated support@/privacy/nodal mailboxes are not printed and remain a follow-up). CIN resolved (partnership firm, no CIN applies); named Grievance Officer/phone not required (owner decision 2026-12-10). Partner Terms/EULA are now drafted in the Partner app `/terms` route (legal review recommended).
 - **iOS Universal Links:** `burgonomics.web.app/.well-known/apple-app-site-association` is an empty 37-byte placeholder and `partner.burgonomics.com/.well-known/apple-app-site-association` is missing. Android assetlinks are present. AASA must be generated with the real TEAM_ID and published per host before store submission; otherwise links fall back to the browser.
 - **Petpooja production token delivery + numeric outlet IDs still pending;** static egress IP `34.180.60.7` verified IN_USE.
 
@@ -506,10 +506,10 @@ closed; I will not bypass that guard.
    Panchtatva Foods has only its active Motera registration `20726034000103`
    and no HL Road record. Owner/legal must confirm whether the franchise
    outlet registration may be used/displayed by the app legal entity.
-2. **Temporary support contact / mailboxes**: owner decision 2026-12-16 uses
-   `support@burgonomics.com` as the temporary printed privacy/grievance/nodal
-   contact while dedicated `privacy@burgonomics.com`/`nodal@burgonomics.com`
-   mailboxes are arranged; confirm support@ is monitored (external test email
+2. **Temporary support contact / mailboxes**: owner instruction 2026-12-28
+   (Aditya Dave) uses `tech@burgonomics.com` as the temporary printed
+   privacy/grievance/nodal contact while dedicated support@/`privacy@`/`nodal@`
+   mailboxes are arranged; confirm tech@ is monitored (external test email
    received and answered) and create dedicated mailboxes as an operational
    follow-up. A named Grievance Officer and officer phone are **not required**
    (owner decision 2026-12-10); CIN is resolved as partnership firm, no CIN

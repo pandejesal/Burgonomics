@@ -18,6 +18,7 @@ import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 import { sanitizeTrackingUrl } from "./providers/shared";
 import { readDispatchOrderMap } from "./dispatchOrderMap";
+import { schedulePetpoojaRiderStatusPush } from "../petpooja/riderStatusUpdate";
 
 /**
  * Borzo / Shadowfax webhook intake (DR10).
@@ -2161,6 +2162,7 @@ export async function handleDispatchWebhook(
               log(`order ${targetOrderId} already bound to ${providerOrderId} (event patch applied)`);
               if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
               await markProcessed();
+              schedulePetpoojaRiderStatusPush(targetOrderId);
               if (outcome.riderCancelOutcome) {
                 try {
                   const branchId = outcome.freshOrder?.branchId;
@@ -2205,6 +2207,7 @@ export async function handleDispatchWebhook(
             if (outcome?.ok) {
               if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
               await markProcessed();
+              schedulePetpoojaRiderStatusPush(targetOrderId);
               if (outcome.riderCancelOutcome) {
                 try {
                   const branchId = outcome.freshOrder?.branchId;
@@ -2569,6 +2572,9 @@ export async function handleDispatchWebhook(
     if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
     const riderCancelOutcome = outcome.riderCancelOutcome;
     await markProcessed();
+    // Petpooja Rider Info webhook (§06, enable_delivery: 0 courier orders only):
+    // post-commit, best-effort, never blocks or fails the provider webhook ack.
+    schedulePetpoojaRiderStatusPush(orderRef.id);
 
     // Branch alert so nobody has to notice a silent rebook need. F6: the alert
     // TEXT follows the cause — a customer-cancelled or returned delivery asks

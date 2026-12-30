@@ -163,7 +163,7 @@ What to ask Shadowfax for:
 
 - [ ] GSTIN + FSSAI license + current-account details
 - [ ] Live legal pages on the production hosting base `https://burgonomics.web.app`: the base is reachable (HTTP 200 observed 2026-12-20), but as of 2026-12-20 the live legal pages still serve the pre-2026-12-19 stale build (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy; `/legal/delete-account` returns the SPA shell), so **no legal page is verified live yet**. A redeploy needs the owner's real `APPLE_TEAM_ID` and the live Customer Razorpay key/deploy credentials. Paths to verify after redeploy: `/legal/`, `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision; `burgonomics.com` is not attached). The in-app `/support` route is a support screen, not a legal page.
-- [ ] Support contact stays `support@burgonomics.com` (owner-set)
+- [ ] Support contact stays `tech@burgonomics.com` (owner instruction 2026-12-28, Aditya Dave; until a dedicated support mailbox exists)
 - [ ] Confirm the owner-approved branch settlement terms per branch (5% of pre-GST net food + 18% GST on the commission, month-end statement) before any payout
 
 ---

@@ -19,6 +19,17 @@
 
 ---
 
+## [Unreleased] — 2026-12-31 (Petpooja rider webhook, push-only menu policy, support contact update)
+
+### Added
+- **Petpooja `rider_status_update` (§06 Rider Info Webhook)** (`functions/src/modules/petpooja/riderStatusUpdate.ts`): pushes `rider-assigned` / `rider-arrived` / `pickedup` / `delivered` + `rider_data` to `PETPOOJA_RIDER_STATUS_URL` for POS-accepted `enable_delivery: 0` third-party-courier deliveries, with transactional monotonic rank, in-flight lease and dedupe. Configured prod URL (`https://pponlineordercb.petpooja.com/rider_status_update`); `GET /orders/whatsappOptIn` is not a route — `POST /orders/whatsappOptIn` stamps `whatsappOptInAt` + `consent_state` server-side.
+- Petpooja QA `testRunner.ts` live relay rebinds scenarios to the branch's synced product customizations.
+
+### Changed
+- **Hourly menu pull is push-only by default**: `syncAllBranchesPetpoojaMenu` skips unless `PETPOOJA_MENU_PULL_ENABLED=true` and `PETPOOJA_MENU_URL` set. Manual staff pulls unchanged.
+- **Support / privacy / grievance / nodal email** is now `tech@burgonomics.com` (owner instruction 2026-12-28, Aditya Dave; supersedes the 2026-12-16 `support@burgonomics.com` placeholder) on customer and partner legal pages.
+- Branch `deliveryRadiusKm` honoured in server dispatch/checkout fee gating (HL Road 7 km); Netlify removed from runtime CORS/API fallbacks; customer rate-order route code-splits cleanly (~34 KB smaller pre-paint boot closure).
+
 ## [Unreleased] — 2026-11-30 (5% + GST commission and free delivery at Rs.300)
 
 ### Added

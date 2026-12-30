@@ -298,6 +298,14 @@ export const config = {
       process.env.PETPOOJA_CANCEL_URL,
       "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status"
     ),
+    // Rider Information webhook (rider_status_update, API v2.1.0 §06). Optional
+    // opt-in lane with NO default in ANY environment (empty when env unset) —
+    // an unset lane must never call a vendor host, nor leave a non-empty dev URL
+    // on config that could trip the all-URLs check for order/cancel/menu when a
+    // process runs in production. Prod value from Petpooja 2026-12-14 email:
+    // https://pponlineordercb.petpooja.com/rider_status_update. When non-empty,
+    // it is validated for https + non-dev-host below and in client.ts.
+    riderStatusUrl: String(process.env.PETPOOJA_RIDER_STATUS_URL || "").trim(),
     // The Push Menu `in_stock` encoding is now DOCUMENTED by the vendor's own
     // item editor (`references/petpooja_save_order_api.md` §22): stock2 = Do
     // Not Track, stock1 = In Stock, stock0 = Out Of Stock. The mapping lives in
@@ -947,6 +955,9 @@ export function assertProductionKeys(): void {
     const petpoojaUrls: Array<[string, string]> = [...requiredUrls];
     if (String(config.petpooja.menuUrl || "").trim()) {
       petpoojaUrls.push(["PETPOOJA_MENU_URL", config.petpooja.menuUrl]);
+    }
+    if (String(config.petpooja.riderStatusUrl || "").trim()) {
+      petpoojaUrls.push(["PETPOOJA_RIDER_STATUS_URL", config.petpooja.riderStatusUrl]);
     }
     const devHosted = petpoojaUrls
       .filter(([, value]) =>

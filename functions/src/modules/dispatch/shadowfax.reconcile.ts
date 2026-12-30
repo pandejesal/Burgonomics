@@ -19,6 +19,7 @@ import {
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 import { ACTIVE_SCAN_PAGE, scanActiveDocuments } from "./activeScan";
+import { schedulePetpoojaRiderStatusPush } from "../petpooja/riderStatusUpdate";
 
 /**
  * Staleness for the Shadowfax poll: the LATER of the order's own touch and our
@@ -713,6 +714,11 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
       }
       if (applied && statementFlag) {
         logCashCompletionAfterStatement(statementFlag);
+      }
+      if (applied) {
+        // Post-commit best-effort nudge to Petpooja rider_status_update (no-op
+        // for non-POS orders or when rider URL is unconfigured).
+        schedulePetpoojaRiderStatusPush(doc.id);
       }
       return applied ? "updated" : "polled";
     } catch (err: any) {

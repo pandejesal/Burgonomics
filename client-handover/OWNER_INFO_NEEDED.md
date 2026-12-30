@@ -62,8 +62,10 @@ not re-confirm or "correct" these:
 - **Named Grievance Officer / officer phone**: not required (owner decision
   2026-12-10). Complaints route through the monitored mailbox.
 - **Privacy / grievance / nodal contact**: the temporary, monitored
-  `support@burgonomics.com` (owner decision 2026-12-16). Dedicated
-  privacy/nodal mailboxes do not exist yet and are not printed.
+  `tech@burgonomics.com` (owner instruction 2026-12-28, Aditya Dave; supersedes
+  the 2026-12-16 `support@burgonomics.com` placeholder because no support
+  mailbox exists yet). Dedicated support@/privacy/nodal mailboxes do not exist
+  yet and are not printed.
 
 ### A1. FSSAI licence number for each outlet **[BLOCKING]**
 
@@ -100,10 +102,11 @@ HL Road (Navrangpura): ___ | other live outlets: ___
 
 ## B. Support & grievance operations
 
-- [ ] **B1. Confirm `support@burgonomics.com` is monitored every day** and that
+- [ ] **B1. Confirm `tech@burgonomics.com` is monitored every day** and that
   privacy, grievance and nodal email is answered within the printed timelines
   (acknowledge 24 hours, resolve 15 days). Operational note, not a store gate.
-  `src/core/constants/app.ts` (`grievanceEmail`, `nodalEmail`)
+  (Owner instruction 2026-12-28: use tech@ until a dedicated support mailbox
+  exists.) `src/core/constants/app.ts` (`supportEmail`, `grievanceEmail`, `nodalEmail`)
   Confirmed by / date: ___
 - [ ] **B2. Support channel values** shown by the app. There is NO
   `GET /v1/support/channels` endpoint (it never existed; the old

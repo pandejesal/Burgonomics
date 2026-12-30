@@ -67,14 +67,17 @@ operational note in §0.3.
 
 ### 0.3 Resolved — NOT blocking requirements
 
-- **Privacy / grievance / nodal contact — temporary `support@burgonomics.com`** (owner decision
-  2026-12-16). Dedicated `privacy@`/`nodal@` mailboxes do not exist, so the customer legal pages print
-  the already-live support mailbox for privacy, grievance and nodal requests. This removes the old
-  uncreated-mailbox blocker. DNS MX/SPF confirms `burgonomics.com` is hosted on Google Workspace
-  (`smtp.google.com`) as of 2026-12-17; engineering tooling cannot read the inbox. **Operational note
-  (not a submission blocker):** keep `support@` monitored and answer within the printed timelines
-  (acknowledge within 24 hours, resolve within 15 days); create the dedicated privacy/nodal mailboxes later and, when they exist, update
-  `src/core/constants/app.ts` (`grievanceEmail`, `nodalEmail`) and re-run `npm run legal:facts`,
+- **Privacy / grievance / nodal contact — temporary `tech@burgonomics.com`** (owner instruction
+  2026-12-28, Aditya Dave WhatsApp: no support mailbox exists yet, use `tech@burgonomics.com` for now;
+  supersedes the 2026-12-16 `support@burgonomics.com` placeholder). Dedicated support@/`privacy@`/`nodal@`
+  mailboxes do not exist, so the customer and partner legal pages print `tech@burgonomics.com` for
+  support, privacy, grievance and nodal requests. This removes the old uncreated-mailbox blocker.
+  DNS MX/SPF confirms `burgonomics.com` is hosted on Google Workspace (`smtp.google.com`) as of
+  2026-12-17; engineering tooling cannot read the inbox. **Operational note (not a submission
+  blocker):** keep `tech@` monitored and answer within the printed timelines (acknowledge within
+  24 hours, resolve within 15 days); create the dedicated privacy/nodal mailboxes later (and
+  `support@burgonomics.com` when ready) and, when they exist, update `src/core/constants/app.ts`
+  (`supportEmail`, `grievanceEmail`, `nodalEmail`) and re-run `npm run legal:facts`,
   `npm run legal:html` and the legal tests.
 - **CIN — resolved.** The GST REG-06 names PANCHTATVA FOODS as a partnership firm, so no CIN applies;
   the legal pages print "Not applicable (partnership firm)".

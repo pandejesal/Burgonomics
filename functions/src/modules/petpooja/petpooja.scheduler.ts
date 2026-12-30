@@ -299,10 +299,23 @@ export async function syncAllBranchesPetpoojaMenu(): Promise<{
     return { syncedBranches: 0 };
   }
 
-  // PUSH-ONLY PRODUCTION MENU MODEL: Petpooja delivers menus via its inbound
-  // menu webhook or portal-triggered push; a blind hourly outbound pull against
-  // an unconfigured PETPOOJA_MENU_URL errors every hour for nothing. Manual
-  // staff-triggered pulls (syncPetpoojaMenu) are unaffected.
+  // PUSH-ONLY PRODUCTION MENU MODEL: Petpooja's production menu is inbound-push
+  // (menu webhook) / portal-triggered — integrators cannot fetch menus unless
+  // triggered from Petpooja's admin portal, so even a configured PETPOOJA_MENU_URL
+  // is not pulled hourly unless explicitly opted in via PETPOOJA_MENU_PULL_ENABLED.
+  // Manual staff-triggered pulls (syncPetpoojaMenu) are unaffected.
+  const pullEnabled =
+    String(process.env.PETPOOJA_MENU_PULL_ENABLED ?? "")
+      .trim()
+      .toLowerCase() === "true";
+  if (!pullEnabled) {
+    logger.info(
+      "[Petpooja Menu Scheduler] Hourly outbound menu pull is disabled (Petpooja production menu is inbound-push / portal-triggered; set PETPOOJA_MENU_PULL_ENABLED=true to opt in) — skipping menu sweep"
+    );
+    return { syncedBranches: 0 };
+  }
+
+  // Opted-in pull still requires a configured PETPOOJA_MENU_URL.
   const menuUrl = String((config as any).petpooja?.menuUrl || "").trim();
   if (!menuUrl) {
     logger.info(

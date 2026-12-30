@@ -114,6 +114,16 @@ OTP_HMAC_SECRET=<openssl rand -hex 32>   # set BEFORE first deploy; rotating the
 PETPOOJA_APP_KEY=xxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxx
+# Optional rider_info_webhook outbound lane (§06, rider_status_update). Default
+# empty in every environment (never falls back to a dev host); required for
+# rider-status pushes on enable_delivery: 0 third-party courier orders. Prod:
+# PETPOOJA_RIDER_STATUS_URL=https://pponlineordercb.petpooja.com/rider_status_update
+PETPOOJA_RIDER_STATUS_URL=
+# Hourly menu pull is PUSH-ONLY by default (Petpooja 2026-12-15 ruling: menus
+# arrive by inbound push/portal trigger). Manual staff pulls still work when
+# PETPOOJA_MENU_URL is set; set PETPOOJA_MENU_PULL_ENABLED=true ONLY if Petpooja
+# approves automated hourly outbound menu pulls.
+PETPOOJA_MENU_PULL_ENABLED=false
 # Porter is retired (2026-10-22): leave these unset. It participates only when
 # explicitly re-armed (PORTER_ENABLED="true" restores full dispatch; there is no
 # history-only mode); otherwise quote/book calls fail closed with 409 PORTER_RETIRED.

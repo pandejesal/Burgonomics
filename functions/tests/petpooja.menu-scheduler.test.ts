@@ -56,10 +56,13 @@ import { syncAllBranchesPetpoojaMenu } from "../src/modules/petpooja/petpooja.sc
 
 describe("hourly menu sync reporting (OPS-D)", () => {
   let savedMenuUrl: string;
+  let savedPullEnabled: string | undefined;
 
   beforeEach(() => {
     savedMenuUrl = config.petpooja.menuUrl;
+    savedPullEnabled = process.env.PETPOOJA_MENU_PULL_ENABLED;
     config.petpooja.menuUrl = "https://petpooja.example.test/menu";
+    process.env.PETPOOJA_MENU_PULL_ENABLED = "true";
     branchDocs.splice(
       0,
       branchDocs.length,
@@ -77,6 +80,11 @@ describe("hourly menu sync reporting (OPS-D)", () => {
 
   afterEach(() => {
     config.petpooja.menuUrl = savedMenuUrl;
+    if (savedPullEnabled === undefined) {
+      delete process.env.PETPOOJA_MENU_PULL_ENABLED;
+    } else {
+      process.env.PETPOOJA_MENU_PULL_ENABLED = savedPullEnabled;
+    }
   });
 
   it("reports unlinked outlets as ONE warning and keeps genuine failures at error", async () => {
@@ -103,6 +111,7 @@ describe("hourly menu sync reporting (OPS-D)", () => {
   });
 
   it("skips the outbound hourly pull with zero branch queries when PETPOOJA_MENU_URL is unset", async () => {
+    process.env.PETPOOJA_MENU_PULL_ENABLED = "true";
     config.petpooja.menuUrl = "";
 
     await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
@@ -115,10 +124,42 @@ describe("hourly menu sync reporting (OPS-D)", () => {
   });
 
   it("treats a whitespace-only PETPOOJA_MENU_URL as unset", async () => {
+    process.env.PETPOOJA_MENU_PULL_ENABLED = "true";
     config.petpooja.menuUrl = "   ";
 
     await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
     expect(mockDb.collection).not.toHaveBeenCalled();
     expect(syncPetpoojaMenu).not.toHaveBeenCalled();
+  });
+
+  it("skips outbound pull with zero branch queries when PETPOOJA_MENU_PULL_ENABLED is unset even if menuUrl is set", async () => {
+    delete process.env.PETPOOJA_MENU_PULL_ENABLED;
+
+    await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
+    expect(mockDb.collection).not.toHaveBeenCalled();
+    expect(syncPetpoojaMenu).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(logger.info).mock.calls[0][0])).toContain("PETPOOJA_MENU_PULL_ENABLED");
+  });
+
+  it.each(["false", "off", ""])(
+    "skips outbound pull with zero branch queries when PETPOOJA_MENU_PULL_ENABLED=%j",
+    async (value) => {
+      process.env.PETPOOJA_MENU_PULL_ENABLED = value;
+
+      await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 0 });
+      expect(mockDb.collection).not.toHaveBeenCalled();
+      expect(syncPetpoojaMenu).not.toHaveBeenCalled();
+    }
+  );
+
+  it("performs normal fan-out when PETPOOJA_MENU_PULL_ENABLED is case-insensitively TRUE", async () => {
+    process.env.PETPOOJA_MENU_PULL_ENABLED = "TRUE";
+
+    await expect(syncAllBranchesPetpoojaMenu()).resolves.toEqual({ syncedBranches: 1 });
+    expect(mockDb.collection).toHaveBeenCalledWith("branches");
+    expect(syncPetpoojaMenu).toHaveBeenCalledTimes(4);
   });
 });

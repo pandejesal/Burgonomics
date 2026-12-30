@@ -200,7 +200,7 @@ export function auditBundleProject(
 export const DELETE_ACCOUNT_MARKERS = [
   { pattern: /Delete your account/i, label: '"Delete your account"' },
   { pattern: /Option 1\b/i, label: '"Option 1" (in-app deletion)' },
-  { pattern: /support@burgonomics\.com/i, label: "the support@burgonomics.com contact" },
+  { pattern: /(?:tech|support)@burgonomics\.com/i, label: "the support@burgonomics.com or tech@burgonomics.com contact" },
 ];
 
 const AASA = "/.well-known/apple-app-site-association";
@@ -630,8 +630,8 @@ function auditStaticLegalPage(site, path, problems) {
       if (!pattern.test(body)) problems.push(`${site.baseUrl}${path}: missing ${label}`);
     }
   }
-  if (path === "/legal/" && !/support@burgonomics\.com/i.test(body)) {
-    problems.push(`${site.baseUrl}${path}: missing the support@burgonomics.com contact`);
+  if (path === "/legal/" && !/(?:tech|support)@burgonomics\.com/i.test(body)) {
+    problems.push(`${site.baseUrl}${path}: missing the support@burgonomics.com or tech@burgonomics.com contact`);
   }
 }
 
@@ -697,8 +697,8 @@ function auditCustomer(site, problems) {
   }
 
   const privacy = site.pages?.["/legal/privacy"];
-  if (privacy && !privacy.error && privacy.status === 200 && !/support@burgonomics\.com/i.test(privacy.body)) {
-    problems.push(`${site.baseUrl}/legal/privacy: temporary support@burgonomics.com contact missing`);
+  if (privacy && !privacy.error && privacy.status === 200 && !/(?:tech|support)@burgonomics\.com/i.test(privacy.body)) {
+    problems.push(`${site.baseUrl}/legal/privacy: temporary support@burgonomics.com or tech@burgonomics.com contact missing`);
   }
 }
 

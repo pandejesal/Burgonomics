@@ -10,6 +10,8 @@ export interface PetpoojaClientConfig {
   stockUrl: string;
   /** Update Order Status (cancel only) — proven against the sandbox 2026-11-20. */
   cancelUrl: string;
+  /** Rider Information webhook (rider_status_update, §06) — optional lane. */
+  riderStatusUrl: string;
 }
 
 /**
@@ -130,7 +132,7 @@ function isDevHosted(value: string): boolean {
   );
 }
 
-export type PetpoojaConfigOperation = "all" | "order" | "cancel" | "menu" | "stock";
+export type PetpoojaConfigOperation = "all" | "order" | "cancel" | "menu" | "stock" | "riderStatus";
 
 /**
  * Resolve the outbound Petpooja configuration. `operation` selects which vendor
@@ -174,6 +176,10 @@ export function getPetpoojaConfig(
   // the push is disabled: an empty stock URL is a valid configuration.
   const stockUrl = String(config.petpooja.stockUrl || "").trim();
   const cancelUrl = String(config.petpooja.cancelUrl || "").trim();
+  // Rider Information webhook is its own OPTIONAL lane: required only when
+  // operation === "riderStatus", never part of "all" so an unset rider URL
+  // cannot block KOT push or cancel. When set, it is still validated below.
+  const riderStatusUrl = String(config.petpooja.riderStatusUrl || "").trim();
   const requiredUrls: Array<[string, string]> =
     operation === "order"
       ? [["PETPOOJA_ORDER_URL", orderUrl]]
@@ -183,7 +189,9 @@ export function getPetpoojaConfig(
           ? [["PETPOOJA_MENU_URL", menuUrl]]
           : operation === "stock"
             ? [["PETPOOJA_STOCK_URL", stockUrl]]
-            : [
+            : operation === "riderStatus"
+              ? [["PETPOOJA_RIDER_STATUS_URL", riderStatusUrl]]
+              : [
                 ["PETPOOJA_MENU_URL", menuUrl],
                 ["PETPOOJA_ORDER_URL", orderUrl],
                 ["PETPOOJA_CANCEL_URL", cancelUrl],
@@ -230,6 +238,7 @@ export function getPetpoojaConfig(
         ["PETPOOJA_ORDER_URL", orderUrl],
         ["PETPOOJA_CANCEL_URL", cancelUrl],
         ["PETPOOJA_STOCK_URL", stockUrl],
+        ["PETPOOJA_RIDER_STATUS_URL", riderStatusUrl],
       ] as Array<[string, string]>
     ).filter(([, value]) => !!value);
     const invalidUrls = vendorUrls
@@ -262,5 +271,6 @@ export function getPetpoojaConfig(
     orderUrl,
     stockUrl,
     cancelUrl,
+    riderStatusUrl,
   };
 }

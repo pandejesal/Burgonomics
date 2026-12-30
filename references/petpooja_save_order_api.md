@@ -1743,10 +1743,45 @@ status, cancel_reason, ...}`) already resolves by `restID` + client reference,
 maps `-1/1/2/3/4/5/10` as documented and answers 200; nothing in the vendor's
 200 OK section contradicts that reply.
 
-Out of scope, recorded for the vendor thread: Rider Information
-(`rider_status_update`) returns an AWS SQS passthrough rather than the documented
-`{"code":"200","message":"Rider status saved successfully.","success":"success"}`.
-That is an outbound body produced by Petpooja's endpoint, not by us.
+Rider Information (`rider_status_update`) — resolved 2026-12-30 (see §26 below):
+Petpooja emailed the official `Petpooja_OnlineOrdering_API_v2.1.0.html` §06
+request schema on 2026-12-30 and confirmed the `enable_delivery: 0` precondition.
+Earlier, the endpoint had returned an AWS SQS passthrough instead of the
+documented `{"code":"200","message":"Rider status saved successfully.","success":"success"}`.
+That is an outbound body produced by Petpooja's endpoint, not by us; our reader
+treats an SQS-only envelope as NOT confirmed and only advances rank on the
+documented success body.
+
+### 26. Rider Information webhook + `enable_delivery: 0` (VERBATIM VENDOR RULING, 2026-12-30)
+
+Ajaysinh Solanki (Petpooja, 2026-12-30):
+
+> "1. Rider Information update: Please note that, to use the Rider Info Webhook,
+> you need to send the initial save_order payload with enable_delivery as 0. This
+> will disable the delivery status update buttons on POS for that order and allow
+> you to pass those updates via the Rider info webhook. I have attached the
+> documentation here, you can find the exact status to send and schema in it."
+
+- Production endpoints (Ajay 2026-12-14): `save_order` `https://pponlineordercb.petpooja.com/save_order`,
+  rider status `https://pponlineordercb.petpooja.com/rider_status_update`,
+  cancel `https://pponlineordercb.petpooja.com/update_order_status`.
+- Request (POST JSON, credentials in body: `app_key`, `app_secret`,
+  `access_token`): `order_id` = our client order id (the Firestore order doc id,
+  same value sent as `Order.details.orderID`), `outlet_id` = linked Petpooja
+  `restID`, `status` ∈ `rider-assigned` / `rider-arrived` / `pickedup` /
+  `delivered`, `rider_data: { rider_name, rider_phone_number }` (both required),
+  `external_order_id: ""` (vendor: "Pass this blank"). Documented 200:
+  `{"code":"200","message":"Rider status saved successfully.","success":"success"}`;
+  400: `{"code":"400","message":"Order Id not found./Invalid Rider status.","success":"failed"}`.
+- Our implementation: `functions/src/modules/petpooja/riderStatusUpdate.ts`
+  (env `PETPOOJA_RIDER_STATUS_URL`, optional lane, default empty in all
+  environments; `enable_delivery: 0` third-party-courier delivery orders whose
+  KOT was accepted by the POS only; monotonic rank `rider-assigned` 1 <
+  `rider-arrived` 2 < `pickedup` 3 < `delivered` 4 with 60 s in-flight lease and
+  per-status dedupe persisted on the order doc; failures never throw into the
+  courier webhook path; cancellations stay on `update_order_status`).
+  `orderPush.ts` already writes `enable_delivery: 0` for `isDelivery &&
+  !restaurantDelivery` (`dispatchType !== "manual_branch_terminal"`).
 
 **Open item (auth, now RESOLVED in §25.1):** `verifyPetpoojaAuth` admitted a
 credential-less callback on `/petpooja/webhook` only when the body carried a

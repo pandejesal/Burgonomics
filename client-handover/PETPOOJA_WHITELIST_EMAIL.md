@@ -31,5 +31,5 @@ staging/ISP addresses are historical and no longer used.
 
 Thank you,
 Burgonomics Engineering
-support@burgonomics.com
+tech@burgonomics.com
 ```

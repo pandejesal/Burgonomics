@@ -232,10 +232,12 @@ cannot drift.
 > **Hard gate:** the generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing
 > and 2 facts unverified (1 release-blocking)** — no page currently renders a
 > `[TO BE SUPPLIED: …]` mark. The privacy/grievance/nodal contact is the temporary
-> monitored `support@burgonomics.com` address (owner decision 2026-12-16);
-> dedicated `privacy@`/`nodal@` mailboxes do not exist and are not printed. Keep
-> support@ monitored and create the dedicated mailboxes later — an operational
-> note, not a blocker. The one open **release-blocking** fact is the per-outlet
+> monitored `tech@burgonomics.com` address (owner instruction 2026-12-28, Aditya Dave;
+> supersedes the 2026-12-16 `support@burgonomics.com` placeholder because that
+> mailbox does not exist yet); dedicated support@/`privacy@`/`nodal@` mailboxes do
+> not exist and are not printed. Keep tech@ monitored and create the dedicated
+> mailboxes later — an operational note, not a blocker. The one open
+> **release-blocking** fact is the per-outlet
 > FSSAI licence (masked constant, not printed). CIN is resolved (partnership firm,
 > no CIN applies) and a named Grievance Officer/phone is not required (owner
 > decision 2026-12-10). **Do not submit either app while the FSSAI fact remains
@@ -328,9 +330,10 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 
 1. **Owner closes the one release blocker** in `LEGAL-FACTS-NEEDED.md`: supply the
    real per-outlet FSSAI licence number(s). The privacy/grievance/nodal contact is
-   already the temporary monitored `support@burgonomics.com` address (owner
-   decision 2026-12-16); keep it monitored, note it as an operational item, and
-   create dedicated privacy/nodal mailboxes later. CIN (partnership firm, no CIN
+   already the temporary monitored `tech@burgonomics.com` address (owner
+   instruction 2026-12-28, Aditya Dave; supersedes the 2026-12-16 placeholder);
+   keep it monitored, note it as an operational item, and create dedicated
+   privacy/nodal mailboxes later. CIN (partnership firm, no CIN
    applies), GSTIN/registered address and the named-officer/phone question are
    already resolved. Re-run `npm run legal:facts -- --check`, `npm run legal:html`,
    and `npm test -- tests/legal-pages.test.ts` in the Customer app; the generated
@@ -370,7 +373,7 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 
 ## 9. Open items only a human can close
 
-- [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `support@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
+- [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `tech@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
 - [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (base reachable, HTTP 200 observed 2026-12-20; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
 - [ ] Legal CONTENT on that base: as of 2026-12-20 the live pages still serve the pre-2026-12-19 stale build and `/legal/delete-account` returns the SPA shell. Redeploy pending owner-supplied `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials; do not treat the legal URLs as verified until then.
 - [ ] Play account-deletion web URL — `/legal/delete-account` page shipped in source; after the legal-content redeploy, confirm `https://burgonomics.web.app/legal/delete-account` serves the static deletion page (not the SPA shell) and enter it on both Play forms.
