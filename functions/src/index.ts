@@ -350,6 +350,7 @@ import {
   settlementPayoutSchema,
   settlementResolveReferenceConflictSchema,
   petpoojaStatusSchema,
+  petpoojaUnmatchedQuerySchema,
   settlementResolveCaptureSchema,
   settlementResolveNotCapturedSchema,
   settlementReconcileCaptureMonthSchema,
@@ -1158,27 +1159,22 @@ app.use(productionKeyGuard);
 // attaches it. `tests/appcheck.enrollment.test.ts` pins both the enrolled
 // list and the client headers so a route is never ahead of its client.
 //
-// DELIBERATELY NOT ENROLLED: `/orders/customerCancel` (F24). Its client
-// (`ordersService.cancelOrder`) posts through `httpClient`, and `authSetup`
-// now attaches App Check on httpClient calls too, but this path stays OUT
-// under the existing pins in `tests/orders.customer-cancel-route.test.ts`
-// and `tests/orders.appcheck-enrolment.test.ts` (both pin 401-without-token
-// under APP_CHECK_ENFORCEMENT=true and require this exclusion comment).
-// Enrol it only together with updating those two pins.
+// ENROLLED: `/orders/customerCancel` (F24). Its client
+// (`ordersService.cancelOrder`) posts through `httpClient` to the Functions
+// base origin, and `authSetup`'s request interceptor attaches
+// `X-Firebase-AppCheck` there.
 //
 // `/orders/rate` (customer order ratings) is ENROLLED: its only client
 // (`ordersService.submitRating`) posts via `httpClient` to the Functions
 // base origin, and `authSetup`'s request interceptor attaches
 // X-Firebase-AppCheck there.
 //
-// The server-only `/refunds/list` read is called by the Partner console
-// through `partnerFunctionsApi`, which attaches the header on every request,
-// but the route is still not enrolled here: enrolment is a separate deliberate
-// change and `tests/appcheck.enrollment.test.ts` currently pins it OUT. Enrol
-// it in the same commit that updates that pin.
+// ENROLLED: `/refunds/list`. The Partner console calls this server-only read
+// through `partnerFunctionsApi`, which attaches `X-Firebase-AppCheck` on every
+// request.
 // `/refunds/recordCashReturn` (delivered-COD cash hand-back) stays OUT for the
-// identical reason: no shipped client calls it yet. Enrol it in the same
-// commit that adds that client through `partnerFunctionsApi`.
+// reason that no shipped client calls it yet. Enrol it in the same commit
+// that adds that client through `partnerFunctionsApi`.
 app.use(
   [
     "/payments/createPaymentOrder",
@@ -1186,6 +1182,7 @@ app.use(
     "/payments/recheckPayment",
     "/checkout/fees",
     "/payments/refund",
+    "/refunds/list",
     "/refunds/dispose",
     // Counter-UPI till return is a money route (partnerFunctionsApi attaches
     // the header on every call), so it must not be left behind when enforcement
@@ -1218,6 +1215,8 @@ app.use(
     // Staff open/close (owner rule C): the client sends X-Firebase-AppCheck via
     // partnerFunctionsApi, and this route writes the customer storefront gate.
     "/stores/setOperatingStatus",
+    // Customer cancellation posts via httpClient (authSetup attaches the header).
+    "/orders/customerCancel",
     // Read-only owner endpoint; its client (`retrieveDeliveryCode`) already
     // sends X-Firebase-AppCheck via buildCheckoutFeesHeaders().
     "/orders/deliveryOtp",
@@ -2522,14 +2521,6 @@ function isOpenUnmatchedPark(data: Record<string, any>): boolean {
   return isOpenUnmatchedParkRow(data);
 }
 
-/** `open` (default) or `all`; a malformed/duplicate value is null -> 400. */
-function parseUnmatchedStatusFilter(raw: unknown): "open" | "all" | null {
-  if (raw === undefined) return "open";
-  if (Array.isArray(raw)) return null;
-  if (raw === "open" || raw === "all") return raw;
-  return null;
-}
-
 /** Typed review refusals keep their status; anything else is an opaque 500. */
 function unmatchedReviewHttpStatus(err: unknown): number {
   return err instanceof PetpoojaUnmatchedReviewError ? err.statusCode : 500;
@@ -2540,11 +2531,12 @@ app.get(
   requireAuth,
   requireRole([...PETPOOJA_UNMATCHED_REVIEW_ROLES]),
   async (req: AuthenticatedRequest, res) => {
-    const filter = parseUnmatchedStatusFilter((req.query as any)?.status);
-    if (filter === null) {
+    const parsedQuery = petpoojaUnmatchedQuerySchema.safeParse(req.query ?? {});
+    if (!parsedQuery.success) {
       res.status(400).json({ error: "Invalid status filter — use open or all" });
       return;
     }
+    const filter = parsedQuery.data.status;
     try {
       // Bounded reads (limit 200 each): this surface must never pull an
       // unbounded queue into memory. W7-R6-F1: the read orders by `receivedAtMs`

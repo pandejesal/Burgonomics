@@ -162,4 +162,16 @@ describe("Readiness-8: customer broadcast", () => {
     expect(BroadcastSchema.safeParse({ ...base, cursor: "a/b" }).success).toBe(false);
     expect(BroadcastSchema.safeParse({ ...base, cursor: "__reserved__" }).success).toBe(false);
   });
+
+  it("accepts optional trimmed idempotencyKey up to 120 chars and rejects blank/oversize", () => {
+    const base = { title: "Wave", body: "Idempotent" };
+    expect(BroadcastSchema.safeParse(base).success).toBe(true);
+    const parsed = BroadcastSchema.safeParse({ ...base, idempotencyKey: "  promo/2026-12  " });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.idempotencyKey).toBe("promo/2026-12");
+    expect(BroadcastSchema.safeParse({ ...base, idempotencyKey: "k".repeat(120) }).success).toBe(true);
+    expect(BroadcastSchema.safeParse({ ...base, idempotencyKey: "k".repeat(121) }).success).toBe(false);
+    expect(BroadcastSchema.safeParse({ ...base, idempotencyKey: "   " }).success).toBe(false);
+    expect(BroadcastSchema.safeParse({ ...base, idempotencyKey: "" }).success).toBe(false);
+  });
 });

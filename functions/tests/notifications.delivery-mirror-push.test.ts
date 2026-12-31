@@ -20,7 +20,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const { savedDocs, state, mockDb } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
-  const state = { multicast: [] as any[], push: [] as any[] };
+  const state = { multicast: [] as any[], push: [] as any[], unreadCount: 0 };
   const makeRef = (path: string, id: string) => ({
     id,
     get: vi.fn(async () => ({
@@ -89,7 +89,7 @@ vi.mock("../src/modules/notifications/fcmClient", () => ({
     return { successCount: 1, inboxPersisted: true };
   }),
   writeCustomerInboxDoc: vi.fn(async () => true),
-  getUnreadCount: vi.fn(async () => 0),
+  getUnreadCount: vi.fn(async () => state.unreadCount),
   pushToCustomer: vi.fn(async (...args: any[]) => {
     state.push.push(args);
   }),
@@ -118,6 +118,7 @@ beforeEach(() => {
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   state.multicast.length = 0;
   state.push.length = 0;
+  state.unreadCount = 0;
 });
 
 describe("A8-8 rider_assigned / at_pickup customer push", () => {
@@ -307,5 +308,42 @@ describe("A8-8 rider_assigned / at_pickup customer push", () => {
     await handleOrderDeliveryMirrorChange("ord_dm_1", before, after);
     expect(state.multicast).toHaveLength(1);
     expect(state.multicast[0].payload.data.status).toBe("READY_FOR_PICKUP");
+  });
+
+  it("includes unread badge + webpush parity on delivery-mirror and status-change pushes", async () => {
+    state.unreadCount = 4;
+
+    await handleOrderDeliveryMirrorChange(
+      "ord_dm_badge",
+      baseOrder({ id: "ord_dm_badge" }),
+      baseOrder({
+        id: "ord_dm_badge",
+        delivery: { provider: "porter", providerOrderId: "POR-1", status: "rider_assigned" },
+      })
+    );
+    expect(state.multicast).toHaveLength(1);
+    expect(state.multicast[0].payload.apns?.payload?.aps?.badge).toBe(5);
+    expect(state.multicast[0].payload.webpush?.headers?.Urgency).toBe("high");
+    expect(state.multicast[0].payload.webpush?.notification?.title).toBe("Rider assigned");
+    expect(state.multicast[0].payload.webpush?.notification?.body).toMatch(/delivery partner/i);
+    expect(state.multicast[0].payload.webpush?.notification?.badge).toBe("/brand/badge-icon.png");
+
+    // Cap at 99 matching pushToCustomer / dispatchFCMWithReport.
+    state.unreadCount = 120;
+    await handleOrderStatusChanged(
+      "ord_dm_badge",
+      baseOrder({ id: "ord_dm_badge" }),
+      baseOrder({
+        id: "ord_dm_badge",
+        status: { code: "READY_FOR_PICKUP", label: "Ready", kind: "in_progress", terminal: false },
+      })
+    );
+    expect(state.multicast).toHaveLength(2);
+    expect(state.multicast[1].payload.apns?.payload?.aps?.badge).toBe(99);
+    expect(state.multicast[1].payload.webpush?.headers?.Urgency).toBe("high");
+    expect(state.multicast[1].payload.webpush?.notification?.title).toBe(
+      state.multicast[1].payload.notification.title
+    );
+    expect(state.multicast[1].payload.webpush?.notification?.badge).toBe("/brand/badge-icon.png");
   });
 });

@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -45,6 +46,9 @@ export const ERASURE_RESWEEP_MAX_ATTEMPTS = 8;
  */
 export const ERASURE_IDENTIFIER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Max hashed divergent-uid refs included in the summary warning log. */
+export const ERASURE_DIVERGENT_UID_LOG_LIMIT = 10;
+
 export interface ErasureResweepStats {
   scanned: number;
   completed: number;
@@ -53,6 +57,7 @@ export interface ErasureResweepStats {
   identifiersPurged: number;
   skipped: number;
   failed: number;
+  divergentUidParked: number;
 }
 
 export interface ErasureResweepOptions {
@@ -100,6 +105,21 @@ function identifiersExpiredSnapshotId(uid: string): string {
 
 function ledgerDivergedSnapshotId(uid: string): string {
   return `account_erasure_ledger_diverged_${uid}`;
+}
+
+/**
+ * One-way log correlation ref for a divergent-uid ledger row.
+ * `ledgerDivergedSnapshotId(uid)` embeds the raw uid for existing snapshot-doc
+ * compatibility, so summary logs must use this SHA-256 ref instead to avoid
+ * leaking raw customer uid values.
+ */
+function ledgerDivergedLogRef(uid: string): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(uid)
+    .digest("hex")
+    .slice(0, 16);
+  return `account_erasure_ledger_diverged_sha256_${digest}`;
 }
 
 async function emitStableSnapshot(args: {
@@ -176,7 +196,9 @@ export async function resweepIncompleteErasuresWorker(
     identifiersPurged: 0,
     skipped: 0,
     failed: 0,
+    divergentUidParked: 0,
   };
+  const divergentUidLogRefs: string[] = [];
   const now = options.now ?? (() => Date.now());
   const limit = Math.max(
     1,
@@ -252,6 +274,10 @@ export async function resweepIncompleteErasuresWorker(
               { merge: true }
             );
           }
+        }
+        stats.divergentUidParked += 1;
+        if (divergentUidLogRefs.length < ERASURE_DIVERGENT_UID_LOG_LIMIT) {
+          divergentUidLogRefs.push(ledgerDivergedLogRef(uid));
         }
         stats.skipped += 1;
         // Rotate the row behind newer work ONCE its alert has been recorded
@@ -443,6 +469,21 @@ export async function resweepIncompleteErasuresWorker(
       stats.failed += 1;
       console.warn(`[Erasure Sweep] failed processing ledger doc ${uid}:`, err?.message || err);
     }
+  }
+
+  if (stats.divergentUidParked > 0) {
+    const truncated = Math.max(0, stats.divergentUidParked - divergentUidLogRefs.length);
+    console.warn(
+      `[Erasure Sweep] parked ${stats.divergentUidParked} divergent-uid ledger row(s) requiring manual reconciliation` +
+        (truncated > 0
+          ? ` (showing ${divergentUidLogRefs.length}, ${truncated} omitted)`
+          : ""),
+      {
+        divergentUidParked: stats.divergentUidParked,
+        snapshotRefs: divergentUidLogRefs,
+        truncated,
+      }
+    );
   }
 
   return stats;

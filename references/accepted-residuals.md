@@ -61,16 +61,15 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Product / backend — decide the fan-out design, then
   implement.
 
-## 5. Evidence erasure — divergent-uid ledger rows park forever with no metric
+## 5. Evidence erasure — divergent-uid ledger rows park forever (METRIC ADDED 2026-12-31)
 
-- **Severity:** Operational (by design)
-- **Impact:** A ledger row whose `uid` field diverges from its doc id now
-  parks forever (skipped each tick with a warning) by design; it has no
-  dedicated metric and needs operator correction.
-- **Why deferred:** Parking is the safe behavior (never delete ambiguous
-  evidence); wiring a metric/alert is follow-up work.
-- **Next step / owner:** Ops — correct the divergent row manually; add a
-  dedicated parked-row metric/alert.
+- **Status:** METRIC IMPLEMENTED 2026-12-31 (code; deploys with full backend).
+- **What shipped:** `erasureSweep.ts` now reports `divergentUidParked` in
+  `ErasureResweepStats` (counts every diverged row seen that run, newly flagged
+  or already parked) and emits a PII-free summary `console.warn` carrying
+  SHA-256-hashed snapshot refs (capped at 10) whenever any diverged row is
+  parked. Parking and rotation behaviour are unchanged.
+- **Remaining:** Ops — correct any diverged row manually once flagged.
 
 ## 6. Branch create gating on the `active` flag (RESOLVED 2026-12-19)
 
@@ -86,7 +85,7 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 7. Customer app has no self-serve refund request
 
-- **Status:** COPY ALIGNED (re-verified 2026-12-26). `burgonomics-foundation-core/src/features/legal/content/legalContent.ts` (`REFUND_POLICY`) already describes the exact server behavior: 60-second self-serve cancel window, unpaid-order cancel on Order Details, and human-reviewed refunds via support tickets (5–7 business days via Razorpay after store review; counter cash refunded at counter) — no unbuilt self-serve refund request is promised.
+- **Status:** COPY ALIGNED (re-verified 2026-12-26). `burgonomics-foundation-core/src/features/legal/content/legalContent.ts` (`REFUND_POLICY`) already describes the exact server behavior: owner 2026-11-18 stage-based self-serve cancel (before preparation ends and before a rider is assigned), unpaid-order cancel on Order Details, and human-reviewed refunds via support tickets (5–7 business days via Razorpay after store review; counter cash refunded at counter) — no unbuilt self-serve refund request is promised.
 - **Severity:** Product decision (optional future UX)
 - **Impact:** The customer app has no self-serve refund request button; refunds are handled via cancellation/support tickets, and the refund policy copy matches that flow.
 - **Why deferred:** Refund path exists via support tickets; adding a customer-initiated refund-request button is a product decision, not a launch blocker.

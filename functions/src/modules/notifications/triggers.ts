@@ -5,9 +5,10 @@ import {
   buildKotAlertMessage,
   buildCustomerOrderUpdateMessage,
   buildRefundReviewAlertMessage,
+  buildParityExtras,
   truncatePushText,
 } from "./templates";
-import { sendFcmMessage, sendMulticastFcm } from "./fcmClient";
+import { getUnreadCount, sendFcmMessage, sendMulticastFcm } from "./fcmClient";
 import { TRUSTED_SERVER_ACTOR } from "./sendGate";
 import { captureErrorSnapshot } from "../../core/errors";
 import {
@@ -111,6 +112,23 @@ function kitchenAdmitted(order: any): boolean {
 
 function orderLabelOf(order: any, orderId: string): string {
   return order.shortCode || order.orderNumber || orderId.substring(0, 6).toUpperCase();
+}
+
+/**
+ * Unread badge for customer multicast order-update pushes, matching
+ * `pushToCustomer` / `dispatchFCMWithReport`: current unread inbox count + 1
+ * for the inbox row `sendMulticastFcm` persists before transport, capped at 99.
+ */
+async function nextCustomerBadge(customerId: string): Promise<number> {
+  try {
+    const unread = await getUnreadCount(customerId);
+    if (typeof unread === "number" && Number.isFinite(unread)) {
+      return Math.min(Math.max(unread, 0) + 1, 99);
+    }
+  } catch {
+    // Non-blocking: fall back to 1 (this notification's own unread row).
+  }
+  return 1;
 }
 
 /**
@@ -317,6 +335,7 @@ async function deliverCustomerConfirmation(
     }
     const userDoc = await db.collection("users").doc(customerId).get();
     const fcmTokens: string[] = userDoc.data()?.fcmTokens || [];
+    const badge = await nextCustomerBadge(customerId);
     const confirmMessage = buildCustomerOrderUpdateMessage(
       fcmTokens[0] || "",
       {
@@ -342,7 +361,8 @@ async function deliverCustomerConfirmation(
         partiallyRefundedPaise:
           Number(order.refundedTotalPaise) > 0 ? Number(order.refundedTotalPaise) : undefined,
       },
-      statusCode || "PLACED"
+      statusCode || "PLACED",
+      badge
     );
     // Zero tokens is not a reason to lose the message: the shared sender
     // persists the inbox row first, then no transport call happens.
@@ -361,6 +381,7 @@ async function deliverCustomerConfirmation(
         data: confirmMessage.data,
         android: confirmMessage.android,
         apns: confirmMessage.apns,
+        ...(confirmMessage.webpush ? { webpush: confirmMessage.webpush } : {}),
       },
       customerId,
       { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: false }
@@ -876,6 +897,7 @@ export async function handleOrderStatusChanged(
         if (!claimed) return;
 
         const sampleToken = fcmTokens[0] || "";
+        const badge = await nextCustomerBadge(customerId);
         const updateMessage = buildCustomerOrderUpdateMessage(
           sampleToken,
           {
@@ -903,7 +925,8 @@ export async function handleOrderStatusChanged(
             // as "nothing refunded yet".
             partiallyRefundedPaise: refundReview.refundedPaise || undefined,
           },
-          afterStatusCode
+          afterStatusCode,
+          badge
         );
 
         // Inbox persistence happens before FCM inside the shared sender, so a
@@ -915,6 +938,7 @@ export async function handleOrderStatusChanged(
             data: updateMessage.data,
             android: updateMessage.android,
             apns: updateMessage.apns,
+            ...(updateMessage.webpush ? { webpush: updateMessage.webpush } : {}),
           },
           customerId,
           { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
@@ -1492,13 +1516,23 @@ export async function handleOrderDeliveryMirrorChange(
       // The in-transaction terminal check already guarded the claim.
     }
     const customer = { id: orderId, orderNumber, fulfillmentType: after?.fulfillment || "delivery" };
-    const message = buildCustomerOrderUpdateMessage(fcmTokens[0] || "", customer, "OUT_FOR_DELIVERY");
+    const badge = await nextCustomerBadge(customerId);
+    const message = buildCustomerOrderUpdateMessage(
+      fcmTokens[0] || "",
+      customer,
+      "OUT_FOR_DELIVERY",
+      badge
+    );
+    const safeBody = truncatePushText(body);
+    // Build APNs/webpush parity from the mirror copy itself so webpush shows
+    // "Rider assigned" / "Rider at the store" rather than "Out for Delivery!".
+    const parity = buildParityExtras(title, safeBody, { badge });
     // The shared sender persists the inbox row BEFORE FCM, so a customer with no
     // registered token still sees the update in-app.
     const result = await sendMulticastFcm(
       fcmTokens,
       {
-        notification: { title, body: truncatePushText(body) },
+        notification: { title, body: safeBody },
         data: {
           orderId: String(orderId),
           orderNumber: String(orderNumber),
@@ -1506,7 +1540,8 @@ export async function handleOrderDeliveryMirrorChange(
           type: kind,
         },
         android: message.android,
-        apns: message.apns,
+        apns: parity.apns,
+        ...(parity.webpush ? { webpush: parity.webpush } : {}),
       },
       customerId,
       { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: false }

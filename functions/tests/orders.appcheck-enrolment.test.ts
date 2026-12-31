@@ -9,8 +9,13 @@ import type { AddressInfo } from "node:net";
  * cannot send `X-Firebase-AppCheck` turns every request into 403 before auth,
  * so the enrolment decision has to be observable, not just asserted in prose:
  *
- *  - `/orders/customerCancel` is NOT enrolled → under enforcement a request
- *    with no App Check token still reaches `requireAuth` (401), never 403.
+ *  - `/orders/customerCancel` IS enrolled (its client posts through
+ *    `httpClient` where `authSetup` attaches `X-Firebase-AppCheck`) → under
+ *    enforcement a missing/invalid token is refused 403 by App Check first,
+ *    and a verified token falls through to `requireAuth` (401).
+ *  - `/refunds/list` IS enrolled (Partner calls it via `partnerFunctionsApi`,
+ *    which attaches `X-Firebase-AppCheck` on every request) → same 403/401
+ *    contract.
  *  - `/orders/deliveryOtp` IS enrolled → the same request is refused 403 by
  *    App Check first, and a verified token falls through to `requireAuth` (401).
  *
@@ -133,18 +138,41 @@ describe("App Check enrolment under enforcement=true", () => {
     expect(await res.json()).toEqual({ error: "Forbidden: missing App Check token" });
   });
 
-  it("/orders/customerCancel is NOT attestation-gated: it reaches requireAuth (401)", async () => {
+  it("/orders/customerCancel IS attestation-gated: 403 without a token", async () => {
     const res = await post("/orders/customerCancel", {}, { orderId: "ord_appcheck_1" });
-    expect(res.status).toBe(401);
-    const body = (await res.json()) as Record<string, unknown>;
-    // A 403 here would mean the route was enrolled without a client that can
-    // present a token — the exact regression this pin prevents.
-    expect(String(body.error ?? "")).not.toContain("App Check");
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Forbidden: missing App Check token" });
   });
 
-  it("/orders/customerCancel ignores a forged token and still answers 401 (no gate)", async () => {
+  it("/orders/customerCancel rejects a forged token with 403", async () => {
     verifyToken.mockRejectedValue(new Error("forged"));
     const res = await post("/orders/customerCancel", { "x-firebase-appcheck": "forged" }, { orderId: "ord_appcheck_2" });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Forbidden: invalid App Check token" });
+  });
+
+  it("/orders/customerCancel with a verified token falls through to requireAuth (401)", async () => {
+    verifyToken.mockResolvedValue({ appId: "mock" });
+    const res = await post("/orders/customerCancel", { "x-firebase-appcheck": "verified" }, { orderId: "ord_appcheck_2b" });
+    expect(res.status).toBe(401);
+  });
+
+  it("/refunds/list IS attestation-gated: 403 without a token", async () => {
+    const res = await post("/refunds/list", {}, {});
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Forbidden: missing App Check token" });
+  });
+
+  it("/refunds/list rejects a forged token with 403", async () => {
+    verifyToken.mockRejectedValue(new Error("forged"));
+    const res = await post("/refunds/list", { "x-firebase-appcheck": "forged" }, {});
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Forbidden: invalid App Check token" });
+  });
+
+  it("/refunds/list with a verified token falls through to requireAuth (401)", async () => {
+    verifyToken.mockResolvedValue({ appId: "mock" });
+    const res = await post("/refunds/list", { "x-firebase-appcheck": "verified" }, {});
     expect(res.status).toBe(401);
   });
 

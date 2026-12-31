@@ -20,20 +20,20 @@ describe("F24 route wiring", () => {
     expect(block).toContain("validateBody(customerCancelSchema)");
   });
 
-  it("is NOT enrolled in the App Check route allowlist until its client sends a token", () => {
+  it("enrols /orders/customerCancel in the App Check route allowlist now that httpClient attaches the token", () => {
     const listStart = src.indexOf("app.use(\n  [");
     expect(listStart).toBeGreaterThan(-1);
     const listEnd = src.indexOf("],\n  requireAppCheck", listStart);
     expect(listEnd).toBeGreaterThan(listStart);
     const allowlist = src.slice(listStart, listEnd);
-    // `ordersService.cancelOrder` posts through `httpClient` with the bearer
-    // token only (no X-Firebase-AppCheck), so enrolling this path would 403
-    // every cancellation once APP_CHECK_ENFORCEMENT flips to true.
-    expect(allowlist).not.toContain('"/orders/customerCancel"');
-    // The rationale comment must say so, so a future enrolment cannot be
-    // written without also fixing the client.
+    // `ordersService.cancelOrder` posts through `httpClient`, and `authSetup`
+    // attaches `X-Firebase-AppCheck` on allowed origins (including Functions).
+    expect(allowlist).toContain('"/orders/customerCancel"');
+    // Grouped with the other customer /orders entries, not appended after /auth.
+    expect(allowlist.indexOf('"/orders/customerCancel"')).toBeLessThan(allowlist.indexOf('"/auth/setClaims"'));
+    // The comment documents the enrolment and client header source.
     const header = src.slice(src.lastIndexOf("// App Check attestation"), listStart);
-    expect(header).toContain("DELIBERATELY NOT ENROLLED: `/orders/customerCancel`");
+    expect(header).toContain("ENROLLED: `/orders/customerCancel`");
   });
 
   it("enrols /orders/deliveryOtp, whose client already sends the App Check header", () => {

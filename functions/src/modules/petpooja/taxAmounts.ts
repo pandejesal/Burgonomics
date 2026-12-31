@@ -9,9 +9,20 @@ export { BlockedConfigurationError };
  * orderPush parks them `blocked_configuration` without burning a retry.
  */
 export function allocatePetpoojaTax(amount: number, weights: number[]): number[] {
-  const total = Math.round(amount * 100);
-  if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(total) ||
+  if (!Number.isFinite(amount) || amount < 0 ||
       weights.some((weight) => !Number.isFinite(weight) || weight < 0)) {
+    throw new BlockedConfigurationError("Invalid Petpooja tax allocation input");
+  }
+  let total: number;
+  try {
+    total = taxAmountToPaise(amount);
+  } catch (error) {
+    if (error instanceof InvalidPetpoojaTaxAmountError) {
+      throw new BlockedConfigurationError("Invalid Petpooja tax allocation input");
+    }
+    throw error;
+  }
+  if (!Number.isSafeInteger(total)) {
     throw new BlockedConfigurationError("Invalid Petpooja tax allocation input");
   }
   if (total === 0) return weights.map(() => 0);

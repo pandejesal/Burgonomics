@@ -13,8 +13,9 @@ import { resolve } from "node:path";
  * only `Authorization`, exactly that failure.
  *
  * What is pinned here:
- *  1. `/orders/customerCancel` stays de-enrolled under its explicit route pins
- *     (orders.customer-cancel-route.test.ts and orders.appcheck-enrolment.test.ts);
+ *  1. `/orders/customerCancel` and `/refunds/list` ARE enrolled now that their
+ *     shipped clients attach `X-Firebase-AppCheck` (`authSetup` on `httpClient`
+ *     for customerCancel; `partnerFunctionsApi` for refunds/list);
  *  2. the customer notification routes and `/orders/rate` ARE enrolled now
  *     that their clients attach `X-Firebase-AppCheck`, alongside the Partner
  *     notification routes (partnerFunctionsApi always attaches the header);
@@ -58,19 +59,21 @@ function enrolledPaths(): string[] {
   return [...block.matchAll(/"(\/[^"]+)"/g)].map((m) => m[1]);
 }
 
-/** Deliberately excluded routes, with the reason the file must state. */
-const DE_ENROLLED = ["/orders/customerCancel"];
+/** Deliberately excluded routes (no shipped client calls them yet). */
+const DE_ENROLLED = ["/refunds/recordCashReturn"];
 
-/** Routes newly enrolled in this change because their client now sends the header. */
+/** Routes newly enrolled because their shipped clients send the header. */
 const NEWLY_ENROLLED = [
   "/notifications/registerToken",
   "/notifications/unregisterToken",
   "/notifications/preferences",
   "/orders/rate",
+  "/orders/customerCancel",
+  "/refunds/list",
 ];
 
 describe("App Check enrollment matches what the clients actually send", () => {
-  it("keeps customerCancel OUT while enrolling the routes whose clients now send the header", () => {
+  it("enrolls routes whose clients send the header while keeping uncalled routes OUT", () => {
     const list = enrolledPaths();
     for (const path of DE_ENROLLED) {
       expect(list).not.toContain(path);
@@ -87,12 +90,14 @@ describe("App Check enrollment matches what the clients actually send", () => {
     expect(list).toContain("/notifications/dispatch");
   });
 
-  it("documents each deliberate exclusion next to the list", () => {
+  it("documents enrollment and remaining exclusions next to the list", () => {
     const start = indexSrc.indexOf("// App Check attestation on app-originated routes only");
     const end = indexSrc.indexOf("app.use(", start);
     const comment = indexSrc.slice(start, end);
     expect(comment).toMatch(/SEC-11/);
     expect(comment).toContain("/orders/customerCancel");
+    expect(comment).toContain("/refunds/list");
+    expect(comment).toContain("/refunds/recordCashReturn");
     expect(comment).toMatch(/registerToken/);
     expect(comment).toMatch(/preferences/);
   });
@@ -109,7 +114,7 @@ describe("App Check enrollment matches what the clients actually send", () => {
     expect(src).toContain("/notifications/preferences");
   });
 
-  it("authSetup attaches App Check on allowed httpClient calls (covering /orders/rate)", async () => {
+  it("authSetup attaches App Check on allowed httpClient calls (covering /orders/rate and /orders/customerCancel)", async () => {
     const src = readFileSync(
       resolve(customerRoot, "src/core/network/authSetup.ts"),
       "utf8"
@@ -121,6 +126,7 @@ describe("App Check enrollment matches what the clients actually send", () => {
       "utf8"
     );
     expect(ordersSrc).toContain("httpClient.post<unknown>(`${base}/orders/rate`");
+    expect(ordersSrc).toContain("`${defaultFunctionsBase()}/orders/customerCancel`");
   });
 
   it("the Partner api helper does attach the header, so its routes stay safe", () => {
@@ -141,9 +147,10 @@ describe("App Check enrollment matches what the clients actually send", () => {
     expect(src).toContain("X-Firebase-AppCheck");
   });
 
-  it("enrolls the counter-return and settlement capture-resolution money routes", () => {
+  it("enrolls the counter-return, refunds list and settlement capture-resolution money routes", () => {
     const list = enrolledPaths();
     for (const path of [
+      "/refunds/list",
       "/refunds/markCounterReturn",
       "/settlements/captureIssues",
       "/settlements/resolveCapture",
@@ -153,10 +160,6 @@ describe("App Check enrollment matches what the clients actually send", () => {
     ]) {
       expect(list).toContain(path);
     }
-    // The Partner console calls this read through partnerFunctionsApi (which
-    // attaches the header), but the route stays OUT until it is deliberately
-    // enrolled; this pin makes that enrollment an explicit change.
-    expect(list).not.toContain("/refunds/list");
   });
 
   it("the Partner api helper calls every newly enrolled path", () => {
@@ -165,6 +168,7 @@ describe("App Check enrollment matches what the clients actually send", () => {
       "utf8"
     );
     for (const path of [
+      "/refunds/list",
       "/refunds/markCounterReturn",
       "/settlements/captureIssues",
       "/settlements/resolveCapture",

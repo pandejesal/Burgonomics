@@ -1243,3 +1243,12 @@ export const payoutStatusQuerySchema = z.object({
     .optional(),
   payoutId: firestoreDocIdSchema.optional(),
 });
+
+/**
+ * GET /petpooja/unmatched query (`status`: `open` (default) or `all`).
+ * Unknown query keys are stripped; duplicate params (arrays), empty/mixed-case
+ * strings, objects, and non-matching values fail validation and answer 400.
+ */
+export const petpoojaUnmatchedQuerySchema = z.object({
+  status: z.enum(["open", "all"]).default("open"),
+});
