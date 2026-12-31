@@ -65,6 +65,8 @@ import {
   pushPetpoojaRiderStatusForOrder,
   readPetpoojaRiderStatusAck,
   resetPetpoojaRiderInFlightForTests,
+  resetPetpoojaRiderQueueForTests,
+  flushPetpoojaRiderStatusPush,
   schedulePetpoojaRiderStatusPush,
 } from "./riderStatusUpdate";
 
@@ -95,6 +97,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   resetPetpoojaRiderInFlightForTests();
+  resetPetpoojaRiderQueueForTests();
   for (const k of Object.keys(h.docs)) delete h.docs[k];
   for (const k of Object.keys(h.restIds)) delete h.restIds[k];
   h.restIds["hl-road"] = "135148";
@@ -169,7 +172,9 @@ describe("pure builders & mapping (V2.1.0 §06)", () => {
   it("maps persisted delivery statuses to the 4 vendor statuses and never maps cancellations", () => {
     const base = { riderName: "Amit", riderPhone: "+919876543210" };
     expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "dispatched", delivery: { status: "rider_assigned" } })?.status).toBe("rider-assigned");
-    expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "dispatched", riderArrivedAtStore: true })?.status).toBe("rider-arrived");
+    expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "dispatched", delivery: { status: "at_pickup" } })?.status).toBe("rider-arrived");
+    // Stale riderArrivedAtStore flag from a previous booking is NOT used when deliveryStatus/delivery say dispatched/rider_assigned.
+    expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "dispatched", delivery: { status: "rider_assigned" }, riderArrivedAtStore: true })?.status).toBe("rider-assigned");
     expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "driver_arrived" })?.status).toBe("rider-arrived");
     expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "in_transit", status: { code: "OUT_FOR_DELIVERY" } })?.status).toBe("pickedup");
     expect(mapOrderToPetpoojaRiderStatus({ ...base, deliveryStatus: "delivered", status: { code: "DELIVERED" } })?.status).toBe("delivered");
@@ -336,5 +341,115 @@ describe("pushPetpoojaRiderStatusForOrder", () => {
     expect(() => schedulePetpoojaRiderStatusPush(undefined)).not.toThrow();
     expect(() => schedulePetpoojaRiderStatusPush("")).not.toThrow();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rebook on a new dispatchGeneration starts a fresh rank ladder (Rider 2 rider-assigned is not blocked by Rider 1 rank)", async () => {
+    h.docs["orders/rbk"] = courierOrder({
+      dispatchGeneration: 1,
+      deliveryStatus: "in_transit",
+      riderName: "Rider1",
+      riderPhone: "9811111111",
+      delivery: { status: "in_transit" },
+    });
+    const r1 = await pushPetpoojaRiderStatusForOrder("rbk");
+    expect(r1.ok).toBe(true);
+    expect(h.docs["orders/rbk"].petpoojaRiderLastSentRank).toBe(3);
+
+    // Rebook to generation 2 with Rider 2 (and stale riderArrivedAtStore true left over from before)
+    h.docs["orders/rbk"] = {
+      ...h.docs["orders/rbk"],
+      dispatchGeneration: 2,
+      dispatchOrderId: "pp_book_2",
+      deliveryStatus: "dispatched",
+      riderName: "Rider2",
+      riderPhone: "9822222222",
+      riderArrivedAtStore: true,
+      delivery: { status: "rider_assigned", riderName: "Rider2", riderPhone: "9822222222" },
+    };
+    const r2 = await flushPetpoojaRiderStatusPush("rbk");
+    expect(r2.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const body2 = JSON.parse((fetchMock.mock.calls[1][1] as any).body);
+    expect(body2).toMatchObject({
+      status: "rider-assigned",
+      rider_data: { rider_name: "Rider2", rider_phone_number: "9822222222" },
+    });
+    expect(h.docs["orders/rbk"].petpoojaRiderLastSentRank).toBe(1);
+    expect(h.docs["orders/rbk"].petpoojaRiderGen).toBe("2");
+  });
+
+  it("never drops a delivered nudge arriving while pickedup POST is in flight (coalescing flush)", async () => {
+    h.docs["orders/term"] = courierOrder({
+      dispatchGeneration: 5,
+      deliveryStatus: "in_transit",
+      riderName: "Ravi",
+      riderPhone: "9876543210",
+      delivery: { status: "in_transit" },
+    });
+    let resolveFirst!: () => void;
+    const gate = new Promise<void>((r) => {
+      resolveFirst = r;
+    });
+    fetchMock.mockImplementationOnce(async () => {
+      await gate;
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ code: "200", success: "success", message: "ok" }),
+      };
+    });
+
+    const p1 = flushPetpoojaRiderStatusPush("term");
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // While pickedup POST is awaiting vendor response, order flips to delivered and a second nudge arrives:
+    h.docs["orders/term"] = {
+      ...h.docs["orders/term"],
+      deliveryStatus: "delivered",
+      status: { code: "DELIVERED", kind: "completed", terminal: true },
+      delivery: { status: "delivered" },
+    };
+    const p2 = flushPetpoojaRiderStatusPush("term");
+    resolveFirst();
+    await Promise.all([p1, p2]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const statuses = fetchMock.mock.calls.map((c) => JSON.parse((c[1] as any).body).status);
+    expect(statuses).toEqual(["pickedup", "delivered"]);
+    expect(h.docs["orders/term"].petpoojaRiderLastSentRank).toBe(4);
+  });
+
+  it("refuses rider status when petpoojaCancelStatus is active (orderCancel.ts field)", async () => {
+    for (const cs of ["pending", "processing", "pending_retry", "cancelled", "pos_originated", "manual_required"]) {
+      const key = `ord_cs_${cs}`;
+      h.docs[`orders/${key}`] = courierOrder({
+        deliveryStatus: "dispatched",
+        riderName: "Ravi",
+        riderPhone: "9876543210",
+        petpoojaCancelStatus: cs,
+      });
+      const res = await pushPetpoojaRiderStatusForOrder(key);
+      expect(res.ok).toBe(false);
+      expect(res.skipped).toBe(true);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stale attempt release does not clear a newer attempt's lease (token guard)", async () => {
+    h.docs["orders/tok1"] = courierOrder({
+      deliveryStatus: "dispatched",
+      riderName: "Ravi",
+      riderPhone: "9876543210",
+    });
+    // Simulate attempt A's slow fetch while another writer B replaces the in-flight token before A fails.
+    fetchMock.mockImplementationOnce(async () => {
+      h.docs["orders/tok1"].petpoojaRiderStatusInFlight = { token: "newer_token", rank: 2, status: "rider-arrived", atMs: Date.now() };
+      return { status: 500, ok: false, text: async () => "{}" };
+    });
+    const res = await pushPetpoojaRiderStatusForOrder("tok1");
+    expect(res.ok).toBe(false);
+    // Newer lease survived untouched:
+    expect(h.docs["orders/tok1"].petpoojaRiderStatusInFlight).toMatchObject({ token: "newer_token", rank: 2 });
   });
 });

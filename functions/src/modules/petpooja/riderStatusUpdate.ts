@@ -69,6 +69,12 @@ export const PETPOOJA_RIDER_STATUS_RANK: Record<PetpoojaRiderStatusValue, number
 const IN_FLIGHT_LEASE_MS = 60_000;
 const MAX_CONCURRENT_TRACKED_ORDERS = 512;
 const MAX_ERROR_CHARS = 200;
+/** Fresh Firestore generation marker for scoping the monotonic rider rank. */
+function bookingGenerationOf(order: any): string {
+  const g = order?.dispatchGeneration;
+  if (g !== undefined && g !== null && String(g).trim() !== "") return String(g).trim();
+  return String(order?.dispatchOrderId || order?.providerOrderId || "");
+}
 
 export interface PetpoojaRiderStatusSelection {
   status: PetpoojaRiderStatusValue;
@@ -110,6 +116,17 @@ export function petpoojaRiderStatusEligibility(order: any): PetpoojaRiderEligibi
   }
   if (order.petpoojaStatus === "cancelled" || order.petpoojaCancelled === true) {
     return { eligible: false, reason: "pos_order_cancelled" };
+  }
+  // Real POS-cancel lifecycle field written by orderCancel.ts (never
+  // petpoojaStatus). Any active/completed POS cancel attempt ("pending",
+  // "processing", "pending_retry", "cancelled", "pos_originated",
+  // "manual_required", "failed", "blocked_configuration") refuses rider info.
+  const cancelState = String(order.petpoojaCancelStatus || "").trim();
+  if (cancelState && cancelState !== "not_pushed") {
+    return { eligible: false, reason: `pos_cancel_state_${cancelState}` };
+  }
+  if (orderStatusCodeUpper(order).includes("CANCEL")) {
+    return { eligible: false, reason: "order_cancelled" };
   }
   const posState = String(order.petpoojaStatus || "");
   if (
@@ -173,10 +190,18 @@ export function mapOrderToPetpoojaRiderStatus(order: any): PetpoojaRiderStatusSe
     riderPhone,
   });
 
+  // Prefer fresh deliveryStatus / delivery.status over order.status.code: on a
+  // rebooked order (`dispatchBook`) `deliveryStatus` resets to "dispatched" while
+  // a stale `status.code` from before may still read OUT_FOR_DELIVERY, and
+  // `riderArrivedAtStore` is not reset on rebook (`delivery.status` IS reset to
+  // "rider_assigned" by new allocation). Use `deliveryMirrorStatus === "at_pickup"`
+  // and explicit arrival deliveryStatus values so stale flags never mislabel a
+  // newly assigned rider.
+  const codeFallback = !deliveryStatus;
   if (
     deliveryStatus === "delivered" ||
     deliveryMirrorStatus === "delivered" ||
-    code === "DELIVERED"
+    (codeFallback && code === "DELIVERED")
   ) {
     return make("delivered");
   }
@@ -184,13 +209,11 @@ export function mapOrderToPetpoojaRiderStatus(order: any): PetpoojaRiderStatusSe
     deliveryStatus === "in_transit" ||
     deliveryMirrorStatus === "in_transit" ||
     deliveryStatus === "picked_up" ||
-    deliveryStatus === "out_for_delivery" ||
-    code === "OUT_FOR_DELIVERY"
+    (codeFallback && (code === "OUT_FOR_DELIVERY" || code === "IN_TRANSIT"))
   ) {
     return make("pickedup");
   }
   if (
-    order.riderArrivedAtStore === true ||
     deliveryMirrorStatus === "at_pickup" ||
     deliveryStatus === "driver_arrived" ||
     deliveryStatus === "rider_arrived" ||
@@ -348,15 +371,7 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
       return failSkip("mock_context_refused");
     }
 
-    if (inFlightIds.has(cleanOrderId)) {
-      return failSkip("in_flight_same_order");
-    }
-    if (inFlightIds.size >= MAX_CONCURRENT_TRACKED_ORDERS) {
-      return failSkip("process_in_flight_cap");
-    }
-    inFlightIds.add(cleanOrderId);
-
-    try {
+    {
       let cfg;
       try {
         cfg = getPetpoojaConfig("riderStatus");
@@ -391,8 +406,11 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
       if (!restId) return failSkip("branch_rest_id_unlinked");
 
       const token = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      const currentGen = bookingGenerationOf(initialOrder);
 
-      // CLAIM: monotonic rank + per-status dedupe + 60s in-flight lease inside tx.
+      // CLAIM: monotonic rank PER dispatchGeneration (rebooking on a new
+      // dispatchGeneration starts a fresh rank ladder so Rider 2's
+      // rider-assigned is never blocked by Rider 1's rank), plus 60s in-flight lease.
       const claim = await runClaimTx(async (tx) => {
         const freshSnap = await tx.get(orderRef);
         const fresh = freshSnap?.exists ? freshSnap.data() || {} : null;
@@ -402,13 +420,18 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
         const target = mapOrderToPetpoojaRiderStatus(fresh);
         if (!target) return { ok: false as const, skipped: true, reason: "no_mappable_rider_status" };
 
-        const lastRank = Number(fresh.petpoojaRiderLastSentRank || 0);
+        const gen = bookingGenerationOf(fresh);
+        const sameGen = String(fresh.petpoojaRiderGen ?? "") === gen;
+        const lastRank = sameGen ? Number(fresh.petpoojaRiderLastSentRank || 0) : 0;
         if (Number.isFinite(lastRank) && target.rank <= lastRank) {
           return { ok: false as const, skipped: true, reason: "already_sent_or_stale_rank" };
         }
         const inFlight = fresh.petpoojaRiderStatusInFlight;
         const inFlightAtMs = Number(inFlight?.atMs || 0);
-        const leaseFresh = Number.isFinite(inFlightAtMs) && Date.now() - inFlightAtMs < IN_FLIGHT_LEASE_MS;
+        const leaseFresh =
+          Number.isFinite(inFlightAtMs) &&
+          Date.now() - inFlightAtMs < IN_FLIGHT_LEASE_MS &&
+          String(inFlight?.gen ?? gen) === gen;
         if (leaseFresh && Number(inFlight?.rank || 0) >= target.rank) {
           return { ok: false as const, skipped: true, reason: "in_flight_lease_held" };
         }
@@ -416,20 +439,23 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
         await tx.set(
           orderRef,
           {
+            petpoojaRiderGen: gen,
+            ...(sameGen ? {} : { petpoojaRiderLastSentRank: 0, petpoojaRiderSentMap: {}, petpoojaRiderLastSentStatus: "" }),
             petpoojaRiderStatusInFlight: {
               token,
               rank: target.rank,
               status: target.status,
+              gen,
               atMs: Date.now(),
             },
           },
           { merge: true }
         );
-        return { ok: true as const, target };
+        return { ok: true as const, target, gen };
       });
 
       if (!claim.ok) return failSkip(claim.reason);
-      const { target } = claim;
+      const { target, gen } = claim;
 
       let ack: PetpoojaRiderAck;
       try {
@@ -437,7 +463,7 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
           method: "POST",
           // Credentials ride in headers and body — never follow redirects.
           redirect: "error",
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(8_000),
           headers: {
             "Content-Type": "application/json",
             "Content-Type-Override": "application/json",
@@ -479,11 +505,15 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
       }
 
       if (ack.ok) {
-        // Commit monotonic sent rank ONLY for matching lease token (or overwrite
-        // with our rank since it is monotonically higher than what we claimed).
+        // Commit monotonic rank ONLY when our lease token still owns the in-flight
+        // lease AND generation is still ours (a superseded late POST never clears
+        // a newer attempt's lease or overwrites its rank).
+        let committed = false;
         await runClaimTx(async (tx) => {
           const curSnap = await tx.get(orderRef);
           const cur = curSnap?.exists ? curSnap.data() || {} : {};
+          if (!cur.petpoojaRiderStatusInFlight || cur.petpoojaRiderStatusInFlight.token !== token) return null;
+          if (String(cur.petpoojaRiderGen ?? gen) !== gen) return null;
           const curLastRank = Number(cur.petpoojaRiderLastSentRank || 0);
           const nextRank = Math.max(curLastRank, target.rank);
           const prevMap = (cur.petpoojaRiderSentMap && typeof cur.petpoojaRiderSentMap === "object") ? cur.petpoojaRiderSentMap : {};
@@ -503,47 +533,104 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
             },
             { merge: true }
           );
+          committed = true;
           return null;
         });
+        if (!committed) {
+          return failSkip("lease_superseded_by_newer_attempt");
+        }
         logger.info(
           `[Petpooja Rider Status] order ${cleanOrderId} -> ${target.status} confirmed (restID ${restId})`
         );
         return { ok: true, status: target.status, orderId: cleanOrderId };
       }
 
-      // Failed POST: release in-flight lease WITHOUT advancing rank so retry works.
-      await orderRef.set(
-        {
-          petpoojaRiderStatusInFlight: null,
-          petpoojaRiderLastError: redactSecrets(ack.message || "unconfirmed", cfgForRedact),
-        },
-        { merge: true }
-      );
+      // Failed POST: release OUR in-flight lease (token-checked in tx) WITHOUT
+      // advancing rank so retry works; never clobber a newer attempt's lease.
+      await runClaimTx(async (tx) => {
+        const curSnap = await tx.get(orderRef);
+        const cur = curSnap?.exists ? curSnap.data() || {} : {};
+        if (!cur.petpoojaRiderStatusInFlight || cur.petpoojaRiderStatusInFlight.token !== token) return null;
+        await tx.set(
+          orderRef,
+          {
+            petpoojaRiderStatusInFlight: null,
+            petpoojaRiderLastError: redactSecrets(ack.message || "unconfirmed", cfgForRedact),
+          },
+          { merge: true }
+        );
+        return null;
+      });
       logger.warn(
         `[Petpooja Rider Status] order ${cleanOrderId} status ${target.status} NOT confirmed: ${redactSecrets(ack.message, cfgForRedact)}`
       );
       return failErr(`vendor_refused: ${ack.message}`);
-    } finally {
-      inFlightIds.delete(cleanOrderId);
     }
   } catch (err: any) {
     return failErr(`unexpected: ${String(err?.message || err)}`);
   }
 }
 
+// Per-order coalescing drain: multiple nudges arriving while one POST is in
+// flight collapse into at most a couple of follow-up fresh-read passes rather
+// than dropping the terminal `delivered` nudge behind an in-flight `pickedup`.
+const dirtyOrders = new Set<string>();
+const runningWorkers = new Map<string, Promise<PetpoojaRiderPushResult>>();
+
+export function resetPetpoojaRiderQueueForTests(): void {
+  dirtyOrders.clear();
+  runningWorkers.clear();
+  resetPetpoojaRiderInFlightForTests();
+}
+
 /**
- * Post-commit fire-and-forget nudge for courier status writers. Never throws,
- * never blocks an HTTP response on the vendor round-trip, and dedupes per order
- * in this process. `pushPetpoojaRiderStatusForOrder` re-reads fresh Firestore
- * state and applies all fail-closed gates before touching the network.
+ * Awaitable coalesced flush of the order's current rider status. Every caller
+ * that `await`s the running worker is guaranteed at least one pass started
+ * AFTER its own nudge was registered (so a `delivered` nudge arriving during a
+ * `pickedup` POST triggers a fresh read of the latest status). Bounded to 4
+ * passes per worker so a streaming order cannot loop forever.
+ */
+export async function flushPetpoojaRiderStatusPush(
+  orderId: string | undefined | null
+): Promise<PetpoojaRiderPushResult> {
+  const id = typeof orderId === "string" ? orderId.trim() : "";
+  if (!id || !isPetpoojaEnabled()) {
+    return { ok: false, skipped: true, reason: !id ? "invalid_order_id" : "petpooja_disabled", orderId: id };
+  }
+  if (dirtyOrders.size >= MAX_CONCURRENT_TRACKED_ORDERS && !dirtyOrders.has(id) && !runningWorkers.has(id)) {
+    return { ok: false, skipped: true, reason: "queue_cap", orderId: id };
+  }
+  dirtyOrders.add(id);
+  const running = runningWorkers.get(id);
+  if (running) {
+    // The running worker will consume our dirty mark in its next loop pass.
+    await running.catch(() => undefined);
+    return { ok: false, skipped: true, reason: "coalesced_into_running_pass", orderId: id };
+  }
+  const worker = (async (): Promise<PetpoojaRiderPushResult> => {
+    let last: PetpoojaRiderPushResult = { ok: false, skipped: true, reason: "not_run", orderId: id };
+    try {
+      for (let i = 0; i < 4 && dirtyOrders.delete(id); i += 1) {
+        last = await pushPetpoojaRiderStatusForOrder(id);
+      }
+      return last;
+    } finally {
+      runningWorkers.delete(id);
+    }
+  })();
+  runningWorkers.set(id, worker);
+  return await worker;
+}
+
+/**
+ * Non-blocking post-commit nudge for fire-and-forget callers. Prefer
+ * `flushPetpoojaRiderStatusPush` (awaited at post-commit points so Cloud Run
+ * never drops background CPU work after the webhook ack).
  */
 export function schedulePetpoojaRiderStatusPush(orderId: string | undefined | null): void {
   if (typeof orderId !== "string" || !orderId.trim()) return;
-  const id = orderId.trim();
-  // Cheap process-local gate before the dynamic import / Firestore read: a
-  // disabled POS bridge never schedules any work.
   if (!isPetpoojaEnabled()) return;
-  void pushPetpoojaRiderStatusForOrder(id).catch(() => {
-    // Intentionally swallowed — helper itself never rejects.
+  void flushPetpoojaRiderStatusPush(orderId.trim()).catch(() => {
+    // Never reject — helper handles errors internally.
   });
 }
