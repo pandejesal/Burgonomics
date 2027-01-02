@@ -370,7 +370,14 @@ function contactLine(name: string | undefined, phone: string | undefined): strin
  */
 export function pickupAddressBlock(order: Record<string, any> | undefined): string {
   const o = order || {};
-  return [o.branchName, o.branchAddress, o.branchCity, o.branchState, o.branchPincode]
+  return [
+    o.store?.name || o.branchName,
+    o.store?.address || o.branchAddress,
+    o.store?.area,
+    o.store?.city || o.branchCity,
+    o.branchState,
+    o.branchPincode,
+  ]
     .filter((v) => typeof v === "string" && v.trim())
     .join(", ");
 }

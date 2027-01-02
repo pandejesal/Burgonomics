@@ -242,6 +242,11 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
       deliveryStatus: "delivered",
       deliveredAt: FieldValue.serverTimestamp(),
+      delivery: {
+        ...(order.delivery && typeof order.delivery === "object" ? order.delivery : {}),
+        status: "delivered",
+        deliveredAt: FieldValue.serverTimestamp(),
+      },
       deliveryVerifiedBy: "customer_otp",
       verifiedByStaff: caller.email || caller.uid || staffName || "Branch Staff",
       updatedAt: FieldValue.serverTimestamp(),

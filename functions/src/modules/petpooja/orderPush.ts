@@ -3236,6 +3236,9 @@ async function resolvePetpoojaKotAmbiguityInternal(
       kotSyncFailed: false,
       petpoojaAcceptedNoId: true,
       petpoojaAcceptedNoIdSource: d?.petpoojaAcceptedNoIdSource || "staff_confirmed_print",
+      ...(d?.petpoojaEnableDelivery === 0 || d?.petpoojaEnableDelivery === 1
+        ? { petpoojaEnableDelivery: d.petpoojaEnableDelivery }
+        : {}),
       // Bind this decision to the acceptance it confirms, and cancel any
       // pending retry cover: no later decision may treat this acceptance as
       // uncovered again.
@@ -4206,6 +4209,7 @@ export async function pushOrderToPetpooja(
   let posAccepted = false;
   let posAcceptedOrderId = "";
   let posAcceptedAckBody: string | null = null;
+  let sentEnableDelivery: 0 | 1 | null = null;
 
   try {
     let branchData: any = null;
@@ -4321,8 +4325,9 @@ export async function pushOrderToPetpooja(
     // reconcile a total, conjure a phone or invent pricing, so it would only
     // burn attempts and keep the kitchen blind.
     const payloadOrderInfo = payload?.orderinfo?.OrderInfo;
-    const sentEnableDelivery: 0 | 1 =
+    const currentEnableDelivery: 0 | 1 =
       Number(payloadOrderInfo?.Order?.details?.enable_delivery) === 1 ? 1 : 0;
+    sentEnableDelivery = currentEnableDelivery;
     const resolvedTotalPaise = Math.round(
       Number(payloadOrderInfo?.Order?.details?.total) * 100
     );
@@ -4566,7 +4571,7 @@ export async function pushOrderToPetpooja(
           petpoojaOrderId,
           petpoojaStatus: "synced",
           petpoojaSyncStatus: "synced",
-          petpoojaEnableDelivery: sentEnableDelivery,
+          petpoojaEnableDelivery: currentEnableDelivery,
           ...acceptanceGenerationFields(acceptanceBaseOrder),
           // KOT-IDEMPOTENCY: the client key and its result land in the SAME
           // write as the acceptance, so the two can never disagree.
@@ -4602,7 +4607,7 @@ export async function pushOrderToPetpooja(
           // state so an operator verifies the ticket at the POS.
           petpoojaStatus: "accepted_unconfirmed",
           petpoojaSyncStatus: "accepted_unconfirmed",
-          petpoojaEnableDelivery: sentEnableDelivery,
+          petpoojaEnableDelivery: currentEnableDelivery,
           // KOT Truth: An ID-less relay acceptance confirms the POS server accepted
           // the payload, NOT that a physical kitchen ticket was printed.
           // Do NOT manufacture kotPrinted or kotPrintedAt.
@@ -4745,6 +4750,7 @@ export async function pushOrderToPetpooja(
       // claim transaction) until an operator has verified the physical ticket.
       petpoojaAmbiguousProcessing: true,
       petpoojaAcceptedUnrecorded: true,
+      ...(sentEnableDelivery !== null ? { petpoojaEnableDelivery: sentEnableDelivery } : {}),
       // F3 also recorded a POS acceptance, so it is a new acceptance generation
       // like any other AND it was produced by the push this call just made — a
       // decision waiting for its push therefore covers it.

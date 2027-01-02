@@ -546,18 +546,36 @@ async function commitBookingWrite(
     if (terminal !== null) return { cancelled: false, closed: true };
     return { cancelled: false, closed: false };
   };
-  const buildWrite = (fresh: any): Record<string, any> =>
-    String(fresh?.status?.code || "").toUpperCase() === "RIDER_CANCELLED"
-      ? {
-          ...write,
-          status: {
-            code: "READY_FOR_PICKUP",
-            label: "Ready for pickup",
-            kind: "in_progress",
-            terminal: false,
-          },
-        }
-      : write;
+  const buildWrite = (fresh: any): Record<string, any> => {
+    const isRebookOverPrior =
+      fresh?.needsRebook === true || fresh?.deliveryStatus === "rider_cancelled";
+    const priorReleased = isRebookOverPrior
+      ? buildReleasedBindingWrite(fresh, releasedReasonFor(fresh), write.dispatchedBy)
+      : {};
+    const lastReleased = Array.isArray(priorReleased.dispatchReleasedBindings)
+      ? priorReleased.dispatchReleasedBindings[priorReleased.dispatchReleasedBindings.length - 1]
+      : null;
+    const appendReleased =
+      lastReleased &&
+      (lastReleased.provider !== write.dispatchProvider ||
+        String(lastReleased.providerOrderId ?? "") !== String(write.dispatchOrderId ?? ""))
+        ? { dispatchReleasedBindings: priorReleased.dispatchReleasedBindings }
+        : {};
+    return {
+      ...write,
+      ...appendReleased,
+      ...(String(fresh?.status?.code || "").toUpperCase() === "RIDER_CANCELLED"
+        ? {
+            status: {
+              code: "READY_FOR_PICKUP",
+              label: "Ready for pickup",
+              kind: "in_progress",
+              terminal: false,
+            },
+          }
+        : {}),
+    };
+  };
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
       const freshSnap = await tx.get(orderDoc.ref);
@@ -833,22 +851,48 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
   return { claimed: true, generation: currentGen, correlationToken };
 }
 
-async function releaseClaimIdle(orderDoc: any, extra: Record<string, any> = {}): Promise<void> {
+async function releaseClaimIdle(
+  orderDoc: any,
+  extra: Record<string, any> = {},
+  options?: { expectedGeneration?: number; extraBuilder?: (fresh: any) => Record<string, any> }
+): Promise<boolean> {
+  const buildIdleWrite = (fresh?: any): Record<string, any> => ({
+    dispatchStatus: null,
+    dispatchClaimedAt: null,
+    // The claim never reached a provider POST: clear its correlation
+    // marker so a later paste/book lane is not fenced as ambiguous.
+    dispatchPendingCorrelation: null,
+    updatedAt: FieldValue.serverTimestamp(),
+    ...extra,
+    ...(options?.extraBuilder ? options.extraBuilder(fresh || {}) : {}),
+  });
   try {
-    await orderDoc.ref.set(
-      {
-        dispatchStatus: null,
-        dispatchClaimedAt: null,
-        // The claim never reached a provider POST: clear its correlation
-        // marker so a later paste/book lane is not fenced as ambiguous.
-        dispatchPendingCorrelation: null,
-        updatedAt: FieldValue.serverTimestamp(),
-        ...extra,
-      },
-      { merge: true }
-    );
+    if (
+      typeof options?.expectedGeneration === "number" &&
+      db &&
+      typeof (db as any).runTransaction === "function"
+    ) {
+      return await (db as any).runTransaction(async (tx: any) => {
+        const freshSnap = await tx.get(orderDoc.ref);
+        if (!freshSnap?.exists) return false;
+        const fresh = freshSnap.data() || {};
+        if (fresh.dispatchGeneration !== options.expectedGeneration) {
+          console.warn(
+            `[Dispatch] skipping stale idle claim release for order ${orderDoc.id} (expected gen ${options.expectedGeneration}, found ${fresh.dispatchGeneration})`
+          );
+          return false;
+        }
+        tx.set(orderDoc.ref, buildIdleWrite(fresh), { merge: true });
+        return true;
+      });
+    }
+    const freshSnap = options?.extraBuilder ? await orderDoc.ref.get() : null;
+    const fresh = freshSnap?.exists ? freshSnap.data() || {} : (orderDoc.data?.() || {});
+    await orderDoc.ref.set(buildIdleWrite(fresh), { merge: true });
+    return true;
   } catch {
     // Best-effort: the caller surfaces the outcome either way.
+    return false;
   }
 }
 
@@ -857,45 +901,65 @@ async function releaseClaimFailed(
   message: string,
   attempts: DispatchAttemptRecord[],
   quoteSnapshot?: any,
-  options?: { needsRebook?: boolean }
-): Promise<void> {
-  // Snapshot ONCE: the released-binding record and the trigger-preservation
-  // rule below must read the same pre-write state.
-  const preOrder = (orderDoc.data?.() || {}) as any;
+  options?: { needsRebook?: boolean; expectedGeneration?: number }
+): Promise<boolean> {
   const allowAutoRebook = options?.needsRebook !== false;
-  // A failed booking/rebook tears down whatever binding the order still
-  // presents (the previous carrier-cancelled/staff-cancelled booking). It is
-  // released into history in the SAME write — the order must stop claiming it.
-  const releaseReason = releasedReasonFor(preOrder);
+  const buildFailedWrite = (fresh: any): Record<string, any> => {
+    // A failed booking/rebook tears down whatever binding the order still
+    // presents (the previous carrier-cancelled/staff-cancelled booking). It is
+    // released into history in the SAME write — the order must stop claiming it.
+    const releaseReason = releasedReasonFor(fresh);
+    return {
+      dispatchStatus: "dispatch_failed",
+      dispatchClaimedAt: null,
+      // A known (non-ambiguous) failure never left a live remote booking:
+      // clear the correlation marker so replacement lanes stay usable.
+      dispatchPendingCorrelation: null,
+      dispatchError: message,
+      dispatchAttempts: attempts,
+      ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
+      // Enables the /dispatch/rebook guard without flipping deliveryStatus.
+      needsRebook: allowAutoRebook,
+      // Auto-rebook trigger (mission §3): the scheduled worker retries a
+      // failed dispatch up to AUTO_REBOOK_MAX_ATTEMPTS times. A carrier
+      // cancel keeps its own trigger — releaseClaimFailed must not erase it.
+      // Non-retryable account/funding blocks (e.g. insufficient_balance)
+      // clear needsRebook + rebookTrigger so the worker stops hammering an
+      // empty wallet.
+      ...(!allowAutoRebook
+        ? { rebookTrigger: null }
+        : fresh.rebookTrigger === "carrier_cancelled"
+          ? {}
+          : { rebookTrigger: "dispatch_failed" }),
+      ...buildReleasedBindingWrite(fresh, releaseReason),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+  };
+  let committed = false;
   try {
-    await orderDoc.ref.set(
-      {
-        dispatchStatus: "dispatch_failed",
-        dispatchClaimedAt: null,
-        // A known (non-ambiguous) failure never left a live remote booking:
-        // clear the correlation marker so replacement lanes stay usable.
-        dispatchPendingCorrelation: null,
-        dispatchError: message,
-        dispatchAttempts: attempts,
-        ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
-        // Enables the /dispatch/rebook guard without flipping deliveryStatus.
-        needsRebook: allowAutoRebook,
-        // Auto-rebook trigger (mission §3): the scheduled worker retries a
-        // failed dispatch up to AUTO_REBOOK_MAX_ATTEMPTS times. A carrier
-        // cancel keeps its own trigger — releaseClaimFailed must not erase it.
-        // Non-retryable account/funding blocks (e.g. insufficient_balance)
-        // clear needsRebook + rebookTrigger so the worker stops hammering an
-        // empty wallet.
-        ...(!allowAutoRebook
-          ? { rebookTrigger: null }
-          : preOrder.rebookTrigger === "carrier_cancelled"
-            ? {}
-            : { rebookTrigger: "dispatch_failed" }),
-        ...buildReleasedBindingWrite(preOrder, releaseReason),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    if (
+      typeof options?.expectedGeneration === "number" &&
+      db &&
+      typeof (db as any).runTransaction === "function"
+    ) {
+      committed = await (db as any).runTransaction(async (tx: any) => {
+        const freshSnap = await tx.get(orderDoc.ref);
+        if (!freshSnap?.exists) return false;
+        const fresh = freshSnap.data() || {};
+        if (fresh.dispatchGeneration !== options.expectedGeneration) {
+          console.warn(
+            `[Dispatch] skipping stale failed claim release for order ${orderDoc.id} (expected gen ${options.expectedGeneration}, found ${fresh.dispatchGeneration})`
+          );
+          return false;
+        }
+        tx.set(orderDoc.ref, buildFailedWrite(fresh), { merge: true });
+        return true;
+      });
+    } else {
+      const preOrder = (orderDoc.data?.() || {}) as any;
+      await orderDoc.ref.set(buildFailedWrite(preOrder), { merge: true });
+      committed = true;
+    }
   } catch (err: any) {
     // Best-effort: snapshot below is the durable trail. Log loudly because a
     // failed release write leaves the dead binding owning the order until the
@@ -915,6 +979,7 @@ async function releaseClaimFailed(
   } catch {
     // Snapshot best-effort.
   }
+  return committed;
 }
 
 // ---------------------------------------------------------------------------
@@ -947,7 +1012,14 @@ async function quoteWithTimeout(
     return result;
   } catch (err: any) {
     if (isProviderDispatchError(err)) {
-      return { provider: adapter.provider, outcome: failureOutcome(err.kind), error: err.message };
+      return {
+        provider: adapter.provider,
+        outcome: failureOutcome(err.kind),
+        error: err.message,
+        ...((err as any).nonRetryableAccountFailure === true
+          ? { nonRetryableAccountFailure: true }
+          : {}),
+      };
     }
     return {
       provider: adapter.provider,
@@ -1397,7 +1469,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     maxRadiusKm
   );
   if (!gate.isServiced) {
-    await releaseClaimIdle(orderDoc);
+    await releaseClaimIdle(orderDoc, {}, { expectedGeneration: currentGen });
     const err: any = new Error(
       gate.reason || "Delivery address is outside the branch delivery zone."
     );
@@ -1416,16 +1488,25 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     if (eligibleCount === 0) {
       // Nothing configured — a config problem, not an order failure: leave
       // the order clean so staff can retry once keys land.
-      await releaseClaimIdle(orderDoc);
+      await releaseClaimIdle(orderDoc, {}, { expectedGeneration: currentGen });
       throw noServiceableProviderError(outcomes);
     }
+    const quoteNonRetryableAccountOnly =
+      outcomes.length > 0 &&
+      outcomes.every((o) => o.outcome !== "ok" && o.nonRetryableAccountFailure === true);
     await releaseClaimFailed(
       orderDoc,
       "All eligible providers failed to quote",
       [],
-      { winner: null, providers: outcomes, quotedAt: Date.now() }
+      { winner: null, providers: outcomes, quotedAt: Date.now() },
+      {
+        expectedGeneration: currentGen,
+        ...(quoteNonRetryableAccountOnly ? { needsRebook: false } : {}),
+      }
     );
-    throw noServiceableProviderError(outcomes);
+    const quoteErr = noServiceableProviderError(outcomes);
+    if (quoteNonRetryableAccountOnly) (quoteErr as any).nonRetryable = true;
+    throw quoteErr;
   }
 
   const quoteSnapshot = {
@@ -1454,13 +1535,19 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     // Retire any stale/cancelled binding into history just like releaseClaimFailed,
     // clear needsRebook so auto-rebook stops looping on zero alternate providers,
     // and keep code DISPATCH_FAILED for contract compatibility.
-    await releaseClaimIdle(orderDoc, {
-      dispatchStatus: "no_alternate_provider",
-      needsRebook: false,
-      rebookTrigger: null,
-      dispatchQuote: quoteSnapshot,
-      ...buildReleasedBindingWrite(order, releasedReasonFor(order)),
-    });
+    await releaseClaimIdle(
+      orderDoc,
+      {
+        dispatchStatus: "no_alternate_provider",
+        needsRebook: false,
+        rebookTrigger: null,
+        dispatchQuote: quoteSnapshot,
+      },
+      {
+        expectedGeneration: currentGen,
+        extraBuilder: (fresh) => buildReleasedBindingWrite(fresh, releasedReasonFor(fresh)),
+      }
+    );
     const noAltErr: any = new Error(
       "No alternate delivery provider is available to rebook this order — assign an in-house rider or retry manually."
     );
@@ -1515,7 +1602,11 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       ? (params.quotedFare as number)
       : persistedQuoteFare(commit.provider);
     if (baselineFare == null) {
-      await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+      await releaseClaimIdle(
+        orderDoc,
+        { dispatchQuote: quoteSnapshot },
+        { expectedGeneration: currentGen }
+      );
       return {
         needsFareConfirm: true,
         provider: commit.provider,
@@ -1534,7 +1625,11 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
         config.dispatch.fareConfirmDeltaInr
       );
       if (check.needsConfirm) {
-        await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+        await releaseClaimIdle(
+          orderDoc,
+          { dispatchQuote: quoteSnapshot },
+          { expectedGeneration: currentGen }
+        );
         return {
           needsFareConfirm: true,
           provider: commit.provider,
@@ -1576,10 +1671,15 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
               config.dispatch.fareConfirmDeltaInr
             );
       if (failoverBaseline == null || failoverCheck?.needsConfirm) {
-        await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+        await releaseClaimIdle(
+          orderDoc,
+          { dispatchQuote: quoteSnapshot },
+          { expectedGeneration: currentGen }
+        );
         return {
           needsFareConfirm: true,
           provider: quote.provider,
+          preferredProvider: quote.provider,
           quotedFare: failoverBaseline,
           newFare: quote.fare,
           delta: failoverCheck ? Math.round(failoverCheck.delta * 100) / 100 : null,
@@ -1652,77 +1752,118 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
           error: err.message,
           at: Date.now(),
         });
-        const pendingCorrelation = {
-          token: correlationToken,
-          provider: quote.provider,
-          generation: currentGen,
-          branchId: order.branchId || null,
-          orderId,
-          createdAt: Date.now(),
-        };
-        await orderDoc.ref.set(
-          {
-            dispatchStatus: "needs_reconciliation",
-            dispatchClaimedAt: null,
-            dispatchError: err.message,
-            dispatchAttempts: attempts,
-            dispatchGeneration: currentGen,
-            dispatchPendingCorrelation: pendingCorrelation,
-            needsRebook: false,
-            rebookTrigger: null,
-            ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
-            ...buildReleasedBindingWrite(order, "dispatch_failed"),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-        await db.collection("dispatch_correlation_map").doc(correlationToken).set(
-          {
+        const buildAmbiguousWrite = (fresh: any) => ({
+          dispatchStatus: "needs_reconciliation",
+          dispatchClaimedAt: null,
+          dispatchError: err.message,
+          dispatchAttempts: attempts,
+          dispatchGeneration: currentGen,
+          dispatchPendingCorrelation: {
+            token: correlationToken,
             provider: quote.provider,
-            status: "needs_reconciliation",
-            updatedAt: FieldValue.serverTimestamp(),
+            generation: currentGen,
+            branchId: fresh.branchId || order.branchId || null,
+            orderId,
+            createdAt: Date.now(),
           },
-          { merge: true }
-        );
+          needsRebook: false,
+          rebookTrigger: null,
+          ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
+          ...buildReleasedBindingWrite(fresh, "dispatch_failed"),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        let parkedAmbiguous = false;
+        if (db && typeof (db as any).runTransaction === "function") {
+          parkedAmbiguous = await (db as any).runTransaction(async (tx: any) => {
+            const freshSnap = await tx.get(orderDoc.ref);
+            if (!freshSnap?.exists) return false;
+            const fresh = freshSnap.data() || {};
+            if (fresh.dispatchGeneration !== currentGen) {
+              console.warn(
+                `[Dispatch] skipping stale PROVIDER_BOOK_AMBIGUOUS park for order ${orderId} (expected gen ${currentGen}, found ${fresh.dispatchGeneration})`
+              );
+              return false;
+            }
+            tx.set(orderDoc.ref, buildAmbiguousWrite(fresh), { merge: true });
+            return true;
+          });
+        } else {
+          await orderDoc.ref.set(buildAmbiguousWrite(order), { merge: true });
+          parkedAmbiguous = true;
+        }
+        if (parkedAmbiguous) {
+          await db.collection("dispatch_correlation_map").doc(correlationToken).set(
+            {
+              provider: quote.provider,
+              status: "needs_reconciliation",
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
         throw err;
       }
       // Unexpected error = a bug or an order-level abort: release the claim
       // so staff can retry, then surface loudly (never half-book silently).
+      const isNonRetryableLocalError = [
+        "DISPATCH_CONTACT_MISSING",
+        "DISPATCH_LOCALITY_MISSING",
+        "DISPATCH_PROVIDER_UNCONFIGURED",
+        "DISPATCH_PROVIDER_MISCONFIGURED",
+      ].includes(String(err?.code || ""));
       await releaseClaimFailed(
         orderDoc,
         err?.message || "Unexpected dispatch error",
         attempts,
-        quoteSnapshot
+        quoteSnapshot,
+        {
+          expectedGeneration: currentGen,
+          ...(isNonRetryableLocalError ? { needsRebook: false } : {}),
+        }
       );
+      if (isNonRetryableLocalError) err.nonRetryable = true;
       throw err;
     }
   }
 
   if (manual) {
     // DR8: no status flip — order stays actionable, paste form takes over.
-    await orderDoc.ref.set(
-      {
-        dispatchStatus: "manual_pending",
-        dispatchClaimedAt: null,
-        // No provider accepted a booking from this walk (it landed on the
-        // manual paste lane); clear the correlation marker so the paste lane's
-        // reconciliation fence does not refuse the staff handover it awaits.
-        dispatchPendingCorrelation: null,
-        // The staff paste lane now owns this order: clear any auto-rebook
-        // flag/trigger so the scheduled worker cannot race the paste flow
-        // with a second (automatic) booking.
-        needsRebook: false,
-        rebookTrigger: null,
-        // The walk landed here because the previous booking is dead; retire it
-        // in the SAME write (a rebooked order must not keep presenting the old
-        // carrier's booking as its owner while staff paste a new one).
-        ...buildReleasedBindingWrite(order, releasedReasonFor(order), staffName || "unattributed"),
-        dispatchQuote: quoteSnapshot,
-        dispatchAttempts: attempts,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    const buildManualWrite = (fresh: any) => ({
+      dispatchStatus: "manual_pending",
+      dispatchClaimedAt: null,
+      // No provider accepted a booking from this walk (it landed on the
+      // manual paste lane); clear the correlation marker so the paste lane's
+      // reconciliation fence does not refuse the staff handover it awaits.
+      dispatchPendingCorrelation: null,
+      // The staff paste lane now owns this order: clear any auto-rebook
+      // flag/trigger so the scheduled worker cannot race the paste flow
+      // with a second (automatic) booking.
+      needsRebook: false,
+      rebookTrigger: null,
+      // The walk landed here because the previous booking is dead; retire it
+      // in the SAME write (a rebooked order must not keep presenting the old
+      // carrier's booking as its owner while staff paste a new one).
+      ...buildReleasedBindingWrite(fresh, releasedReasonFor(fresh), staffName || "unattributed"),
+      dispatchQuote: quoteSnapshot,
+      dispatchAttempts: attempts,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(async (tx: any) => {
+        const freshSnap = await tx.get(orderDoc.ref);
+        if (!freshSnap?.exists) return;
+        const fresh = freshSnap.data() || {};
+        if (fresh.dispatchGeneration !== currentGen) {
+          console.warn(
+            `[Dispatch] skipping stale manual_pending write for order ${orderId} (expected gen ${currentGen}, found ${fresh.dispatchGeneration})`
+          );
+          return;
+        }
+        tx.set(orderDoc.ref, buildManualWrite(fresh), { merge: true });
+      });
+    } else {
+      await orderDoc.ref.set(buildManualWrite(order), { merge: true });
+    }
     return {
       manual_action_required: true,
       provider: manual.provider,
@@ -1755,7 +1896,10 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       `All providers failed — ${detail}`,
       attempts,
       quoteSnapshot,
-      nonRetryableAccountOnly ? { needsRebook: false } : undefined
+      {
+        expectedGeneration: currentGen,
+        ...(nonRetryableAccountOnly ? { needsRebook: false } : {}),
+      }
     );
     const fundingProvider = fundingBlocked
       ? String(attempts[0].provider || "Courier").replace(/^./, (c) => c.toUpperCase())
@@ -1786,6 +1930,9 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     riderPhone: booked.riderPhone,
     riderVehicleNumber: booked.riderVehicleNumber,
     riderTrackingUrl: booked.trackingUrl || null,
+    riderArrivedAtStore: false,
+    riderArrivedAt: null,
+    riderCancellationReason: null,
     dispatchQuote: quoteSnapshot,
     dispatchAttempts: attempts,
     dispatchGeoSource: booked.geoSource || geoSource,
@@ -1843,6 +1990,8 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     // data for the new carrier). Cleared until a real callback lands.
     riderLocation: null,
     riderLocationAt: null,
+    riderArrivedAt: null,
+    riderCancellationReason: null,
     assignedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   });
@@ -2283,6 +2432,7 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
           excludeProviders: excludedProvidersFor(order),
           quotedFare: bookResult.newFare,
           confirmFare: true,
+          ...(bookResult.preferredProvider ? { preferredProvider: bookResult.preferredProvider } : {}),
         });
       }
       if (bookResult?.needsFareConfirm) {
@@ -2622,9 +2772,37 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
   // Transaction-then-decide when the runtime supports it (same posture as
   // claimDispatch above); a shim fallback re-applies the IDENTICAL rules on
   // the pre-read for Firestore shims without transactions.
-  const buildPasteWrite = (baseDelivery: any) => {
+  const buildPasteWrite = (freshOrder: any) => {
+    const baseDelivery = freshOrder?.delivery;
     const now = FieldValue.serverTimestamp();
+    const priorReleased = buildReleasedBindingWrite(
+      freshOrder,
+      releasedReasonFor(freshOrder),
+      staffName || "unattributed"
+    );
+    const lastReleased = Array.isArray(priorReleased.dispatchReleasedBindings)
+      ? priorReleased.dispatchReleasedBindings[priorReleased.dispatchReleasedBindings.length - 1]
+      : null;
+    const appendReleased =
+      lastReleased &&
+      (lastReleased.provider !== "porter" ||
+        String(lastReleased.providerOrderId ?? "") !== pid)
+        ? { dispatchReleasedBindings: priorReleased.dispatchReleasedBindings }
+        : {};
+    const restoreStatus =
+      String(freshOrder?.status?.code || "").toUpperCase() === "RIDER_CANCELLED"
+        ? {
+            status: {
+              code: "READY_FOR_PICKUP",
+              label: "Ready for pickup",
+              kind: "in_progress",
+              terminal: false,
+            },
+          }
+        : {};
     return {
+      ...restoreStatus,
+      ...appendReleased,
       deliveryStatus: "dispatched",
       dispatchProvider: "porter",
       dispatchOrderId: pid,
@@ -2649,14 +2827,19 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       riderName: null,
       riderPhone: null,
       riderVehicleNumber: null,
+      riderArrivedAtStore: false,
+      riderArrivedAt: null,
+      riderCancellationReason: null,
       dispatchStatus: "dispatched",
       dispatchClaimedAt: null,
       dispatchSource: "manual_paste",
       // A pasted live booking clears the previous dispatch's accept-overdue
-      // marker, just like a normal API book.
+      // and cancel-alert markers, just like a normal API book.
       dispatchAcceptOverdue: false,
       dispatchAcceptOverdueAtMs: null,
       dispatchAcceptOverdueProvider: null,
+      dispatchProviderCancel: null,
+      dispatchCancelAlert: null,
       dispatchedBy: staffName || "unattributed",
       dispatchedAt: now,
       needsRebook: false,
@@ -2676,6 +2859,8 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
         riderVehicleNumber: null,
         riderLocation: null,
         riderLocationAt: null,
+        riderArrivedAt: null,
+        riderCancellationReason: null,
         updatedAt: now,
       }),
       updatedAt: now,
@@ -2795,8 +2980,8 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       // resolution authority for every Porter callback.
       const claimedBy = await porterIdClaimedBy(tx);
       if (claimedBy) return { boundElsewhere: claimedBy };
-      // The mirror base is the FRESH delivery snapshot - never the pre-read.
-      tx.set(orderDoc.ref, buildPasteWrite(d.delivery), { merge: true });
+      // The mirror base is the FRESH order snapshot - never the pre-read.
+      tx.set(orderDoc.ref, buildPasteWrite(d), { merge: true });
       return { ok: true as const };
     });
     if (outcome?.missing) throw orderMissingError();
@@ -2845,7 +3030,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     if (isFreshGenericPending(pasteOrder) || isFreshPorterPending(pasteOrder)) throw dispatchInProgressError();
     const claimedBy = await porterIdClaimedBy();
     if (claimedBy) throw porterIdBoundElsewhereError(claimedBy);
-    await orderDoc.ref.set(buildPasteWrite(pasteOrder.delivery), { merge: true });
+    await orderDoc.ref.set(buildPasteWrite(pasteOrder), { merge: true });
   }
 
   // Both bindings: dispatch webhook resolution + porter's own webhook/poller.
@@ -2954,7 +3139,7 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
     order.dispatchType !== IN_HOUSE_DISPATCH_TYPE &&
     order.deliveryStatus !== "cancelled" &&
     order.deliveryStatus !== "delivered" &&
-    terminalDeliveryStatus(order) === null &&
+    (!terminalDeliveryStatus(order) || cleanupOnly) &&
     !config.mock.borzoDispatch &&
     /^\d+$/.test(borzoCandidateId)
       ? borzoCandidateId
@@ -3171,7 +3356,22 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
         await releaseShadowfaxCancelGuard(guardOrderId, guardProvider);
         throw cancelErr;
       }
-      await markShadowfaxRemoteCancelled(guardOrderId, guardProvider);
+      try {
+        await markShadowfaxRemoteCancelled(guardOrderId, guardProvider);
+      } catch (markErr: any) {
+        console.warn(
+          `[Dispatch] markShadowfaxRemoteCancelled failed after ${guardLabel} cancel for order ${orderId}; retrying once:`,
+          markErr?.message || markErr
+        );
+        try {
+          await markShadowfaxRemoteCancelled(guardOrderId, guardProvider);
+        } catch (retryErr: any) {
+          console.error(
+            `[Dispatch] CRITICAL: ${guardLabel} remote cancel succeeded for order ${orderId} (${guardOrderId}) but persisting remoteCancelled failed twice — proceeding to finalize so retry does not double-cancel:`,
+            retryErr?.message || retryErr
+          );
+        }
+      }
     }
   }
 

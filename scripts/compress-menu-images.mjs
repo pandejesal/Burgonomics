@@ -82,6 +82,7 @@ const TARGETS = [
     files: [{ rel: 'burgonomics-logo', abs: path.join(ROOT, 'burgonomics-partner/public/burgonomics-logo.png') }],
     outDirAbs: path.join(ROOT, 'burgonomics-partner/public/images/brand'),
     widths: [32, 64, 96, 128],
+    lossless: true,
   },
 ];
 
@@ -165,18 +166,17 @@ for job in jobs:
     try:
         with Image.open(src) as im:
             im = ImageOps.exif_transpose(im)
-            if im.mode in ("RGBA", "LA", "P"):
-                # WebP keeps alpha; composite only when the source has none.
-                im = im.convert("RGBA" if "A" in im.mode or im.mode == "P" else "RGB")
-            if im.mode == "RGBA":
-                bg = Image.new("RGB", im.size, (255, 255, 255))
-                bg.paste(im, mask=im.getchannel("A"))
-                im = bg
-            else:
-                im = im.convert("RGB")
+            # WebP keeps alpha; preserve RGBA/LA/PA and palette images with transparency.
+            has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+                im.mode == "P" and "transparency" in im.info
+            )
+            im = im.convert("RGBA" if has_alpha else "RGB")
             height = max(1, round(im.height * width / im.width))
             resized = im.resize((width, height), Image.LANCZOS)
-            resized.save(dst, "WEBP", quality=job["quality"], method=6)
+            if job.get("lossless"):
+                resized.save(dst, "WEBP", lossless=True, method=6)
+            else:
+                resized.save(dst, "WEBP", quality=job["quality"], method=6)
         out.append({"dst": dst, "ok": True, "bytes": os.stat(dst).st_size})
     except Exception as exc:  # noqa: BLE001 - reported, never silently swallowed
         out.append({"dst": dst, "ok": False, "error": str(exc)})
@@ -201,7 +201,7 @@ async function sharpGenerate(jobs) {
       const info = await sharp(job.src)
         .rotate()
         .resize({ width: job.width, withoutEnlargement: true })
-        .webp({ quality: job.quality, effort: 5 })
+        .webp(job.lossless ? { lossless: true, effort: 5 } : { quality: job.quality, effort: 5 })
         .toFile(job.dst);
       out.push({ dst: job.dst, ok: true, bytes: info.size });
     } catch (err) {
@@ -270,7 +270,13 @@ async function emitVariants(target, { force, dryRun, log }) {
           continue;
         }
       }
-      jobs.push({ src, dst, width: w, quality: WEBP_QUALITY });
+      jobs.push({
+        src,
+        dst,
+        width: w,
+        quality: WEBP_QUALITY,
+        ...(target.lossless ? { lossless: true } : {}),
+      });
     }
   }
 

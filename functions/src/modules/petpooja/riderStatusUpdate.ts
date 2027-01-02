@@ -520,33 +520,59 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
         // lease AND generation is still ours (a superseded late POST never clears
         // a newer attempt's lease or overwrites its rank).
         let committed = false;
-        await runClaimTx(async (tx) => {
-          const curSnap = await tx.get(orderRef);
-          const cur = curSnap?.exists ? curSnap.data() || {} : {};
-          if (!cur.petpoojaRiderStatusInFlight || cur.petpoojaRiderStatusInFlight.token !== token) return null;
-          if (String(cur.petpoojaRiderGen ?? gen) !== gen) return null;
-          const curLastRank = Number(cur.petpoojaRiderLastSentRank || 0);
-          const nextRank = Math.max(curLastRank, target.rank);
-          const prevMap = (cur.petpoojaRiderSentMap && typeof cur.petpoojaRiderSentMap === "object") ? cur.petpoojaRiderSentMap : {};
-          const nextMap: Record<string, boolean> = { ...prevMap };
-          for (const [st, r] of Object.entries(PETPOOJA_RIDER_STATUS_RANK)) {
-            if (r <= nextRank) nextMap[st] = true;
+        try {
+          await runClaimTx(async (tx) => {
+            const curSnap = await tx.get(orderRef);
+            const cur = curSnap?.exists ? curSnap.data() || {} : {};
+            if (!cur.petpoojaRiderStatusInFlight || cur.petpoojaRiderStatusInFlight.token !== token) return null;
+            if (String(cur.petpoojaRiderGen ?? gen) !== gen) return null;
+            const curLastRank = Number(cur.petpoojaRiderLastSentRank || 0);
+            const nextRank = Math.max(curLastRank, target.rank);
+            const prevMap = (cur.petpoojaRiderSentMap && typeof cur.petpoojaRiderSentMap === "object") ? cur.petpoojaRiderSentMap : {};
+            const nextMap: Record<string, boolean> = { ...prevMap };
+            for (const [st, r] of Object.entries(PETPOOJA_RIDER_STATUS_RANK)) {
+              if (r <= nextRank) nextMap[st] = true;
+            }
+            await tx.set(
+              orderRef,
+              {
+                petpoojaRiderLastSentRank: nextRank,
+                petpoojaRiderLastSentStatus: nextRank === target.rank ? target.status : (cur.petpoojaRiderLastSentStatus || target.status),
+                petpoojaRiderSentMap: nextMap,
+                petpoojaRiderLastSentAtMs: Date.now(),
+                petpoojaRiderStatusInFlight: null,
+                petpoojaRiderPendingRetry: false,
+                petpoojaRiderLastError: "",
+              },
+              { merge: true }
+            );
+            committed = true;
+            return null;
+          });
+        } catch (commitErr: any) {
+          // Best-effort token-checked lease release so a transient commit
+          // failure does not hold the in-flight lease for 60s.
+          try {
+            await runClaimTx(async (tx) => {
+              const curSnap = await tx.get(orderRef);
+              const cur = curSnap?.exists ? curSnap.data() || {} : {};
+              if (!cur.petpoojaRiderStatusInFlight || cur.petpoojaRiderStatusInFlight.token !== token) return null;
+              await tx.set(
+                orderRef,
+                {
+                  petpoojaRiderStatusInFlight: null,
+                  petpoojaRiderPendingRetry: true,
+                  petpoojaRiderLastError: redactSecrets(`commit_tx_failed: ${commitErr?.message || commitErr}`, cfgForRedact),
+                },
+                { merge: true }
+              );
+              return null;
+            });
+          } catch {
+            // Best-effort release only; original commit error surfaced below.
           }
-          await tx.set(
-            orderRef,
-            {
-              petpoojaRiderLastSentRank: nextRank,
-              petpoojaRiderLastSentStatus: nextRank === target.rank ? target.status : (cur.petpoojaRiderLastSentStatus || target.status),
-              petpoojaRiderSentMap: nextMap,
-              petpoojaRiderLastSentAtMs: Date.now(),
-              petpoojaRiderStatusInFlight: null,
-              petpoojaRiderLastError: "",
-            },
-            { merge: true }
-          );
-          committed = true;
-          return null;
-        });
+          throw commitErr;
+        }
         if (!committed) {
           return failSkip("lease_superseded_by_newer_attempt");
         }
@@ -558,6 +584,12 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
 
       // Failed POST: release OUR in-flight lease (token-checked in tx) WITHOUT
       // advancing rank so retry works; never clobber a newer attempt's lease.
+      const codeNum = ack.code && /^\d+$/.test(ack.code) ? Number(ack.code) : NaN;
+      const retryableFailure =
+        !ack.code ||
+        codeNum === 429 ||
+        (Number.isFinite(codeNum) && codeNum >= 500) ||
+        /transport error|sqs passthrough|order id not found/i.test(ack.message || "");
       await runClaimTx(async (tx) => {
         const curSnap = await tx.get(orderRef);
         const cur = curSnap?.exists ? curSnap.data() || {} : {};
@@ -566,6 +598,7 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
           orderRef,
           {
             petpoojaRiderStatusInFlight: null,
+            petpoojaRiderPendingRetry: retryableFailure,
             petpoojaRiderLastError: redactSecrets(ack.message || "unconfirmed", cfgForRedact),
           },
           { merge: true }
@@ -587,10 +620,12 @@ export async function pushPetpoojaRiderStatusForOrder(orderId: string): Promise<
 // than dropping the terminal `delivered` nudge behind an in-flight `pickedup`.
 const dirtyOrders = new Set<string>();
 const runningWorkers = new Map<string, Promise<PetpoojaRiderPushResult>>();
+const waitingCallers = new Map<string, number>();
 
 export function resetPetpoojaRiderQueueForTests(): void {
   dirtyOrders.clear();
   runningWorkers.clear();
+  waitingCallers.clear();
   resetPetpoojaRiderInFlightForTests();
 }
 
@@ -599,7 +634,8 @@ export function resetPetpoojaRiderQueueForTests(): void {
  * that `await`s the running worker is guaranteed at least one pass started
  * AFTER its own nudge was registered (so a `delivered` nudge arriving during a
  * `pickedup` POST triggers a fresh read of the latest status). Bounded to 4
- * passes per worker so a streaming order cannot loop forever.
+ * passes per worker; if a nudge arrives during pass 4, waiters re-invoke a
+ * fresh pass instead of dropping the nudge or leaking `id` in `dirtyOrders`.
  */
 export async function flushPetpoojaRiderStatusPush(
   orderId: string | undefined | null
@@ -612,25 +648,39 @@ export async function flushPetpoojaRiderStatusPush(
     return { ok: false, skipped: true, reason: "queue_cap", orderId: id };
   }
   dirtyOrders.add(id);
-  const running = runningWorkers.get(id);
-  if (running) {
-    // The running worker will consume our dirty mark in its next loop pass.
-    await running.catch(() => undefined);
-    return { ok: false, skipped: true, reason: "coalesced_into_running_pass", orderId: id };
-  }
-  const worker = (async (): Promise<PetpoojaRiderPushResult> => {
-    let last: PetpoojaRiderPushResult = { ok: false, skipped: true, reason: "not_run", orderId: id };
-    try {
-      for (let i = 0; i < 4 && dirtyOrders.delete(id); i += 1) {
-        last = await pushPetpoojaRiderStatusForOrder(id);
+  while (true) {
+    const running = runningWorkers.get(id);
+    if (running) {
+      waitingCallers.set(id, (waitingCallers.get(id) ?? 0) + 1);
+      try {
+        await running.catch(() => undefined);
+      } finally {
+        const remaining = (waitingCallers.get(id) ?? 1) - 1;
+        if (remaining <= 0) waitingCallers.delete(id);
+        else waitingCallers.set(id, remaining);
       }
-      return last;
-    } finally {
-      runningWorkers.delete(id);
+      if (!dirtyOrders.has(id)) {
+        return { ok: false, skipped: true, reason: "coalesced_into_running_pass", orderId: id };
+      }
+      continue;
     }
-  })();
-  runningWorkers.set(id, worker);
-  return await worker;
+    const worker = (async (): Promise<PetpoojaRiderPushResult> => {
+      let last: PetpoojaRiderPushResult = { ok: false, skipped: true, reason: "not_run", orderId: id };
+      try {
+        for (let i = 0; i < 4 && dirtyOrders.delete(id); i += 1) {
+          last = await pushPetpoojaRiderStatusForOrder(id);
+        }
+        return last;
+      } finally {
+        runningWorkers.delete(id);
+        if (!waitingCallers.has(id)) {
+          dirtyOrders.delete(id);
+        }
+      }
+    })();
+    runningWorkers.set(id, worker);
+    return await worker;
+  }
 }
 
 /**

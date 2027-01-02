@@ -17,8 +17,12 @@ import {
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 import { sanitizeTrackingUrl } from "./providers/shared";
-import { readDispatchOrderMap } from "./dispatchOrderMap";
-import { flushPetpoojaRiderStatusPush } from "../petpooja/riderStatusUpdate";
+import { DISPATCH_MAP_PROVIDER, providerQualifiedDispatchId, readDispatchOrderMap } from "./dispatchOrderMap";
+import {
+  flushPetpoojaRiderStatusPush,
+  mapOrderToPetpoojaRiderStatus,
+  petpoojaRiderStatusEligibility,
+} from "../petpooja/riderStatusUpdate";
 
 /**
  * Borzo / Shadowfax webhook intake (DR10).
@@ -718,6 +722,49 @@ export function computeWebhookEventPatch(
   let riderCancelOutcome: "carrier" | "customer" | "returned" | "unverified" | null = null;
   let ignoredAfter: string | null = null;
 
+  const extractRiderFields = () => {
+    const riderName = nonEmpty(
+      composedDriverName,
+      driver?.name,
+      payload?.driver_name,
+      payload?.rider_name
+    );
+    const riderPhone = nonEmpty(
+      driver?.phone,
+      payload?.driver_phone,
+      payload?.rider_phone,
+      payload?.rider_contact,
+      payload?.driver_contact
+    );
+    const riderVehicle = nonEmpty(
+      driver?.vehicle_number,
+      payload?.driver_vehicle_number,
+      payload?.rider_vehicle_number
+    );
+    const orderPoints = Array.isArray(payload?.order?.points) ? payload.order.points : [];
+    const pointTrackingUrls = [...orderPoints]
+      .reverse()
+      .map((p: any) => p?.tracking_url);
+    // Only a trimmed absolute https URL may reach the customer-visible
+    // `riderTrackingUrl` / `delivery.trackingUrl` (W21-R6-03). Same rule the
+    // book adapters apply to their create-order response: sanitize EVERY
+    // candidate and keep the first VALID one, so an unsafe first field cannot
+    // shadow a usable later one, and a `javascript:`/`http:`/blank callback
+    // value is dropped instead of persisted.
+    const trackingUrl =
+      [
+        payload?.tracking_url,
+        payload?.tracking_link,
+        payload?.track_url,
+        payload?.track,
+        payload?.delivery?.tracking_url,
+        ...pointTrackingUrls,
+      ]
+        .map(sanitizeTrackingUrl)
+        .find((url: string) => url !== "") || undefined;
+    return { riderName, riderPhone, riderVehicle, trackingUrl };
+  };
+
   switch (event) {
     case "DRIVER_ALLOCATED": {
       // No rewind: a late/duplicate courier_assigned must not drag an order that
@@ -736,40 +783,7 @@ export function computeWebhookEventPatch(
             : "in_transit";
         break;
       }
-      const riderName = nonEmpty(
-        composedDriverName,
-        driver?.name,
-        payload?.driver_name,
-        payload?.rider_name
-      );
-      const riderPhone = nonEmpty(
-        driver?.phone,
-        payload?.driver_phone,
-        payload?.rider_phone,
-        payload?.rider_contact,
-        payload?.driver_contact
-      );
-      const riderVehicle = nonEmpty(
-        driver?.vehicle_number,
-        payload?.driver_vehicle_number,
-        payload?.rider_vehicle_number
-      );
-      // Only a trimmed absolute https URL may reach the customer-visible
-      // `riderTrackingUrl` / `delivery.trackingUrl` (W21-R6-03). Same rule the
-      // book adapters apply to their create-order response: sanitize EVERY
-      // candidate and keep the first VALID one, so an unsafe first field cannot
-      // shadow a usable later one, and a `javascript:`/`http:`/blank callback
-      // value is dropped instead of persisted.
-      const trackingUrl =
-        [
-          payload?.tracking_url,
-          payload?.tracking_link,
-          payload?.track_url,
-          payload?.track,
-          payload?.delivery?.tracking_url,
-        ]
-          .map(sanitizeTrackingUrl)
-          .find((url: string) => url !== "") || undefined;
+      const { riderName, riderPhone, riderVehicle, trackingUrl } = extractRiderFields();
       if (riderName) updateData.riderName = riderName;
       if (riderPhone) updateData.riderPhone = riderPhone;
       if (riderVehicle) updateData.riderVehicleNumber = riderVehicle;
@@ -781,6 +795,20 @@ export function computeWebhookEventPatch(
       updateData.dispatchAcceptOverdue = false;
       updateData.dispatchAcceptOverdueAtMs = null;
       updateData.dispatchAcceptOverdueProvider = null;
+
+      const alreadyAtPickup =
+        currentOrder.delivery?.status === "at_pickup" ||
+        currentOrder.deliveryStatus === "at_pickup" ||
+        currentOrder.riderArrivedAtStore === true;
+      if (alreadyAtPickup) {
+        updateData.delivery = deliveryMirror({
+          riderName: riderName || undefined,
+          riderPhone: riderPhone || undefined,
+          riderVehicleNumber: riderVehicle || undefined,
+          trackingUrl: trackingUrl || undefined,
+        });
+        break;
+      }
 
       const hasRiderIdentity = !!(riderName || riderPhone);
       updateData.deliveryStatus = "dispatched";
@@ -834,6 +862,11 @@ export function computeWebhookEventPatch(
             : "rider_cancelled";
         break;
       }
+      const { riderName, riderPhone, riderVehicle, trackingUrl } = extractRiderFields();
+      if (riderName) updateData.riderName = riderName;
+      if (riderPhone) updateData.riderPhone = riderPhone;
+      if (riderVehicle) updateData.riderVehicleNumber = riderVehicle;
+      if (trackingUrl) updateData.riderTrackingUrl = trackingUrl;
       updateData.status = {
         code: "OUT_FOR_DELIVERY",
         label: "Out for delivery",
@@ -841,10 +874,21 @@ export function computeWebhookEventPatch(
         terminal: false,
       };
       updateData.deliveryStatus = "in_transit";
-      updateData.delivery = deliveryMirror({ status: "in_transit" });
+      updateData.delivery = deliveryMirror({
+        status: "in_transit",
+        ...(riderName ? { riderName } : {}),
+        ...(riderPhone ? { riderPhone } : {}),
+        ...(riderVehicle ? { riderVehicleNumber: riderVehicle } : {}),
+        ...(trackingUrl ? { trackingUrl } : {}),
+      });
       break;
     }
     case "DELIVERED": {
+      const { riderName, riderPhone, riderVehicle, trackingUrl } = extractRiderFields();
+      if (riderName) updateData.riderName = riderName;
+      if (riderPhone) updateData.riderPhone = riderPhone;
+      if (riderVehicle) updateData.riderVehicleNumber = riderVehicle;
+      if (trackingUrl) updateData.riderTrackingUrl = trackingUrl;
       updateData.status = {
         code: "DELIVERED",
         label: "Delivered",
@@ -856,6 +900,10 @@ export function computeWebhookEventPatch(
       updateData.delivery = deliveryMirror({
         status: "delivered",
         deliveredAt: FieldValue.serverTimestamp(),
+        ...(riderName ? { riderName } : {}),
+        ...(riderPhone ? { riderPhone } : {}),
+        ...(riderVehicle ? { riderVehicleNumber: riderVehicle } : {}),
+        ...(trackingUrl ? { trackingUrl } : {}),
       });
       break;
     }
@@ -1250,9 +1298,23 @@ export async function handleDispatchWebhook(
   let scope: "order" | "delivery" | "generic" = "generic";
   let providerOrderId: string | number | null = null;
   let hintRaw: string | number | null = null;
-  const shadowfaxLocation = provider === "shadowfax" && !payload?.order_status &&
-    typeof payload?.order_id === "string" && typeof payload?.rider_latitude === "number" &&
-    typeof payload?.rider_longitude === "number";
+  const parseFiniteCoord = (v: unknown): number | null => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "string" && v.trim() !== "") {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    }
+    return null;
+  };
+  const hasValidShadowfaxOrderId =
+    (typeof payload?.order_id === "string" && payload.order_id.trim() !== "") ||
+    (typeof payload?.order_id === "number" && Number.isFinite(payload.order_id));
+  const shadowfaxLocation =
+    provider === "shadowfax" &&
+    !payload?.order_status &&
+    hasValidShadowfaxOrderId &&
+    parseFiniteCoord(payload?.rider_latitude) !== null &&
+    parseFiniteCoord(payload?.rider_longitude) !== null;
 
   if (provider === "borzo") {
     const delivery = payload?.delivery;
@@ -1273,9 +1335,15 @@ export async function handleDispatchWebhook(
       payload?.provider_order_id ??
       payload?.delivery_id ??
       null;
+    const borzoPoints = Array.isArray(order?.points) ? order.points : [];
+    const pointClientOrderId = [...borzoPoints]
+      .reverse()
+      .map((p: any) => (typeof p?.client_order_id === "string" ? p.client_order_id.trim() : ""))
+      .find((v: string) => v !== "");
     hintRaw =
       delivery?.client_order_id ??
       order?.client_order_id ??
+      pointClientOrderId ??
       payload?.client_order_id ??
       payload?.request_id ??
       payload?.merchant_order_id ??
@@ -1298,7 +1366,7 @@ export async function handleDispatchWebhook(
       payload?.provider_order_id ??
       payload?.delivery_id ??
       null;
-    hintRaw = shadowfaxLocation ? payload.order_id :
+    hintRaw = shadowfaxLocation ? String(payload.order_id).trim() :
       payload?.client_order_id ??
       payload?.COID ??
       payload?.request_id ??
@@ -1421,6 +1489,28 @@ export async function handleDispatchWebhook(
   }
   if (claim === "processed") {
     log(`Duplicate ${rawEvent} delivery skipped (${parkId})`);
+    try {
+      let retryOrderId = orderIdHint;
+      if (!retryOrderId && providerOrderId != null) {
+        const resolved = await readDispatchOrderMap(provider, String(providerOrderId));
+        if (resolved.data?.orderId) retryOrderId = resolved.data.orderId;
+      }
+      if (retryOrderId && isSafeDocId(retryOrderId)) {
+        const retrySnap = await db.collection("orders").doc(retryOrderId).get();
+        const retryOrder = retrySnap?.exists ? retrySnap.data() : undefined;
+        if (retryOrder && petpoojaRiderStatusEligibility(retryOrder).eligible) {
+          const target = mapOrderToPetpoojaRiderStatus(retryOrder);
+          const pendingRetry = retryOrder.petpoojaRiderPendingRetry === true;
+          const behindRank =
+            target !== null && Number(retryOrder.petpoojaRiderLastSentRank || 0) < target.rank;
+          if (pendingRetry || behindRank) {
+            await flushPetpoojaRiderStatusPush(retryOrderId).catch(() => undefined);
+          }
+        }
+      }
+    } catch {
+      // Best-effort retry check on already-processed redelivery.
+    }
     return;
   }
   if (claim === "in-flight") {
@@ -1793,6 +1883,9 @@ export async function handleDispatchWebhook(
           const targetOrderRef = db.collection("orders").doc(targetOrderId);
           const mapDocRef =
             mappedRef ?? db.collection("dispatch_order_map").doc(String(providerOrderId));
+          const qualifiedMapRef = db
+            .collection(DISPATCH_MAP_PROVIDER)
+            .doc(providerQualifiedDispatchId(provider, String(providerOrderId)));
 
           if (db && typeof (db as any).runTransaction === "function") {
             const outcome: any = await (db as any).runTransaction(async (tx: any) => {
@@ -1802,10 +1895,22 @@ export async function handleDispatchWebhook(
 
               const freshMapSnap = await tx.get(mapDocRef);
               const freshMapData = freshMapSnap.exists ? freshMapSnap.data() : undefined;
+              const freshQualifiedSnap =
+                qualifiedMapRef.path === mapDocRef.path ? freshMapSnap : await tx.get(qualifiedMapRef);
+              const freshQualifiedData = freshQualifiedSnap.exists
+                ? freshQualifiedSnap.data()
+                : undefined;
 
               // Map collision check on fresh snapshot:
               if (freshMapData && freshMapData.orderId && freshMapData.orderId !== targetOrderId) {
                 return { mapConflict: freshMapData };
+              }
+              if (
+                freshQualifiedData &&
+                freshQualifiedData.orderId &&
+                freshQualifiedData.orderId !== targetOrderId
+              ) {
+                return { mapConflict: freshQualifiedData };
               }
 
               // Terminal state check on fresh snapshot (prevents regressing concurrent DELIVERED):
@@ -1855,7 +1960,9 @@ export async function handleDispatchWebhook(
                   event !== "DELIVERED" &&
                   storedScope &&
                   storedScope === normalizeProviderOrderId(providerOrderId) &&
+                  freshOrder.lastProviderEventAtMs != null &&
                   Number.isFinite(storedClock) &&
+                  storedClock > 0 &&
                   eventTs < storedClock
                 ) {
                   return { alreadyBound: true as const, staleProviderEvent: true as const, freshOrder };
@@ -1960,19 +2067,19 @@ export async function handleDispatchWebhook(
                 cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, targetOrderId);
               }
 
-              // Write map + order TOGETHER in transaction:
-              tx.set(
-                mapDocRef,
-                {
-                  orderId: targetOrderId,
-                  provider,
-                  generation: pending.generation,
-                  status: "dispatched",
-                  boundAt: FieldValue.serverTimestamp(),
-                  updatedAt: FieldValue.serverTimestamp(),
-                },
-                { merge: true }
-              );
+              // Write both legacy and provider-qualified maps + order TOGETHER in transaction:
+              const bindingPayload = {
+                orderId: targetOrderId,
+                provider,
+                generation: pending.generation,
+                status: "dispatched",
+                boundAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              };
+              tx.set(mapDocRef, bindingPayload, { merge: true });
+              if (qualifiedMapRef.path !== mapDocRef.path) {
+                tx.set(qualifiedMapRef, bindingPayload, { merge: true });
+              }
 
               tx.set(
                 targetOrderRef,
@@ -2050,6 +2157,7 @@ export async function handleDispatchWebhook(
                   orderId: targetOrderId,
                   providerOrderId,
                   boundProvider: outcome.foreignProvider,
+                  callbackProvider: provider,
                   rawEvent: rawEvent || null,
                   reason: "order_id_conflict",
                 },
@@ -2063,26 +2171,6 @@ export async function handleDispatchWebhook(
             if (outcome?.terminal) {
               log(`correlated callback for already terminal order ${targetOrderId} ignored (no regression)`);
               await markProcessed();
-              return;
-            }
-
-            if (outcome?.foreignProvider) {
-              log(`foreign provider takeover rejected: pending is ${outcome.foreignProvider}, callback is ${provider}`);
-              await parkDispatchEvent(
-                provider,
-                parkId,
-                {
-                  orderId: targetOrderId,
-                  providerOrderId,
-                  boundProvider: outcome.foreignProvider,
-                  callbackProvider: provider,
-                  rawEvent: rawEvent || null,
-                  reason: "order_id_conflict",
-                },
-                `${provider} webhook foreign provider takeover rejected — no state flipped`,
-                "high"
-              );
-              await markParked("order_id_conflict");
               return;
             }
 
@@ -2448,7 +2536,9 @@ export async function handleDispatchWebhook(
         // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
         // stale; terminal/containment are re-checked BEFORE this clock guard.
         const clockDecides =
+          freshOrder.lastProviderEventAtMs != null &&
           Number.isFinite(stored) &&
+          stored > 0 &&
           Boolean(storedScope) &&
           Boolean(clockDispatchOrderId) &&
           storedScope === clockDispatchOrderId;

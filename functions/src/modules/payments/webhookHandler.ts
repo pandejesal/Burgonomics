@@ -3098,7 +3098,12 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             currentPendingId && currentPendingId !== refundId
               ? Number(ledger[currentPendingId]) || 0
               : 0;
-          const keepOtherPendingIdentity = otherPendingReservedPaise > 0;
+          const keepOtherPendingIdentity =
+            !!currentPendingId &&
+            currentPendingId !== refundId &&
+            (otherPendingReservedPaise > 0 ||
+              (typeof data?.refundId === "string" &&
+                data.refundId.trim() === currentPendingId));
 
           // PROVEN PROCESSED money only. `refundLedger` and `refundedTotalPaise`
           // (hence `nextTotal`) also carry NON-TERMINAL pending reservations:
@@ -3148,7 +3153,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                 : hasCapture
                   ? "refunded"
                   : "partially_refunded",
-              refundId,
+              ...(keepOtherPendingIdentity ? {} : { refundId }),
               refundAmount: nextTotal / 100,
               refundedTotalPaise: nextTotal,
               refundLedger: ledger,

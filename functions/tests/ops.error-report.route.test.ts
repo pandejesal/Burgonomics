@@ -81,10 +81,12 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { app } from "../src/index";
+import express from "express";
 import {
   ERROR_REPORT_MAX_BODY_BYTES,
   ERROR_REPORT_RATE_LIMIT_MAX,
   errorReportSchema,
+  registerErrorReportRoute,
   templateServerRoutePath,
 } from "../src/modules/ops/errorReportRoute";
 
@@ -151,6 +153,12 @@ describe("errorReportSchema & templateServerRoutePath", () => {
       "auth/network-request-failed",
       "auth/requires-recent-login",
       "firestore/unavailable",
+      "appCheck/throttled",
+      "app-check/fetch-status-error",
+      "messaging/permission-blocked",
+      "installations/request-failed",
+      "analytics/invalid-config",
+      "remote-config/fetch-client-network",
       "permission-denied",
       "PERMISSION_DENIED",
       "deadline-exceeded",
@@ -587,5 +595,126 @@ describe("POST /api/error-report route (real Express app)", () => {
     expect(appCheckStart).toBeGreaterThan(-1);
     expect(indexSrc.slice(appCheckStart, appCheckEnd)).not.toContain('"/api/error-report"');
     expect(indexSrc).toContain("registerErrorReportRoute(app);");
+  });
+});
+
+describe("POST /api/error-report under Cloud Functions v2 functions-framework pre-parsing", () => {
+  let server: Server;
+  let baseUrl: string;
+  let mode: "raw_and_string" | "string_only" | "object_and_raw" = "raw_and_string";
+  let overrideBody: unknown = null;
+  let overrideRawBody: Buffer | undefined = undefined;
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeAll(async () => {
+    const ffApp = express();
+    ffApp.use((req, _res, next) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        const asReq = req as express.Request & { _body?: boolean; rawBody?: Buffer };
+        asReq._body = true;
+        if (mode === "raw_and_string") {
+          asReq.rawBody = overrideRawBody ?? raw;
+          asReq.body = overrideBody ?? raw.toString("utf8");
+        } else if (mode === "string_only") {
+          asReq.rawBody = undefined;
+          asReq.body = overrideBody ?? raw.toString("utf8");
+        } else {
+          asReq.rawBody = overrideRawBody ?? raw;
+          asReq.body = overrideBody ?? JSON.parse(raw.toString("utf8"));
+        }
+        next();
+      });
+    });
+    registerErrorReportRoute(ffApp);
+    server = ffApp.listen(0, "127.0.0.1");
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("listening", () => resolveListen());
+      server.once("error", rejectListen);
+    });
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  beforeEach(() => {
+    mode = "raw_and_string";
+    overrideBody = null;
+    overrideRawBody = undefined;
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  });
+
+  it("accepts pre-parsed text/plain sendBeacon string with req.rawBody and req._body=true", async () => {
+    const payload = JSON.stringify(validPayload({ code: "app-check/fetch-status-error" }));
+    const res = await fetch(`${baseUrl}/api/error-report`, {
+      method: "POST",
+      headers: { "content-type": "text/plain;charset=UTF-8" },
+      body: payload,
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(warnSpy.mock.calls[0]?.[0]))).toMatchObject({
+      event: "client.browser_error",
+      code: "app-check/fetch-status-error",
+    });
+  });
+
+  it("accepts pre-parsed JSON string even when req.rawBody is absent", async () => {
+    mode = "string_only";
+    const res = await fetch(`${baseUrl}/api/error-report`, {
+      method: "POST",
+      headers: { "content-type": "text/plain;charset=UTF-8" },
+      body: JSON.stringify(validPayload({ code: "messaging/permission-blocked" })),
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ ok: true });
+  });
+
+  it("enforces ERROR_REPORT_MAX_BODY_BYTES on pre-parsed string and rawBody (including multibyte UTF-8)", async () => {
+    mode = "string_only";
+    // Simulate a pre-parsed string exceeding 2048 UTF-8 bytes even with no Content-Length mismatch.
+    overrideBody = JSON.stringify(validPayload({ code: "é".repeat(1025) }));
+    const strRes = await fetch(`${baseUrl}/api/error-report`, {
+      method: "POST",
+      headers: { "content-type": "text/plain;charset=UTF-8" },
+      body: "{}",
+    });
+    expect(strRes.status).toBe(413);
+    expect(await strRes.json()).toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+
+    mode = "object_and_raw";
+    overrideRawBody = Buffer.alloc(ERROR_REPORT_MAX_BODY_BYTES + 1, 0x20);
+    overrideBody = validPayload();
+    const rawRes = await fetch(`${baseUrl}/api/error-report`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(rawRes.status).toBe(413);
+    expect(await rawRes.json()).toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+  });
+
+  it("rejects empty and malformed pre-parsed strings with 400 INVALID_JSON", async () => {
+    mode = "string_only";
+    for (const bad of ["", "{broken"]) {
+      overrideBody = bad;
+      const res = await fetch(`${baseUrl}/api/error-report`, {
+        method: "POST",
+        headers: { "content-type": "text/plain;charset=UTF-8" },
+        body: "{}",
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: "INVALID_JSON" });
+    }
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 });

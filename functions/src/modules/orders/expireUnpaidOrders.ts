@@ -743,19 +743,28 @@ async function processExpirableDoc(
           );
           break;
         }
-        const blockingPayment =
-          payments.find((payment) => payment?.status === "captured") ||
-          payments.find((payment) => payment?.status === "authorized");
-        if (blockingPayment) {
+        const capturedPayment = payments.find((payment) => payment?.status === "captured");
+        if (capturedPayment) {
           authorizedOrCaptured = true;
           blockedCapture = {
             razorpayOrderId,
             razorpayPaymentId:
-              typeof blockingPayment?.id === "string" ? blockingPayment.id : null,
-            gatewayStatus:
-              typeof blockingPayment?.status === "string" ? blockingPayment.status : null,
+              typeof capturedPayment?.id === "string" ? capturedPayment.id : null,
+            gatewayStatus: "captured",
           };
           break;
+        }
+        const authorizedPayment = payments.find((payment) => payment?.status === "authorized");
+        if (authorizedPayment && !blockedCapture) {
+          // Keep scanning remaining bound gateway orders so a later captured
+          // payment always wins over an earlier authorized hold.
+          authorizedOrCaptured = true;
+          blockedCapture = {
+            razorpayOrderId,
+            razorpayPaymentId:
+              typeof authorizedPayment?.id === "string" ? authorizedPayment.id : null,
+            gatewayStatus: "authorized",
+          };
         }
       }
     }

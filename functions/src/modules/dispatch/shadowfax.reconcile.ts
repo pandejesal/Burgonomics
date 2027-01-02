@@ -198,8 +198,13 @@ function riderFromPull(data: any): {
   }
   const loc = rider.rider_location;
   // ZERO-FAKE: only a genuine in-range pair is a courier position.
-  const lat = typeof loc?.lat === "number" ? loc.lat : Number(loc?.latitude);
-  const lng = typeof loc?.lng === "number" ? loc.lng : Number(loc?.longitude);
+  const parseCoord = (v: unknown): number => {
+    if (typeof v === "number") return v;
+    if (typeof v === "string" && v.trim() !== "") return Number(v);
+    return NaN;
+  };
+  const lat = parseCoord(loc?.lat ?? loc?.latitude);
+  const lng = parseCoord(loc?.lng ?? loc?.longitude);
   if (
     Number.isFinite(lat) &&
     Number.isFinite(lng) &&
@@ -265,6 +270,35 @@ export function buildShadowfaxPollPatch(
   if (canonical === "ALLOTTED") {
     // Already on the road: a pull ALLOTTED is older news. No rewind.
     if (deliveryStatus === "in_transit" || deliveryStatus === "delivered") return null;
+    if (
+      current.delivery?.status === "at_pickup" ||
+      deliveryStatus === "at_pickup" ||
+      current.riderArrivedAtStore === true
+    ) {
+      const backfill: Record<string, any> = {};
+      if (rider.name && !current.riderName) backfill.riderName = rider.name;
+      if (rider.phone && !current.riderPhone) backfill.riderPhone = rider.phone;
+      const deliveryBackfill: Record<string, any> = {};
+      if (backfill.riderName && !current.delivery?.riderName) deliveryBackfill.riderName = backfill.riderName;
+      if (backfill.riderPhone && !current.delivery?.riderPhone) deliveryBackfill.riderPhone = backfill.riderPhone;
+      if (Object.keys(backfill).length === 0 && Object.keys(locationPatch).length === 0) {
+        return null;
+      }
+      return {
+        ...backfill,
+        ...(Object.keys(deliveryBackfill).length > 0 || Object.keys(locationPatch).length > 0
+          ? { delivery: withDeliveryMirror(current, { ...deliveryBackfill, ...locationPatch }) }
+          : {}),
+        dispatchAcceptOverdue: false,
+        dispatchAcceptOverdueAtMs: null,
+        dispatchAcceptOverdueProvider: null,
+        shadowfaxLastPulledStatus: status,
+        shadowfaxPolledAt: nowTs,
+        shadowfaxPollCount: 0,
+        shadowfaxLastPollError: null,
+        updatedAt: nowTs,
+      };
+    }
     const hasRider = !!(rider.name || rider.phone);
     return {
       ...riderPatch,

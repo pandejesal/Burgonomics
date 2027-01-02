@@ -405,6 +405,10 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     // The mock stores the delete sentinel rather than removing keys.
     expect(savedDocs["orders/order_b2s1_1"].awaitingCapturePaymentId).toBe("MOCK_DELETE");
     expect(savedDocs["orders/order_b2s1_1"].awaitingCaptureSince).toBe("MOCK_DELETE");
+    // Nested map write (not a literal dotted key inside set(..., { merge: true })).
+    expect(savedDocs["orders/order_b2s1_1"]["payment.awaitingCapturePaymentId"]).toBeUndefined();
+    expect(savedDocs["orders/order_b2s1_1"].payment?.awaitingCapturePaymentId).toBe("MOCK_DELETE");
+    expect(savedDocs["orders/order_b2s1_1"].payment?.status).toBe("completed");
   });
 
   it("rejects a payment bound to a different gateway order", async () => {

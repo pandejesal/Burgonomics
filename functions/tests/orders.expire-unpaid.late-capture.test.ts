@@ -601,4 +601,38 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
       restore();
     }
   });
+
+  it("keeps checking remaining bound gateway orders when an earlier one is authorized so a later captured payment wins", async () => {
+    savedDocs["orders/ord_auth_then_cap"] = abandoned("ord_auth_then_cap", {
+      payment: { method: "online", status: "pending", razorpayOrderId: "rzp_first_auth" },
+    });
+    savedDocs["payment_intents/intent_first"] = {
+      orderId: "ord_auth_then_cap",
+      razorpayOrderId: "rzp_first_auth",
+      amountPaise: 25000,
+    };
+    savedDocs["payment_intents/intent_second"] = {
+      orderId: "ord_auth_then_cap",
+      razorpayOrderId: "rzp_second_cap",
+      amountPaise: 25000,
+    };
+    control.razorpayPayments["rzp_first_auth"] = {
+      items: [{ id: "pay_auth_1", order_id: "rzp_first_auth", status: "authorized", amount: 25000 }],
+    };
+    control.razorpayPayments["rzp_second_cap"] = {
+      items: [{ id: "pay_cap_2", order_id: "rzp_second_cap", status: "captured", amount: 25000 }],
+    };
+    try {
+      const stats = await expireAbandonedUnpaidOrders();
+      expect(stats.cancelled).toBe(0);
+      expect(stats.skippedAuthorized).toBe(1);
+      expect(savedDocs["orders/ord_auth_then_cap"].unpaidExpiryBlockedCapture).toMatchObject({
+        razorpayOrderId: "rzp_second_cap",
+        razorpayPaymentId: "pay_cap_2",
+        gatewayStatus: "captured",
+      });
+    } finally {
+      restore();
+    }
+  });
 });

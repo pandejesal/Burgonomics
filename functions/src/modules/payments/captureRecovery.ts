@@ -2949,7 +2949,6 @@ function oldestAnchorAgeMs(order: Record<string, any>, nowMs: number): number | 
     extractEpochMs(order?.onlineDraft?.createdAtMs),
     extractEpochMs(order?.placedAt),
     extractEpochMs(order?.createdAt),
-    extractEpochMs(order?.updatedAt),
   ].filter((v): v is number => v !== null);
   if (candidates.length === 0) return null;
   const newestStart = Math.max(...candidates);
@@ -3032,11 +3031,32 @@ async function recoverBlockedAndPendingOnlineCaptures(
       withDeadline,
     } = await import("./recheckPayment");
 
-    const binding = await collectBoundGatewayOrderIds(db, orderId, order);
+    let bindingGatewayOrderIds: string[] = [];
+    let bindingUnavailableErr: any = null;
+    try {
+      const binding = await collectBoundGatewayOrderIds(db, orderId, order);
+      bindingGatewayOrderIds = binding.gatewayOrderIds;
+    } catch (err: any) {
+      if (err?.code !== "RECHECK_BINDING_UNAVAILABLE") throw err;
+      if (source !== "blocked_capture_recovery") throw err;
+      bindingUnavailableErr = err;
+    }
+    // When an order exceeds collectBoundGatewayOrderIds' fan-out cap (>5 intents),
+    // Lane B1 still probes the marker and order-level gateway IDs directly so a
+    // captured payment can recover without wedging the scan cursor.
+    const directGatewayOrderIds = bindingUnavailableErr
+      ? [
+          markerGatewayOrderId,
+          typeof order?.payment?.razorpayOrderId === "string"
+            ? order.payment.razorpayOrderId.trim()
+            : "",
+          typeof order?.razorpayOrderId === "string" ? order.razorpayOrderId.trim() : "",
+        ]
+      : [markerGatewayOrderId];
     const candidateGatewayOrders = [
-      ...(markerGatewayOrderId ? [markerGatewayOrderId] : []),
-      ...binding.gatewayOrderIds,
-    ].filter((id, idx, arr) => !!id && arr.indexOf(id) === idx);
+      ...directGatewayOrderIds,
+      ...bindingGatewayOrderIds,
+    ].filter((id, idx, arr): id is string => !!id && arr.indexOf(id) === idx);
 
     const allPayments: any[] = [];
     const gatewayOrderHintByPayment = new WeakMap<object, string>();
@@ -3089,6 +3109,7 @@ async function recoverBlockedAndPendingOnlineCaptures(
 
     if (capturedPayments.length === 0) {
       if (fetchError) throw fetchError;
+      if (bindingUnavailableErr) throw bindingUnavailableErr;
       if (source === "blocked_capture_recovery") {
         const refundedPayment = allPayments.find(
           (p) => String(p?.status ?? "").trim().toLowerCase() === "refunded"
@@ -3282,6 +3303,23 @@ async function recoverBlockedAndPendingOnlineCaptures(
         });
       } catch (err: any) {
         stats.failed += 1;
+        if (err?.code === "RECHECK_BINDING_UNAVAILABLE") {
+          console.warn(
+            `[Capture Recovery] blocked-capture binding unavailable for order ${orderId} — advancing cursor past it to prevent lane wedge:`,
+            err?.message || err
+          );
+          await captureErrorSnapshot(
+            {
+              source: "payments",
+              severity: "high",
+              message: `Blocked-capture recovery skipped order ${orderId} due to RECHECK_BINDING_UNAVAILABLE (>5 gateway intents or unreadable intent binding); cursor advanced to prevent lane starvation`,
+              orderId,
+              errorStack: err?.stack,
+            },
+            { snapshotId: `err_blocked_capture_binding_${orderId}` }
+          ).catch(() => undefined);
+          continue;
+        }
         blockedFailedIds.add(orderId);
         console.warn(
           `[Capture Recovery] blocked-capture recovery failed for order ${orderId} — retried next tick:`,
@@ -3343,7 +3381,14 @@ async function recoverBlockedAndPendingOnlineCaptures(
       const nestedPaymentStatus = String(order?.payment?.status ?? "pending")
         .trim()
         .toLowerCase();
-      if (topPaymentStatus !== "pending" || nestedPaymentStatus !== "pending") continue;
+      const isRecoverableDraftStatus = (status: string) =>
+        status === "pending" || status === "failed";
+      if (
+        !isRecoverableDraftStatus(topPaymentStatus) ||
+        !isRecoverableDraftStatus(nestedPaymentStatus)
+      ) {
+        continue;
+      }
 
       const paymentStarted =
         order?.onlineDraft?.paymentStarted === true || hasAnyGatewayOrderOrPaymentId(order);
@@ -3370,6 +3415,23 @@ async function recoverBlockedAndPendingOnlineCaptures(
         });
       } catch (err: any) {
         stats.failed += 1;
+        if (err?.code === "RECHECK_BINDING_UNAVAILABLE") {
+          console.warn(
+            `[Capture Recovery] pending-draft binding unavailable for ${orderId} — advancing cursor past it to prevent lane wedge:`,
+            err?.message || err
+          );
+          await captureErrorSnapshot(
+            {
+              source: "payments",
+              severity: "medium",
+              message: `Pending-draft capture recovery skipped order ${orderId} due to RECHECK_BINDING_UNAVAILABLE (>5 gateway intents or unreadable intent binding); cursor advanced to prevent lane starvation`,
+              orderId,
+              errorStack: err?.stack,
+            },
+            { snapshotId: `err_pending_draft_binding_${orderId}` }
+          ).catch(() => undefined);
+          continue;
+        }
         placedFailedIds.add(orderId);
         console.warn(
           `[Capture Recovery] pending-draft capture recovery failed for ${orderId}:`,

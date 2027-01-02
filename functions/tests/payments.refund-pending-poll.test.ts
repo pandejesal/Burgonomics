@@ -627,4 +627,216 @@ describe("pollPendingGatewayRefunds & captureRecovery webhookless refund settlem
     expect(h.docs.get("unmatched_payments/ump_term_pay_dup_1").status).toBe("auto_refunded");
     expect(h.docs.get("orders/ord_prim")).toBeUndefined();
   });
+
+  it("does NOT close captureFulfillment or lateCaptureRefundRetry on a partial or mismatched refund", async () => {
+    const { orderId, paymentId, refundId } = seedPendingRefundOrder("ord_partial_gate", {
+      capturedPaise: 50000,
+      refundPaise: 15000,
+      gateState: "refund_pending",
+    });
+    const seeded = h.docs.get(`orders/${orderId}`);
+    h.docs.set(`orders/${orderId}`, {
+      ...seeded,
+      // Explicitly names a DIFFERENT refund id on the gate & retry lane.
+      captureFulfillment: { ...seeded.captureFulfillment, refundId: "rfnd_other_full" },
+      lateCaptureRefundRetry: {
+        state: "refund_pending",
+        razorpayPaymentId: paymentId,
+        pendingRefundId: "rfnd_other_full",
+      },
+    });
+    h.docs.set(`unmatched_payments/ump_gate_${paymentId}`, {
+      orderId,
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      reason: "capture_stall",
+    });
+    h.refundFetchResults[refundId] = {
+      id: refundId,
+      payment_id: paymentId,
+      amount: 15000,
+      currency: "INR",
+      status: "processed",
+    };
+
+    await pollPendingGatewayRefunds();
+    const afterNamed = h.docs.get(`orders/${orderId}`);
+    expect(afterNamed.captureFulfillmentState).toBe("refund_pending");
+    expect(afterNamed.captureFulfillment.state).toBe("refund_pending");
+    expect(afterNamed.lateCaptureRefundRetry.state).toBe("refund_pending");
+    expect(h.docs.get(`unmatched_payments/ump_gate_${paymentId}`).status).toBe("needs_review");
+
+    // Also when gate.refundId / pendingRefundId are absent and refund is partial.
+    const o2 = seedPendingRefundOrder("ord_partial_noid", {
+      capturedPaise: 50000,
+      refundPaise: 15000,
+      gateState: "refund_pending",
+    });
+    const s2 = h.docs.get(`orders/${o2.orderId}`);
+    const { refundId: _drop, ...gateNoId } = s2.captureFulfillment;
+    h.docs.set(`orders/${o2.orderId}`, {
+      ...s2,
+      captureFulfillment: gateNoId,
+      lateCaptureRefundRetry: {
+        state: "refund_pending",
+        razorpayPaymentId: o2.paymentId,
+      },
+    });
+    h.refundFetchResults[o2.refundId] = {
+      id: o2.refundId,
+      payment_id: o2.paymentId,
+      amount: 15000,
+      currency: "INR",
+      status: "processed",
+    };
+    await pollPendingGatewayRefunds();
+    const afterNoId = h.docs.get(`orders/${o2.orderId}`);
+    expect(afterNoId.captureFulfillmentState).toBe("refund_pending");
+    expect(afterNoId.lateCaptureRefundRetry.state).toBe("refund_pending");
+  });
+
+  it("preserves an unreserved accepted pending refund identity when another refund settles", async () => {
+    const { orderId, paymentId, refundId } = seedPendingRefundOrder("ord_keep_unreserved", {
+      capturedPaise: 50000,
+      refundPaise: 20000,
+      refundId: "rfnd_A",
+    });
+    const seeded = h.docs.get(`orders/${orderId}`);
+    h.docs.set(`orders/${orderId}`, {
+      ...seeded,
+      // Refund B was accepted without a ledger reservation (`refundId` matches `refundPendingGatewayId`).
+      refundPendingGatewayId: "rfnd_B",
+      refundId: "rfnd_B",
+      refundLedger: { rfnd_A: 20000 },
+      refundObligation: { status: "IN_FLIGHT", gatewayRefundId: refundId },
+    });
+    h.refundFetchResults[refundId] = {
+      id: refundId,
+      payment_id: paymentId,
+      amount: 20000,
+      currency: "INR",
+      status: "processed",
+    };
+
+    await pollPendingGatewayRefunds();
+    const order = h.docs.get(`orders/${orderId}`);
+    expect(order.refundPendingGatewayId).toBe("rfnd_B");
+    expect(order.refundId).toBe("rfnd_B");
+    expect(order.refundStatus).toBe("refund_pending");
+    expect(order.payment.refundStatus).toBe("pending");
+    expect(order.refundObligation.status).toBe("IN_FLIGHT");
+  });
+
+  it("validates entity fields, zero-amount processed refunds, and pending state transactionally in duplicate_capture_refunds", async () => {
+    // Mismatched currency / payment_id / zero processed amount must skip cleanly.
+    h.docs.set("duplicate_capture_refunds/pay_dup_cur", {
+      orderId: "ord_d1",
+      paymentId: "pay_dup_cur",
+      state: "pending",
+      refundId: "rfnd_dup_cur",
+      amountPaise: 25000,
+    });
+    h.refundFetchResults["rfnd_dup_cur"] = {
+      id: "rfnd_dup_cur",
+      payment_id: "pay_dup_cur",
+      amount: 25000,
+      currency: "USD",
+      status: "processed",
+    };
+    h.docs.set("duplicate_capture_refunds/pay_dup_zero", {
+      orderId: "ord_d2",
+      paymentId: "pay_dup_zero",
+      state: "pending",
+      refundId: "rfnd_dup_zero",
+      amountPaise: 25000,
+    });
+    h.refundFetchResults["rfnd_dup_zero"] = {
+      id: "rfnd_dup_zero",
+      payment_id: "pay_dup_zero",
+      amount: 0,
+      currency: "INR",
+      status: "processed",
+    };
+    h.docs.set("duplicate_capture_refunds/pay_dup_paymm", {
+      orderId: "ord_d3",
+      paymentId: "pay_dup_paymm",
+      state: "pending",
+      refundId: "rfnd_dup_paymm",
+      amountPaise: 25000,
+    });
+    h.refundFetchResults["rfnd_dup_paymm"] = {
+      id: "rfnd_dup_paymm",
+      payment_id: "pay_DIFFERENT",
+      amount: 25000,
+      currency: "INR",
+      status: "processed",
+    };
+    // Concurrently resolved before poll's transaction runs.
+    h.docs.set("duplicate_capture_refunds/pay_dup_race", {
+      orderId: "ord_d4",
+      paymentId: "pay_dup_race",
+      state: "pending",
+      refundId: "rfnd_dup_race",
+      amountPaise: 25000,
+    });
+    h.docs.set("unmatched_payments/ump_term_pay_dup_race", {
+      status: "resolved_by_staff",
+    });
+    const origRunTx = h.db.runTransaction;
+    h.refundFetchResults["rfnd_dup_race"] = {
+      id: "rfnd_dup_race",
+      payment_id: "pay_dup_race",
+      amount: 25000,
+      currency: "INR",
+      status: "processed",
+    };
+    h.db.runTransaction = async (fn: any) => {
+      const race = h.docs.get("duplicate_capture_refunds/pay_dup_race");
+      if (race?.state === "pending") {
+        h.docs.set("duplicate_capture_refunds/pay_dup_race", { ...race, state: "manual_required" });
+      }
+      return origRunTx(fn);
+    };
+
+    try {
+      const stats = await pollPendingGatewayRefunds();
+      expect(stats.dupCapSettled).toBe(0);
+      expect(stats.stillPending).toBe(0);
+      expect(stats.skipped).toBe(4);
+      expect(h.docs.get("duplicate_capture_refunds/pay_dup_cur").state).toBe("pending");
+      expect(h.docs.get("duplicate_capture_refunds/pay_dup_zero").state).toBe("pending");
+      expect(h.docs.get("duplicate_capture_refunds/pay_dup_paymm").state).toBe("pending");
+      expect(h.docs.get("unmatched_payments/ump_term_pay_dup_race").status).toBe(
+        "resolved_by_staff"
+      );
+      expect(
+        h.snapshots.some((s) => s.snapshotId === "err_dupcap_poll_amt_pay_dup_zero_rfnd_dup_zero")
+      ).toBe(true);
+    } finally {
+      h.db.runTransaction = origRunTx;
+    }
+  });
+
+  it("does not increment failedReleased when releaseFailedRefund returns already_released", async () => {
+    const { orderId, paymentId, refundId } = seedPendingRefundOrder("ord_fail_noop");
+    // Already absent from refundLedger & status not refund_pending — simulate a stale query result.
+    const seeded = h.docs.get(`orders/${orderId}`);
+    h.docs.set(`orders/${orderId}`, {
+      ...seeded,
+      refundLedger: {},
+      refundedTotalPaise: 0,
+      refundFailedReleasedEvents: { [`poll_${refundId}`]: true },
+    });
+    h.refundFetchResults[refundId] = {
+      id: refundId,
+      payment_id: paymentId,
+      amount: 50000,
+      currency: "INR",
+      status: "failed",
+    };
+
+    const stats = await pollPendingGatewayRefunds();
+    expect(stats.failedReleased).toBe(0);
+    expect(stats.skipped).toBe(1);
+  });
 });

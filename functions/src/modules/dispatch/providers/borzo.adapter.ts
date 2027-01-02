@@ -120,10 +120,11 @@ export function deriveBorzoTotalWeightKg(order?: Record<string, any>): number {
     }
   }
 
-  if (totalQty <= 0) return Math.round(minKg * 100) / 100;
+  const minInt = Math.max(1, Math.ceil(minKg));
+  const maxInt = Math.max(minInt, Math.floor(maxKg));
+  if (totalQty <= 0) return minInt;
   const rawWeightKg = totalQty * perItemKg;
-  const clamped = Math.min(maxKg, Math.max(minKg, rawWeightKg));
-  return Math.round(clamped * 100) / 100;
+  return Math.min(maxInt, Math.max(minInt, Math.ceil(rawWeightKg)));
 }
 
 /**
@@ -431,6 +432,9 @@ export function classifyBorzoError(
   );
   if (codes.some((code) => BORZO_NON_RETRYABLE_ACCOUNT_CODES.has(code))) {
     (err as any).nonRetryableAccountFailure = true;
+  }
+  if (codes.includes("order_cannot_be_canceled")) {
+    (err as any).statusCode = 409;
   }
   return err;
 }
@@ -893,7 +897,9 @@ export const borzoAdapter: ProviderAdapter = {
       borzoWarningCodes(res.data).includes("order_is_duplicate");
     if (duplicateCode && !accepted) {
       throw borzoBookAmbiguous(
-        "Borzo create-order was refused as order_is_duplicate: Borzo may already hold an order for this client_order_id - do not book another courier; reconcile by client_order_id before any rebook"
+        "Borzo create-order was refused as order_is_duplicate: Borzo may already hold an order for this client_order_id - do not book another courier; reconcile by client_order_id before any rebook",
+        undefined,
+        namedOrderId ?? undefined
       );
     }
     // A NON-SUCCESS create-order that still names an order is the same

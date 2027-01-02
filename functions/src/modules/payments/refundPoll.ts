@@ -268,17 +268,60 @@ async function settlePolledProcessedRefund(args: {
       !Array.isArray(data.captureFulfillment)
         ? (data.captureFulfillment as Record<string, any>)
         : null;
+    const matchesRefundTarget = (
+      targetRefundId: unknown,
+      targetPaymentId: unknown,
+      allowPaymentFallback: boolean
+    ): boolean => {
+      const trimmedTargetRefundId = nonEmptyString(targetRefundId);
+      if (trimmedTargetRefundId) {
+        return trimmedTargetRefundId === refundId;
+      }
+      return (
+        allowPaymentFallback &&
+        recordedPaymentId !== "" &&
+        nonEmptyString(targetPaymentId) === recordedPaymentId
+      );
+    };
+    const ledgerPre =
+      data.refundLedger &&
+      typeof data.refundLedger === "object" &&
+      !Array.isArray(data.refundLedger)
+        ? (data.refundLedger as Record<string, any>)
+        : {};
+    const currentPendingIdPre = nonEmptyString(data?.refundPendingGatewayId);
+    const keepOtherPendingPre =
+      !!currentPendingIdPre &&
+      currentPendingIdPre !== refundId &&
+      ((Number(ledgerPre[currentPendingIdPre]) || 0) > 0 ||
+        nonEmptyString(data?.refundId) === currentPendingIdPre);
+    const capturedPaisePre =
+      Number(data?.payment?.capturedAmountPaise) ||
+      Number(data?.["payment.capturedAmountPaise"]) ||
+      0;
+    const hasCapturePre = Number.isFinite(capturedPaisePre) && capturedPaisePre > 0;
+    const processedPre = processedRefundMap(priorProcessed, refundId, amountPaise);
+    const processedTotalPre = Object.keys(processedPre).reduce(
+      (sum, id) => sum + Math.max(Number(processedPre[id]) || 0, Number(ledgerPre[id]) || 0),
+      0
+    );
+    const fullyRefundedPre =
+      hasCapturePre &&
+      (Object.keys(priorProcessed).length > 0 || amountPaise > 0) &&
+      processedTotalPre >= capturedPaisePre &&
+      !keepOtherPendingPre;
     const gatePendingPre =
       !!rawGatePre &&
       (rawGatePre.state === "refund_pending" || rawGatePre.state === "refund_failed") &&
-      (rawGatePre.refundId === refundId ||
-        (recordedPaymentId !== "" && rawGatePre.paymentId === recordedPaymentId));
+      matchesRefundTarget(rawGatePre.refundId, rawGatePre.paymentId, fullyRefundedPre);
     const retryPendingPre =
       data?.lateCaptureRefundRetry &&
       typeof data.lateCaptureRefundRetry === "object" &&
-      (data.lateCaptureRefundRetry.pendingRefundId === refundId ||
-        (recordedPaymentId !== "" &&
-          data.lateCaptureRefundRetry.razorpayPaymentId === recordedPaymentId)) &&
+      matchesRefundTarget(
+        data.lateCaptureRefundRetry.pendingRefundId,
+        data.lateCaptureRefundRetry.razorpayPaymentId,
+        fullyRefundedPre
+      ) &&
       data.lateCaptureRefundRetry.state !== "refunded";
     if (
       prevProcessedAmount >= amountPaise &&
@@ -378,13 +421,26 @@ async function settlePolledProcessedRefund(args: {
       currentPendingId && currentPendingId !== refundId
         ? Number(ledger[currentPendingId]) || 0
         : 0;
-    const keepOtherPendingIdentity = otherPendingReservedPaise > 0;
+    // Mirror razorpay.service.ts: keep another open pending identity even when
+    // its gateway echo was missing/0 (no ledger reservation yet).
+    const keepOtherPendingIdentity =
+      !!currentPendingId &&
+      currentPendingId !== refundId &&
+      (otherPendingReservedPaise > 0 ||
+        nonEmptyString(data?.refundId) === currentPendingId);
 
     const processedTotalPaise = Object.keys(processedMap).reduce(
       (sum, id) =>
         sum + Math.max(Number(processedMap[id]) || 0, Number(ledger[id]) || 0),
       0
     );
+    const hasProcessedMap =
+      Object.keys(priorProcessed).length > 0 || amountPaise > 0;
+    const fullyRefunded =
+      hasCapture &&
+      hasProcessedMap &&
+      processedTotalPaise >= capturedPaise &&
+      !keepOtherPendingIdentity;
 
     const settledStatusWord =
       hasCapture && nextTotal < capturedPaise
@@ -393,7 +449,8 @@ async function settlePolledProcessedRefund(args: {
           ? "refunded"
           : "partially_refunded";
 
-    // Sync compensation/late-capture lane if this refund belongs to it.
+    // Sync compensation/late-capture lane only when this refund matches its
+    // named refundId, or (when no refundId is recorded) settles the full capture.
     const rawGate =
       data?.captureFulfillment &&
       typeof data.captureFulfillment === "object" &&
@@ -403,15 +460,16 @@ async function settlePolledProcessedRefund(args: {
     const gateMatchesThisRefund =
       !!rawGate &&
       (rawGate.state === "refund_pending" || rawGate.state === "refund_failed") &&
-      (rawGate.refundId === refundId ||
-        (recordedPaymentId !== "" && rawGate.paymentId === recordedPaymentId));
+      matchesRefundTarget(rawGate.refundId, rawGate.paymentId, fullyRefunded);
 
     const retryMatchesThisRefund =
       data?.lateCaptureRefundRetry &&
       typeof data.lateCaptureRefundRetry === "object" &&
-      (data.lateCaptureRefundRetry.pendingRefundId === refundId ||
-        (recordedPaymentId !== "" &&
-          data.lateCaptureRefundRetry.razorpayPaymentId === recordedPaymentId)) &&
+      matchesRefundTarget(
+        data.lateCaptureRefundRetry.pendingRefundId,
+        data.lateCaptureRefundRetry.razorpayPaymentId,
+        fullyRefunded
+      ) &&
       data.lateCaptureRefundRetry.state !== "refunded";
 
     await queueRefundCorrectionInTx(tx, orderId, data, refundId, processedMap);
@@ -425,7 +483,7 @@ async function settlePolledProcessedRefund(args: {
       orderRef,
       {
         refundStatus: keepOtherPendingIdentity ? "refund_pending" : settledStatusWord,
-        refundId,
+        ...(keepOtherPendingIdentity ? {} : { refundId }),
         refundAmount: nextTotal / 100,
         refundedTotalPaise: nextTotal,
         refundLedger: ledger,
@@ -571,13 +629,6 @@ async function settlePolledProcessedRefund(args: {
     }
 
     const recipientUid = nonEmptyString(data?.customerId) || nonEmptyString(data?.userId);
-    const hasProcessedMap =
-      Object.keys(priorProcessed).length > 0 || amountPaise > 0;
-    const fullyRefunded =
-      hasCapture &&
-      hasProcessedMap &&
-      processedTotalPaise >= capturedPaise &&
-      !keepOtherPendingIdentity;
 
     return {
       missingOrder: false as const,
@@ -934,7 +985,11 @@ export async function pollPendingGatewayRefunds(
               freshOrderSnap && freshOrderSnap.exists ? freshOrderSnap.data() : order
             );
           }
-          stats.failedReleased += 1;
+          if (release.outcome === "released") {
+            stats.failedReleased += 1;
+          } else {
+            stats.skipped += 1;
+          }
         } else {
           stats.stillPending += 1;
         }
@@ -1018,24 +1073,87 @@ export async function pollPendingGatewayRefunds(
           failedDupIds.add(paymentId);
           continue;
         }
-        const status = nonEmptyString(refundEntity.status).toLowerCase();
-        const amountPaise = Math.round(Number(refundEntity.amount) || Number(data.amountPaise) || 0);
-        const claimRef = doc.ref || db.collection(DUPLICATE_CAPTURE_REFUND_COLLECTION).doc(paymentId);
-        if (status === "processed" && amountPaise > 0) {
-          await claimRef.set(
+        const entityId = nonEmptyString(refundEntity.id);
+        if (entityId && entityId !== refundId) {
+          stats.skipped += 1;
+          continue;
+        }
+        const currency = nonEmptyString(refundEntity.currency).toUpperCase();
+        if (currency && currency !== "INR") {
+          await captureErrorSnapshot(
             {
-              state: "processed",
-              refundId,
-              amountPaise,
-              leaseUntilMs: null,
-              updatedAtMs: nowMs,
+              source: "payments",
+              severity: "high",
+              message: `Polled duplicate-capture refund ${refundId} for payment ${paymentId} has non-INR currency ${currency} — manual review required`,
+              orderId: nonEmptyString(data.orderId) || undefined,
+              razorpayPaymentId: paymentId,
             },
-            { merge: true }
-          );
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_term_${paymentId}`)
-            .set(
+            { snapshotId: `err_dupcap_poll_currency_${paymentId}_${refundId}` }
+          ).catch(() => undefined);
+          stats.skipped += 1;
+          continue;
+        }
+        const entityPaymentId = nonEmptyString(refundEntity.payment_id);
+        if (entityPaymentId && entityPaymentId !== paymentId) {
+          await captureErrorSnapshot(
+            {
+              source: "payments",
+              severity: "high",
+              message: `Polled duplicate-capture refund ${refundId} payment_id ${entityPaymentId} does not match payment ${paymentId} — manual review required`,
+              orderId: nonEmptyString(data.orderId) || undefined,
+              razorpayPaymentId: paymentId,
+            },
+            { snapshotId: `err_dupcap_poll_mismatch_${paymentId}_${refundId}` }
+          ).catch(() => undefined);
+          stats.skipped += 1;
+          continue;
+        }
+        const status = nonEmptyString(refundEntity.status).toLowerCase();
+        const rawEntityAmount = refundEntity.amount;
+        const amountPaise =
+          rawEntityAmount !== undefined && rawEntityAmount !== null
+            ? Math.round(Number(rawEntityAmount))
+            : Math.round(Number(data.amountPaise) || 0);
+        const claimRef = doc.ref || db.collection(DUPLICATE_CAPTURE_REFUND_COLLECTION).doc(paymentId);
+        const umpRef = db.collection("unmatched_payments").doc(`ump_term_${paymentId}`);
+        if (status === "processed") {
+          if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+            await captureErrorSnapshot(
+              {
+                source: "payments",
+                severity: "high",
+                message: `Polled processed duplicate-capture refund ${refundId} for payment ${paymentId} has missing/zero amount — manual review required`,
+                orderId: nonEmptyString(data.orderId) || undefined,
+                razorpayPaymentId: paymentId,
+              },
+              { snapshotId: `err_dupcap_poll_amt_${paymentId}_${refundId}` }
+            ).catch(() => undefined);
+            stats.skipped += 1;
+            continue;
+          }
+          const applied = await (db as any).runTransaction(async (tx: any) => {
+            const freshSnap = await tx.get(claimRef);
+            if (!freshSnap?.exists) return false;
+            const fresh = (freshSnap.data() || {}) as Record<string, any>;
+            if (
+              nonEmptyString(fresh.state) !== "pending" ||
+              nonEmptyString(fresh.refundId) !== refundId
+            ) {
+              return false;
+            }
+            tx.set(
+              claimRef,
+              {
+                state: "processed",
+                refundId,
+                amountPaise,
+                leaseUntilMs: null,
+                updatedAtMs: nowMs,
+              },
+              { merge: true }
+            );
+            tx.set(
+              umpRef,
               {
                 status: "auto_refunded",
                 resolutionState: "auto_refunded",
@@ -1050,22 +1168,34 @@ export async function pollPendingGatewayRefunds(
               },
               { merge: true }
             );
-          stats.dupCapSettled += 1;
+            return true;
+          });
+          if (applied) stats.dupCapSettled += 1;
+          else stats.skipped += 1;
         } else if (status === "failed") {
-          await claimRef.set(
-            {
-              state: "manual_required",
-              refundId,
-              lastErrorCode: "gateway_refund_failed_poll",
-              leaseUntilMs: null,
-              updatedAtMs: nowMs,
-            },
-            { merge: true }
-          );
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_term_${paymentId}`)
-            .set(
+          const applied = await (db as any).runTransaction(async (tx: any) => {
+            const freshSnap = await tx.get(claimRef);
+            if (!freshSnap?.exists) return false;
+            const fresh = (freshSnap.data() || {}) as Record<string, any>;
+            if (
+              nonEmptyString(fresh.state) !== "pending" ||
+              nonEmptyString(fresh.refundId) !== refundId
+            ) {
+              return false;
+            }
+            tx.set(
+              claimRef,
+              {
+                state: "manual_required",
+                refundId,
+                lastErrorCode: "gateway_refund_failed_poll",
+                leaseUntilMs: null,
+                updatedAtMs: nowMs,
+              },
+              { merge: true }
+            );
+            tx.set(
+              umpRef,
               {
                 reason: DUPLICATE_CAPTURE_PARK_REASON,
                 status: "needs_review",
@@ -1081,14 +1211,20 @@ export async function pollPendingGatewayRefunds(
               },
               { merge: true }
             );
-          await captureErrorSnapshot({
-            source: "payments",
-            severity: "high",
-            message: `Second-capture refund ${refundId} for payment ${paymentId} FAILED at gateway (detected on poll) — manual refund required`,
-            orderId: nonEmptyString(data.orderId) || undefined,
-            razorpayPaymentId: paymentId,
-          }).catch(() => undefined);
-          stats.dupCapFailed += 1;
+            return true;
+          });
+          if (applied) {
+            await captureErrorSnapshot({
+              source: "payments",
+              severity: "high",
+              message: `Second-capture refund ${refundId} for payment ${paymentId} FAILED at gateway (detected on poll) — manual refund required`,
+              orderId: nonEmptyString(data.orderId) || undefined,
+              razorpayPaymentId: paymentId,
+            }).catch(() => undefined);
+            stats.dupCapFailed += 1;
+          } else {
+            stats.skipped += 1;
+          }
         } else {
           stats.stillPending += 1;
         }

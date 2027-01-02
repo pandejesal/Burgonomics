@@ -971,6 +971,40 @@ describe("a known in-flight refund is counted against the capture", () => {
     expect(requestDocFor(requestA)).toMatchObject({ status: "completed", refundId: legacyA });
     expect(requestDocFor(requestB)).toMatchObject({ status: "pending", refundId: legacyB });
   });
+
+  it("preserves an unreserved accepted pending refund identity when another refund settles via webhook", async () => {
+    const orderId = "ord_pl_unreserved_b";
+    const refundA = "rfnd_unres_a";
+    const refundB = "rfnd_unres_b";
+    const paymentId = seedOrder(orderId, {
+      refundedTotalPaise: 20000,
+      // Refund B was accepted with missing/zero echo — no ledger reservation yet.
+      refundLedger: { [refundA]: 20000 },
+      refundStatus: "refund_pending",
+      refundPendingGatewayId: refundB,
+      refundId: refundB,
+      payment: {
+        status: "completed",
+        razorpayPaymentId: "pay_ord_pl_unreserved_b",
+        capturedAmountPaise: CAPTURE_PAISE,
+        refundStatus: "pending",
+      },
+      refundObligation: {
+        status: "IN_FLIGHT",
+        gatewayRefundId: refundB,
+      },
+    });
+
+    const outcome = await deliverRefundProcessed("evt_pl_unres_a", refundA, paymentId, 20000);
+    expect(outcome.statusCode).toBe(200);
+
+    const order = orderOf(orderId);
+    expect(order.refundPendingGatewayId).toBe(refundB);
+    expect(order.refundId).toBe(refundB);
+    expect(order.refundStatus).toBe("refund_pending");
+    expect(order.payment.refundStatus).toBe("pending");
+    expect(order.refundObligation.status).toBe("IN_FLIGHT");
+  });
 });
 
 // ---------------------------------------------------------------------------

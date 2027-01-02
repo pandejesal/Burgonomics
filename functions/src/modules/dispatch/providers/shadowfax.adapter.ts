@@ -342,8 +342,10 @@ export async function markShadowfaxDispatchReady(clientOrderId: string, timestam
 function paidFlag(ctx: DispatchQuoteContext): string {
   // Launch policy: no courier collects cash. A server-owned cash order is
   // therefore prepaid to the courier ("true"); a verified zero due has nothing
-  // to collect. Payable cash never reaches a booking (shared guard), and a
-  // gateway order keeps its own completed-status rule.
+  // to collect. Pre-order quotes (no ctx.order) also send "true" on this
+  // prepaid-only launch. Payable cash never reaches a booking (shared guard),
+  // and an explicit unpaid/COD order context keeps "false".
+  if (!ctx.order) return "true";
   if (isServerCashOrder(ctx.order)) return "true";
   const status = String(ctx.order?.paymentStatus || "").toLowerCase();
   return status === "completed" || status === "paid" ? "true" : "false";
@@ -812,8 +814,8 @@ export const shadowfaxAdapter: ProviderAdapter = {
       // Real identity, or empty. A fabricated placeholder name would be promoted
       // to a customer-visible `status: "rider_assigned"` (dispatch.router.ts);
       // empty keeps the dispatch `pending` until ALLOTTED fills the real rider.
-      riderName: rider.name || payload?.rider_name || "",
-      riderPhone: rider.contact_number || rider.phone || payload?.rider_contact || "",
+      riderName: rider.rider_name || rider.name || payload?.rider_name || "",
+      riderPhone: rider.rider_phone || rider.contact_number || rider.phone || payload?.rider_contact || "",
       riderVehicleNumber:
         rider.vehicle_number || payload?.rider_vehicle || "",
       // Sanitised per candidate, first VALID one wins: an unsafe first field

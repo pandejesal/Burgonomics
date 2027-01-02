@@ -39,6 +39,7 @@ import { whatsappConsentFields } from "../notifications/whatsappConsent";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
 import { petpoojaCatalogMappingGap } from "../products/petpoojaMapping";
+import { isTransientDatastoreError } from "../../core/utils/firestoreErrors";
 
 /**
  * Server-owned online order draft. The client sends only catalogue selections
@@ -223,6 +224,116 @@ function requestHash(input: CreateOnlineDraftRequest, actorUid: string): string 
   return digest({ actorUid, ...identity, items: identity.items.map(({ notes: _lineNote, ...item }) => item) });
 }
 
+async function validateAndLoadOrderProducts(
+  tx: any,
+  args: {
+    items: CreateOnlineDraftRequest["items"];
+    branchId: string;
+    linkedRestId: string | null | undefined;
+  }
+): Promise<{ products: Map<string, SnapshotProduct>; lines: PricingLineItem[] }> {
+  const { items, branchId, linkedRestId } = args;
+  const products = new Map<string, SnapshotProduct>();
+  const lines: PricingLineItem[] = [];
+  // Batched, deduped cart read — one round trip for the whole basket
+  // instead of one per line. Reads still precede every write.
+  const productIds = dedupeDocIds(items.map((item) => item.productId));
+  const productSnapshots = await getAllInTx(
+    tx,
+    productIds.map((productId) => db.collection("products").doc(productId))
+  );
+  const productsById = snapshotsById(productIds, productSnapshots);
+  for (const item of items) {
+    const snapshot = productsById.get(item.productId);
+    const product = snapshot?.data();
+    if (
+      !snapshot?.exists ||
+      !product ||
+      product.branchId !== branchId ||
+      product.inStock !== true ||
+      // Availability is a triplet (stockVersionTrigger.PRODUCT_STOCK_FIELDS):
+      // Partner ANDs inStock/isAvailable/available, and a staff 86 can be
+      // recorded in a sibling flag alone (`inStock:true, isAvailable:false`).
+      // Checking inStock alone would sell a marked-sold-out item.
+      product.isAvailable === false ||
+      product.available === false ||
+      // POS tombstones beat a stale `inStock: true` from menuSyncWebhook
+      // (soldOutTimer.scheduler isPosDelisted parity).
+      product.delistedFromPos === true ||
+      product.ghostRetired === true ||
+      product.deleted === true ||
+      typeof product.price !== "number" ||
+      !Number.isFinite(product.price) ||
+      product.price < 0 ||
+      product.price > 100000 ||
+      typeof product.name !== "string" ||
+      !product.name.trim() ||
+      product.priceAvailable === false
+    ) {
+      throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");
+    }
+    const mappingGap = petpoojaCatalogMappingGap({
+      productId: item.productId,
+      product,
+      branchId,
+      linkedRestId,
+    });
+    if (mappingGap) {
+      throw new OnlineDraftError(
+        409,
+        "ITEM_UNAVAILABLE",
+        "An item in your cart can't be sent to the kitchen right now. Please remove it and try again."
+      );
+    }
+    products.set(item.productId, {
+      price: product.price,
+      inStock: true,
+      delistedFromPos: false,
+      ghostRetired: false,
+      deleted: false,
+      customizations: product.customizations,
+    });
+    lines.push({
+      id: item.productId,
+      productId: item.productId,
+      name: product.name,
+      price: product.price,
+      quantity: item.quantity,
+      ...(item.customizations ? { customizations: item.customizations as any } : {}),
+      ...(item.modifiers ? { modifiers: item.modifiers as any } : {}),
+      ...(item.notes ? { notes: item.notes } : {}),
+    });
+  }
+  return { products, lines };
+}
+
+function buildCustomerLines(
+  orderId: string,
+  resolvedStoreId: string,
+  lines: PricingLineItem[],
+  products: Map<string, SnapshotProduct>
+) {
+  return lines.map((line, index) => {
+    const product = products.get(String(line.productId || line.id));
+    return {
+      lineId: `line_online_${orderId}_${index + 1}`,
+      id: String(line.productId || line.id),
+      productId: String(line.productId || line.id),
+      storeId: resolvedStoreId,
+      name: line.name,
+      unitPrice: product
+        ? applyCatalogBasePrice(line, Number(product.price), product.customizations)
+        : Number(line.price) || 0,
+      price: Number(line.price) || 0,
+      quantity: line.quantity,
+      modifiers: line.modifiers ?? [],
+      availability: "available",
+      ...(line.customizations ? { customizations: line.customizations } : {}),
+      ...((line as any).notes ? { notes: (line as any).notes } : {}),
+    };
+  });
+}
+
 const draftAttemptRef = (uid: string, attemptId: string) =>
   db.collection("online_checkout_attempts").doc(digest([uid, attemptId]));
 
@@ -312,43 +423,55 @@ async function rebindFreshDeliveryQuote(
     dropLng: order.deliveryAddress?.lng ?? order.address?.lng,
   });
 
-  // Re-price with the fresh quote's fee using the SAME engine and branch/coupon
-  // inputs as the normal draft path, so the draft receipt the customer sees is
-  // already the amount `createPaymentOrder` charges for `freshQuoteId`.
+  // Re-price with the fresh quote's fee using the SAME storefront-open gate,
+  // product validation, engine and branch/coupon inputs as the normal draft
+  // path, so the draft receipt and stored line items stay consistent with what
+  // `createPaymentOrder` charges for `freshQuoteId`.
   // All tx reads MUST finish before `releaseBoundDeliveryQuote` (its tx.set is
   // the first write; Firestore forbids reads after a write).
+  const storeLookupId =
+    typeof order.storeId === "string" && order.storeId ? order.storeId : input.storeId;
+  let storeData: Record<string, any> | null = null;
+  let resolvedStoreId = storeLookupId;
+  for (const collection of ["stores", "admin_stores"] as const) {
+    const snapshot = await tx.get(db.collection(collection).doc(storeLookupId));
+    if (snapshot.exists) {
+      storeData = snapshot.data() || {};
+      resolvedStoreId =
+        typeof snapshot.id === "string" && snapshot.id ? snapshot.id : storeLookupId;
+      break;
+    }
+  }
+  if (!storeData) {
+    throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
+  }
+  const { branchId: linkedBranch, restId: linkedRestId } = await resolveStoreOutletIds(
+    resolvedStoreId,
+    storeData,
+    tx
+  );
+  if (!linkedBranch || linkedBranch !== branchId) {
+    throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to that branch.");
+  }
+  assertStorefrontOpenAndMatching(
+    { ...storeData, id: resolvedStoreId },
+    resolvedStoreId,
+    branchId,
+    linkedBranch
+  );
   const branchSnap = await tx.get(db.collection("branches").doc(branchId));
   if (!branchSnap.exists) throw new OnlineDraftError(503, "BRANCH_UNAVAILABLE", "Branch configuration is unavailable.");
-  const branchConfig = branchConfigFromDoc(branchSnap.data() || {}, branchId);
-  const products = new Map<string, SnapshotProduct>();
-  const lines: PricingLineItem[] = [];
-  const productIds = dedupeDocIds(input.items.map((item) => item.productId));
-  const productSnapshots = await getAllInTx(
-    tx,
-    productIds.map((productId) => db.collection("products").doc(productId))
-  );
-  const productsById = snapshotsById(productIds, productSnapshots);
-  for (const item of input.items) {
-    const product = productsById.get(item.productId)?.data();
-    if (product) {
-      products.set(item.productId, {
-        price: product.price,
-        inStock: product.inStock,
-        delistedFromPos: product.delistedFromPos === true,
-        ghostRetired: product.ghostRetired === true,
-        deleted: product.deleted === true,
-        customizations: product.customizations,
-      });
-    }
-    lines.push({
-      id: item.productId, productId: item.productId, name: String(product?.name || item.productId),
-      price: Number(product?.price) || 0,
-      quantity: item.quantity,
-      ...(item.customizations ? { customizations: item.customizations as any } : {}),
-      ...(item.modifiers ? { modifiers: item.modifiers as any } : {}),
-      ...(item.notes ? { notes: item.notes } : {}),
-    });
+  const branch = branchSnap.data() || {};
+  if (staffCloseOverrideInForce(storeData, branch)) {
+    throw new OnlineDraftError(409, STORE_CLOSED, "This outlet is closed right now.");
   }
+  const branchConfig = branchConfigFromDoc(branch, branchId);
+  const { products, lines } = await validateAndLoadOrderProducts(tx, {
+    items: input.items,
+    branchId,
+    linkedRestId,
+  });
+  const customerLines = buildCustomerLines(input.orderId, resolvedStoreId, lines, products);
   const couponCode = order.couponCode ? String(order.couponCode).trim().toUpperCase() : undefined;
   let coupon: any = null;
   if (couponCode) {
@@ -387,13 +510,19 @@ async function rebindFreshDeliveryQuote(
     packingFee: totals.packagingFee,
     currency: "INR",
   };
-  const updatedOrder = { ...order, deliveryQuoteId: freshQuoteId, pricing: customerTotals };
+  const updatedOrder = {
+    ...order,
+    items: customerLines,
+    deliveryQuoteId: freshQuoteId,
+    pricing: customerTotals,
+  };
   const storedReceipt = receiptOf(updatedOrder, false);
 
   const timestamp = FieldValue.serverTimestamp();
   const reboundHash = requestHash(input, actorUid);
   tx.set(quoteRef, { usedByOrderId: input.orderId, usedAt: timestamp }, { merge: true });
   tx.update(db.collection("orders").doc(input.orderId), {
+    items: customerLines,
     deliveryQuoteId: freshQuoteId,
     checkoutFingerprint: reboundHash,
     // Keep every stored money copy in step (same fields createPaymentOrder's
@@ -673,54 +802,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
       if (staffCloseOverrideInForce(storeData, branch)) throw new OnlineDraftError(409, STORE_CLOSED, "This outlet is closed right now.");
       const branchConfig = branchConfigFromDoc(branch, branchId);
 
-      const products = new Map<string, SnapshotProduct>();
-      const lines: PricingLineItem[] = [];
-      // Batched, deduped cart read — one round trip for the whole basket
-      // instead of one per line. Reads still precede every write.
-      const productIds = dedupeDocIds(input.items.map((item) => item.productId));
-      const productSnapshots = await getAllInTx(
-        tx,
-        productIds.map((productId) => db.collection("products").doc(productId))
-      );
-      const productsById = snapshotsById(productIds, productSnapshots);
-      for (const item of input.items) {
-        const snapshot = productsById.get(item.productId);
-        const product = snapshot?.data();
-        if (!snapshot?.exists || !product || product.branchId !== branchId || product.inStock !== true ||
-            // Availability is a triplet (stockVersionTrigger.PRODUCT_STOCK_FIELDS):
-            // Partner ANDs inStock/isAvailable/available, and a staff 86 can be
-            // recorded in a sibling flag alone (`inStock:true, isAvailable:false`).
-            // Checking inStock alone would sell a marked-sold-out item.
-            product.isAvailable === false || product.available === false ||
-            // POS tombstones beat a stale `inStock: true` from menuSyncWebhook
-            // (soldOutTimer.scheduler isPosDelisted parity).
-            product.delistedFromPos === true || product.ghostRetired === true || product.deleted === true ||
-            typeof product.price !== "number" || !Number.isFinite(product.price) || product.price < 0 ||
-            product.price > 100000 || typeof product.name !== "string" || !product.name.trim() || product.priceAvailable === false) {
-          throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");
-        }
-        const mappingGap = petpoojaCatalogMappingGap({
-          productId: item.productId,
-          product,
-          branchId,
-          linkedRestId,
-        });
-        if (mappingGap) {
-          throw new OnlineDraftError(
-            409,
-            "ITEM_UNAVAILABLE",
-            "An item in your cart can't be sent to the kitchen right now. Please remove it and try again."
-          );
-        }
-        products.set(item.productId, { price: product.price, inStock: true, customizations: product.customizations });
-        lines.push({
-          id: item.productId, productId: item.productId, name: product.name, price: product.price,
-          quantity: item.quantity,
-          ...(item.customizations ? { customizations: item.customizations as any } : {}),
-          ...(item.modifiers ? { modifiers: item.modifiers as any } : {}),
-          ...(item.notes ? { notes: item.notes } : {}),
-        });
-      }
+      const { products, lines } = await validateAndLoadOrderProducts(tx, {
+        items: input.items,
+        branchId,
+        linkedRestId,
+      });
 
       let address: Record<string, any> | undefined;
       let serverDeliveryFee: number | undefined;
@@ -780,22 +866,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         if (!evaluation.eligible) throw new OnlineDraftError(400, evaluation.reason, evaluation.message);
       }
 
-      const customerLines = lines.map((line, index) => {
-        const product = products.get(String(line.productId || line.id));
-        return {
-          lineId: `line_online_${input.orderId}_${index + 1}`,
-          id: String(line.productId || line.id), productId: String(line.productId || line.id),
-          storeId: resolvedStoreId,
-          name: line.name,
-          unitPrice: product ? applyCatalogBasePrice(line, Number(product.price), product.customizations) : Number(line.price) || 0,
-          price: Number(line.price) || 0,
-          quantity: line.quantity,
-          modifiers: line.modifiers ?? [],
-          availability: "available",
-          ...(line.customizations ? { customizations: line.customizations } : {}),
-          ...((line as any).notes ? { notes: (line as any).notes } : {}),
-        };
-      });
+      const customerLines = buildCustomerLines(input.orderId, resolvedStoreId, lines, products);
       const customerTotals = {
         ...totals,
         subtotal: totals.foodSubtotal,
@@ -893,6 +964,9 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
     if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode < 500 && code) {
       throw new OnlineDraftError(statusCode, code, (error as any)?.message || "Online draft refused.");
     }
-    throw new OnlineDraftError(503, "ONLINE_DRAFT_UNAVAILABLE", "Online checkout is temporarily unavailable.");
+    if (isTransientDatastoreError(error)) {
+      throw new OnlineDraftError(503, "ONLINE_DRAFT_UNAVAILABLE", "Online checkout is temporarily unavailable.");
+    }
+    throw error;
   }
 }

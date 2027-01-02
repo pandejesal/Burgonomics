@@ -93,6 +93,7 @@ vi.mock("../src/modules/payments/razorpayClient", () => ({
 }));
 
 import { assertServerOnlineDraft, createOnlineDraft } from "../src/modules/orders/createOnlineDraft";
+import { handleCreateOnlineDraft } from "../src/modules/orders/createOnlineDraftRoute";
 import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 
@@ -228,5 +229,64 @@ describe("online draft quote rebind receipt consistency", () => {
 
     const payment = await pay();
     expect(payment.amountPaise).toBe(first.amountPaise);
+  });
+
+  it("refuses closed store or sibling-flag 86'd / cross-branch items during quote rebind, and refreshes item prices when catalog moved", async () => {
+    await createOnlineDraft(CUSTOMER, request({ deliveryQuoteId: QA }));
+    h.docs.set(`delivery_fee_quotes/${QA}`, { ...h.docs.get(`delivery_fee_quotes/${QA}`), expiresAt: 1 });
+    seedQuote(QB, { fee: 45 });
+
+    // Closed storefront must refuse rebind.
+    h.docs.set("stores/s1", { ...h.docs.get("stores/s1"), isOpen: false });
+    await expect(createOnlineDraft(CUSTOMER, request({ deliveryQuoteId: QB }))).rejects.toMatchObject({
+      statusCode: 409,
+    });
+    h.docs.set("stores/s1", { ...h.docs.get("stores/s1"), isOpen: true });
+
+    // Sibling-flag 86 (`inStock: true, isAvailable: false`) must refuse rebind.
+    h.docs.set("products/p1", { ...h.docs.get("products/p1"), inStock: true, isAvailable: false });
+    await expect(createOnlineDraft(CUSTOMER, request({ deliveryQuoteId: QB }))).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ITEM_UNAVAILABLE",
+    });
+
+    // Cross-branch item must refuse rebind.
+    h.docs.set("products/p1", { ...h.docs.get("products/p1"), isAvailable: true, branchId: "branch_other" });
+    await expect(createOnlineDraft(CUSTOMER, request({ deliveryQuoteId: QB }))).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ITEM_UNAVAILABLE",
+    });
+
+    // Price change updates order.items[].unitPrice & price and keeps draft binding hash valid.
+    h.docs.set("products/p1", { ...h.docs.get("products/p1"), branchId: "branch_a", price: 120 });
+    const rebound = await createOnlineDraft(CUSTOMER, request({ deliveryQuoteId: QB }));
+    const order = h.docs.get(`orders/${ORDER}`);
+    expect(order.items[0].unitPrice).toBe(120);
+    expect(order.items[0].price).toBe(120);
+    expect(order.pricing.foodSubtotal).toBe(240);
+    expect(rebound.totals.foodSubtotal).toBe(240);
+    expect(() => assertServerOnlineDraft(order, ORDER, CUSTOMER)).not.toThrow();
+  });
+
+  it("rethrows non-transient errors so the route responds 500 instead of 503", async () => {
+    const origRunTx = h.db.runTransaction;
+    h.db.runTransaction = () => {
+      throw new TypeError("deterministic crash");
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const status = vi.fn().mockReturnThis();
+      const json = vi.fn();
+      await handleCreateOnlineDraft(
+        { user: { uid: CUSTOMER }, body: request({ deliveryQuoteId: QA }) } as any,
+        { status, json } as any
+      );
+      expect(status).toHaveBeenCalledWith(500);
+      expect(json).toHaveBeenCalledWith(expect.objectContaining({ code: "ONLINE_DRAFT_FAILED" }));
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      h.db.runTransaction = origRunTx;
+    }
   });
 });

@@ -416,7 +416,7 @@ describe("dispatchCancel remote Borzo cancellation contract", () => {
     expect(docOf("ord_brz_concurrent_guard").dispatchOrderId).toBe("55001122");
   });
 
-  it("NEVER calls remote Borzo cancel for missing id, in-house assignment, already-cancelled order, or delivered order", async () => {
+  it("NEVER calls remote Borzo cancel for missing id, in-house assignment, mock id, or delivered order", async () => {
     // 1. Missing Borzo providerOrderId (still an active dispatch claim).
     seedBorzoOrder("ord_brz_no_id", {
       dispatchOrderId: undefined,
@@ -438,16 +438,7 @@ describe("dispatchCancel remote Borzo cancellation contract", () => {
     const rMock = await dispatchCancel({ orderId: "ord_brz_mock_id", staffName: "Ops" });
     expect(rMock.providerCancel).toBe("manual-required");
 
-    // 4. Already-cancelled order (P1-E cleanup lane, live deliveryStatus sidecar).
-    seedBorzoOrder("ord_brz_already_cancelled_order", { status: "CANCELLED" });
-    const rCancelled = await dispatchCancel({
-      orderId: "ord_brz_already_cancelled_order",
-      staffName: "Ops",
-    });
-    expect(rCancelled.providerCancel).toBe("manual-required");
-    expect(docOf("ord_brz_already_cancelled_order").status).toBe("CANCELLED");
-
-    // 5. Delivered order stays locked upfront and makes zero provider calls.
+    // 4. Delivered order stays locked upfront and makes zero provider calls.
     seedBorzoOrder("ord_brz_delivered_lock", {
       deliveryStatus: "delivered",
       status: { code: "DELIVERED", kind: "completed", terminal: true },
@@ -458,6 +449,19 @@ describe("dispatchCancel remote Borzo cancellation contract", () => {
 
     expect(cancelCalls()).toHaveLength(0);
     expect(fetchCalls).toHaveLength(0);
+  });
+
+  it("remote-cancels Borzo on the cleanupOnly lane when the order is already CANCELLED with a live numeric booking", async () => {
+    seedBorzoOrder("ord_brz_already_cancelled_order", { status: "CANCELLED" });
+    fetchHandler = () => okJson(cancelSuccessBody());
+
+    const rCancelled = await dispatchCancel({
+      orderId: "ord_brz_already_cancelled_order",
+      staffName: "Ops",
+    });
+    expect(rCancelled.providerCancel).toBe("confirmed");
+    expect(docOf("ord_brz_already_cancelled_order").status).toBe("CANCELLED");
+    expect(cancelCalls()).toHaveLength(1);
   });
 });
 

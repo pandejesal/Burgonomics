@@ -720,6 +720,11 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         deliveryStatus: "delivered",
         deliveredAt: FieldValue.serverTimestamp(),
         deliveryVerifiedBy: "brand_override",
+        delivery: {
+          ...(freshOrder.delivery && typeof freshOrder.delivery === "object" ? freshOrder.delivery : {}),
+          status: "delivered",
+          deliveredAt: FieldValue.serverTimestamp(),
+        },
       });
     }
     // Brand-admin DELIVERED override on a COD delivery: branch callers are

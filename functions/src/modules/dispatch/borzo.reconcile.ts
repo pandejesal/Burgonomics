@@ -177,6 +177,13 @@ function extractBorzoStatusSignal(borzoOrder: any): {
   ) {
     return { rawStatus: orderRaw, scope: "order", event: orderEvent, deliveryObj };
   }
+  if (
+    deliveryEvent === null &&
+    isIgnoredDispatchEvent(deliveryRaw) &&
+    orderEvent === "DRIVER_ALLOCATED"
+  ) {
+    return { rawStatus: orderRaw, scope: "order", event: orderEvent, deliveryObj };
+  }
   if (deliveryRaw) {
     return {
       rawStatus: deliveryRaw,

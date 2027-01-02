@@ -2736,7 +2736,9 @@ app.post(
 // Retry-After so the client's retry lands after the claim settles.
 function dispatchErrorStatus(err: any): number {
   const known = [202, 400, 404, 409, 422, 502, 503];
-  return known.includes(err?.statusCode) ? err.statusCode : staffErrorStatus(err, 500);
+  if (known.includes(err?.statusCode)) return err.statusCode;
+  if (err?.name === "ProviderDispatchError") return 502;
+  return staffErrorStatus(err, 500);
 }
 
 function sendDispatchError(

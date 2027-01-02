@@ -2407,8 +2407,13 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
           }
         : {};
 
+    const nextGen =
+      (typeof d.dispatchGeneration === "number" && Number.isFinite(d.dispatchGeneration)
+        ? d.dispatchGeneration
+        : 0) + 1;
     tx.set(orderDoc.ref, {
       ...manualWrite,
+      dispatchGeneration: nextGen,
       ...restoreFromRiderCancelled,
       ...(mintedOtp
         ? { deliveryOtpHash: mintedOtp.deliveryOtpHash, deliveryOtpVersion: mintedOtp.deliveryOtpVersion }

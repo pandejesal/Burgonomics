@@ -122,16 +122,19 @@ describe("deriveBorzoTotalWeightKg (L9)", () => {
     expect(deriveBorzoTotalWeightKg({ items: [{ name: "Burger" }, { qty: 0 }, { quantity: -2 }] })).toBe(1);
   });
 
-  it("clamps small baskets to minimum 1 kg and sums multi-item quantities", () => {
+  it("clamps small baskets to minimum 1 kg and sums multi-item quantities to a ceiling integer", () => {
     expect(deriveBorzoTotalWeightKg({ items: [{ quantity: 1 }] })).toBe(1);
     expect(
       deriveBorzoTotalWeightKg({ items: [{ quantity: 3 }, { qty: 2 }] })
-    ).toBe(2.5);
+    ).toBe(3);
+    expect(
+      deriveBorzoTotalWeightKg({ items: [{ quantity: 3 }] })
+    ).toBe(2);
   });
 
-  it("rounds cleanly and clamps large baskets to the bike ceiling (20 kg default)", () => {
+  it("rounds up to an integer and clamps large baskets to the bike ceiling (20 kg default)", () => {
     process.env.BORZO_ITEM_WEIGHT_KG = "0.333";
-    expect(deriveBorzoTotalWeightKg({ items: [{ quantity: 4 }] })).toBe(1.33);
+    expect(deriveBorzoTotalWeightKg({ items: [{ quantity: 4 }] })).toBe(2);
     expect(deriveBorzoTotalWeightKg({ items: [{ quantity: 200 }] })).toBe(20);
   });
 
@@ -167,12 +170,12 @@ describe("Borzo wire payload weight & insurance posture (L9)", () => {
     const ctx = orderCtx([{ quantity: 4 }, { quantity: 3 }]);
     const quote = await borzoAdapter.quote(ctx);
     expect(quote.outcome).toBe("ok");
-    expect(sentBodies[0].total_weight_kg).toBe(3.5);
+    expect(sentBodies[0].total_weight_kg).toBe(4);
     expect(sentBodies[0].insurance_amount).toBeUndefined();
 
     const booked = await borzoAdapter.book({ ...ctx, quote });
     expect(booked.kind).toBe("booked");
-    expect(sentBodies[1].total_weight_kg).toBe(3.5);
+    expect(sentBodies[1].total_weight_kg).toBe(4);
     expect(sentBodies[1].insurance_amount).toBeUndefined();
   });
 

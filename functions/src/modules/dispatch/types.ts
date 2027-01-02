@@ -82,6 +82,7 @@ export interface ProviderQuoteFailure {
   provider: ProviderId;
   outcome: "not_serviced" | "transient_failure";
   error: string;
+  nonRetryableAccountFailure?: boolean;
 }
 
 export type ProviderQuoteOutcome = ProviderQuoteOk | ProviderQuoteFailure;

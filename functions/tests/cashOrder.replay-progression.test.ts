@@ -98,6 +98,7 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { createCashOrder } from "../src/modules/orders/createCashOrder";
+import { handleCreateCashOrder } from "../src/modules/orders/createCashOrderRoute";
 
 const CUSTOMER = "customer_a";
 const ORDER = "ord_cash_prog_1";
@@ -299,5 +300,74 @@ describe("cash order idempotent replay across kitchen progression", () => {
       code: "IDEMPOTENCY_CONFLICT",
     });
     expect(orderDocPaths()).toHaveLength(2);
+  });
+
+  it("canonicalizes nested customization/modifier key order in requestHashOf and rethrows non-transient crashes as 500", async () => {
+    h.docs.set("products/p1", {
+      ...h.docs.get("products/p1"),
+      customizations: [
+        {
+          id: "grp_1",
+          name: "Extras",
+          maxSelect: 2,
+          options: [
+            { id: "opt_1", name: "Cheese", price: 0 },
+            { id: "mod_1", name: "Spicy", price: 0 },
+          ],
+        },
+      ],
+    });
+    const first = await createCashOrder(
+      CUSTOMER,
+      baseInput({
+        orderId: "ord_cash_canon_1",
+        attemptId: "att_cash_canon_1",
+        items: [
+          {
+            productId: "p1",
+            quantity: 1,
+            customizations: [{ id: "opt_1", name: "Cheese", priceDelta: 0 }],
+            modifiers: [{ id: "mod_1", groupId: "grp_1", priceDelta: 0 }],
+          },
+        ],
+      })
+    );
+    const reordered = await createCashOrder(
+      CUSTOMER,
+      baseInput({
+        orderId: "ord_cash_canon_1",
+        attemptId: "att_cash_canon_1",
+        items: [
+          {
+            productId: "p1",
+            quantity: 1,
+            customizations: [{ priceDelta: 0, name: "Cheese", id: "opt_1" }],
+            modifiers: [{ priceDelta: 0, groupId: "grp_1", id: "mod_1" }],
+          },
+        ],
+      })
+    );
+    expect(reordered.replayed).toBe(true);
+    expect(reordered.orderId).toBe(first.orderId);
+
+    const origRunTx = h.db.runTransaction;
+    h.db.runTransaction = () => {
+      throw new TypeError("deterministic cash crash");
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const status = vi.fn().mockReturnThis();
+      const json = vi.fn();
+      await handleCreateCashOrder(
+        { user: { uid: CUSTOMER }, body: baseInput({ orderId: "ord_cash_crash" }) } as any,
+        { status, json } as any
+      );
+      expect(status).toHaveBeenCalledWith(500);
+      expect(json).toHaveBeenCalledWith(expect.objectContaining({ code: "CASH_ORDER_FAILED" }));
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      h.db.runTransaction = origRunTx;
+    }
   });
 });

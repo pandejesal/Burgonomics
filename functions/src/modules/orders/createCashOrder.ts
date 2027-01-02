@@ -43,6 +43,7 @@ import { posSyncQueueFields } from "../payments/posSyncQueue";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
 import { petpoojaCatalogMappingGap } from "../products/petpoojaMapping";
+import { isTransientDatastoreError } from "../../core/utils/firestoreErrors";
 
 /**
  * Counter-cash / pay-at-counter order creation (takeaway & dine-in only;
@@ -247,40 +248,60 @@ function assertOrderStillPlaced(order: Record<string, any> | null | undefined): 
   }
 }
 
+/** Recursively sorts map keys so reordered customization/modifier keys hash identically. */
+const canonicalize = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      out[key] = canonicalize((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
+};
+
+function requestHashPayload(input: CreateCashOrderRequest): Record<string, unknown> {
+  return {
+    orderId: input.attemptId ?? input.orderId,
+    ...(input.addressId ? { addressId: input.addressId } : {}),
+    ...(input.attemptId && input.tableNumber ? { tableNumber: input.tableNumber } : {}),
+    storeId: input.storeId ?? null,
+    branchId: input.branchId ?? null,
+    orderType: input.orderType,
+    items: input.items.map((item) => ({
+      productId: item.productId,
+      quantity: item.quantity,
+      customizations: item.customizations ?? null,
+      modifiers: item.modifiers ?? null,
+    })),
+    deliveryQuoteId: input.deliveryQuoteId ?? null,
+    // Identity is the SEMANTICS the pricing path uses, not the spelling the
+    // wire happened to carry: coupon codes are case-insensitive (stored and
+    // reserved upper-cased) and an absent/empty code — like a 0 tip, which
+    // the tip gate below treats exactly as no tip — is "none". Hashing the
+    // raw spellings made an honest retry that rebuilt the body with
+    // `SAVE10` (or dropped `tipAmount: 0`) answer IDEMPOTENCY_CONFLICT
+    // instead of replaying the receipt it already paid for.
+    couponCode: input.couponCode?.trim().toUpperCase() || null,
+    tipAmount: input.tipAmount && input.tipAmount > 0 ? input.tipAmount : null,
+    // Distinct receipt authority, without changing existing cash hashes.
+    ...(input.zeroDueOnly ? { zeroDueOnly: true } : {}),
+    // M4 privacy + reconfirmation: display-only fields (notes, contact,
+    // instructions, table) and the confirmation total are NOT identity. They
+    // are never persisted in the client replay record, so hashing them would
+    // break an honest retry after a PRICE_CHANGED reconfirmation.
+  };
+}
+
 /** Deterministic, order-independent hash of the request that created the doc. */
 function requestHashOf(input: CreateCashOrderRequest): string {
-  return digest(
-    JSON.stringify({
-      orderId: input.attemptId ?? input.orderId,
-      ...(input.addressId ? {addressId: input.addressId} : {}),
-      ...(input.attemptId && input.tableNumber ? {tableNumber:input.tableNumber} : {}),
-      storeId: input.storeId ?? null,
-      branchId: input.branchId ?? null,
-      orderType: input.orderType,
-      items: input.items.map((item) => ({
-        productId: item.productId,
-        quantity: item.quantity,
-        customizations: item.customizations ?? null,
-        modifiers: item.modifiers ?? null,
-      })),
-      deliveryQuoteId: input.deliveryQuoteId ?? null,
-      // Identity is the SEMANTICS the pricing path uses, not the spelling the
-      // wire happened to carry: coupon codes are case-insensitive (stored and
-      // reserved upper-cased) and an absent/empty code — like a 0 tip, which
-      // the tip gate below treats exactly as no tip — is "none". Hashing the
-      // raw spellings made an honest retry that rebuilt the body with
-      // `SAVE10` (or dropped `tipAmount: 0`) answer IDEMPOTENCY_CONFLICT
-      // instead of replaying the receipt it already paid for.
-      couponCode: input.couponCode?.trim().toUpperCase() || null,
-      tipAmount: input.tipAmount && input.tipAmount > 0 ? input.tipAmount : null,
-      // Distinct receipt authority, without changing existing cash hashes.
-      ...(input.zeroDueOnly ? { zeroDueOnly: true } : {}),
-      // M4 privacy + reconfirmation: display-only fields (notes, contact,
-      // instructions, table) and the confirmation total are NOT identity. They
-      // are never persisted in the client replay record, so hashing them would
-      // break an honest retry after a PRICE_CHANGED reconfirmation.
-    })
-  );
+  return digest(JSON.stringify(canonicalize(requestHashPayload(input))));
+}
+
+/** Legacy non-canonical hash retained for in-flight orders created prior to canonical key sorting. */
+function legacyRequestHashOf(input: CreateCashOrderRequest): string {
+  return digest(JSON.stringify(requestHashPayload(input)));
 }
 
 /**
@@ -318,6 +339,7 @@ export async function createCashOrder(
   if (!parsed.success) throw new CashOrderError(400, "INVALID_INPUT", "Invalid cash order request.");
   const input = parsed.data;
   const requestHash = requestHashOf(input);
+  const acceptedHashes = [requestHash, legacyRequestHashOf(input)];
   const orderRef = db.collection("orders").doc(input.orderId);
   const attemptRef = input.attemptId ? db.collection("cash_checkout_attempts").doc(digest(JSON.stringify([actorUid,input.attemptId]))) : null;
   const couponCode = input.couponCode?.trim().toUpperCase();
@@ -339,7 +361,7 @@ export async function createCashOrder(
           // order's receipt — bind the replay to the requested orderId.
           if (
             attempt.actorUid !== actorUid ||
-            attempt.requestHash !== requestHash ||
+            !acceptedHashes.includes(attempt.requestHash) ||
             !attempt.receipt ||
             // The RECEIPT handed back must itself name the requested order.
             // The old `(attempt.orderId ?? receipt.orderId)` test let a
@@ -369,7 +391,7 @@ export async function createCashOrder(
         if (!isOrderOwnedByCanonicalUid(existing, actorUid)) {
           throw new CashOrderError(403, "ORDER_NOT_OWNED", "This order belongs to a different account.");
         }
-        if (existing.cashRequestHash !== requestHash) {
+        if (!acceptedHashes.includes(existing.cashRequestHash)) {
           throw new CashOrderError(
             409,
             "IDEMPOTENCY_CONFLICT",
@@ -948,7 +970,10 @@ export async function createCashOrder(
       // A pricing/quote refusal carries its own typed code + message.
       throw new CashOrderError(statusCode, code, (error as any)?.message || "Cash order refused.");
     }
-    throw new CashOrderError(503, "CASH_ORDER_UNAVAILABLE", "Cash ordering is temporarily unavailable.");
+    if (isTransientDatastoreError(error)) {
+      throw new CashOrderError(503, "CASH_ORDER_UNAVAILABLE", "Cash ordering is temporarily unavailable.");
+    }
+    throw error;
   }
   return receipt;
 }

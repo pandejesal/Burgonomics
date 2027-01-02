@@ -4697,6 +4697,10 @@ async function finishVerifiedPayment(args: {
       fresh?.payment?.status === "awaiting_capture" ||
       fresh?.awaitingCapturePaymentId != null ||
       fresh?.awaitingCaptureSince != null;
+    const priorPaymentForRepair =
+      fresh?.payment && typeof fresh.payment === "object" && !Array.isArray(fresh.payment)
+        ? fresh.payment
+        : {};
     const awaitingRepairFields: Record<string, any> =
       alreadyCompleted && staleAwaitingMarker && !terminalCanceledOrRefunded
         ? {
@@ -4704,7 +4708,11 @@ async function finishVerifiedPayment(args: {
             "payment.status": "completed",
             awaitingCapturePaymentId: FieldValue.delete(),
             awaitingCaptureSince: FieldValue.delete(),
-            "payment.awaitingCapturePaymentId": FieldValue.delete(),
+            payment: {
+              ...priorPaymentForRepair,
+              status: "completed",
+              awaitingCapturePaymentId: FieldValue.delete(),
+            },
             updatedAt: FieldValue.serverTimestamp(),
           }
         : {};

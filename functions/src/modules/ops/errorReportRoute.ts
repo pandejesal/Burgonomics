@@ -34,7 +34,8 @@ const ERROR_ROUTE_MAX_LEN = 200;
 const ERROR_TS_MAX_LEN = 40;
 
 const HTTP_CODE_RE = /^HTTP [1-5]\d{2}$/;
-const FIREBASE_SDK_CODE_RE = /^(?:auth|firestore|storage|functions)\/[a-z][a-z0-9-]{0,47}$/;
+const FIREBASE_SDK_CODE_RE =
+  /^(?:auth|firestore|storage|functions|appCheck|app-check|messaging|installations|analytics|remote-config)\/[a-z][a-z0-9-]{0,47}$/;
 const GENERIC_CODE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const DISALLOWED_ID_CODE_PREFIX_RE = /^(?:ord|pay|cust)_/i;
 const LONG_DIGIT_RUN_RE = /\d{6,}/;
@@ -193,19 +194,33 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function handleErrorReport(req: Request, res: Response): void {
   try {
+    const rawBody = (req as Request & { rawBody?: unknown }).rawBody;
     const body = req.body;
+    // Cloud Functions v2 (functions-framework) pre-parses `text/plain` beacon
+    // bodies into a string `req.body` and sets `req._body = true` + `req.rawBody`
+    // before Express runs, so `express.raw` skips them. Parse from Buffer or
+    // string while always enforcing ERROR_REPORT_MAX_BODY_BYTES.
+    const rawBuffer = Buffer.isBuffer(body)
+      ? body
+      : Buffer.isBuffer(rawBody)
+        ? rawBody
+        : null;
     let candidate: unknown;
-    if (Buffer.isBuffer(body)) {
-      if (body.byteLength > ERROR_REPORT_MAX_BODY_BYTES) {
+    if (rawBuffer !== null || typeof body === "string") {
+      const byteLength =
+        rawBuffer !== null ? rawBuffer.byteLength : Buffer.byteLength(body, "utf8");
+      if (byteLength > ERROR_REPORT_MAX_BODY_BYTES) {
         res.status(413).json({ error: "Request body too large", code: "PAYLOAD_TOO_LARGE" });
         return;
       }
-      if (body.byteLength === 0) {
+      if (byteLength === 0) {
         res.status(400).json({ error: "Malformed JSON body", code: "INVALID_JSON" });
         return;
       }
       try {
-        candidate = JSON.parse(body.toString("utf8"));
+        candidate = JSON.parse(
+          rawBuffer !== null ? rawBuffer.toString("utf8") : body,
+        );
       } catch {
         res.status(400).json({ error: "Malformed JSON body", code: "INVALID_JSON" });
         return;

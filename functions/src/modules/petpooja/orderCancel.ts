@@ -967,25 +967,34 @@ function manualRequiredPatch(ack: PosCancelAck, reason?: string) {
  * our own id and the stored POS id. Any contradiction is `manual_required`
  * (terminal, alerted), never `cancelled`.
  */
-export async function recordPosCancelSuccessIfOwned(
+type RecordPosCancelSuccessResult = {
+  outcome: "recorded" | "manual_required" | "skipped" | "write_error";
+  reason?: string;
+};
+
+async function recordPosCancelSuccessIfOwnedDetailed(
   orderId: string,
   ack: PosCancelAck,
   claimedAtMs: number,
   sentRestId: string = ""
-): Promise<"recorded" | "manual_required" | "skipped" | "write_error"> {
+): Promise<RecordPosCancelSuccessResult> {
   const ref = db.collection("orders").doc(orderId);
   if (!db || typeof (db as any).runTransaction !== "function") {
     // Fail closed: a plain write could overwrite a newer claim. Distinct from
     // a lost lease ("skipped"): the caller must report a write error honestly.
-    return "write_error";
+    return { outcome: "write_error" };
   }
   try {
     return await (db as any).runTransaction(async (tx: any) => {
       const snap = await tx.get(ref);
       const order = (snap.exists ? snap.data() : undefined) as any;
-      if (!order) return "skipped" as const;
-      if (String(order.petpoojaCancelStatus || "") !== "processing") return "skipped" as const;
-      if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) return "skipped" as const;
+      if (!order) return { outcome: "skipped" as const };
+      if (String(order.petpoojaCancelStatus || "") !== "processing") {
+        return { outcome: "skipped" as const };
+      }
+      if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) {
+        return { outcome: "skipped" as const };
+      }
 
       const storedPosId = String(order.petpoojaOrderId || "").trim();
       const echoedPosId = String(ack.posOrderId || "").trim();
@@ -1012,26 +1021,44 @@ export async function recordPosCancelSuccessIfOwned(
         identityProblem = "it echoes our client reference as the POS order id, which cannot prove which ticket closed";
       }
       if (identityProblem) {
-        tx.set(ref, manualRequiredPatch(ack, identityProblem), { merge: true });
-        return "manual_required" as const;
+        const patch = manualRequiredPatch(ack, identityProblem);
+        tx.set(ref, patch, { merge: true });
+        return {
+          outcome: "manual_required" as const,
+          reason: patch.petpoojaCancelSkippedReason,
+        };
       }
 
       // Identity proof: a stored POS order id, or a different POS id echoed in
       // the ack. The vendor's ack for a body with orderID:"" is not proof.
       if (!storedPosId && !echoedPosId) {
-        tx.set(ref, manualRequiredPatch(ack), { merge: true });
-        return "manual_required" as const;
+        const patch = manualRequiredPatch(ack);
+        tx.set(ref, patch, { merge: true });
+        return {
+          outcome: "manual_required" as const,
+          reason: patch.petpoojaCancelSkippedReason,
+        };
       }
       tx.set(ref, cancelledPatch(ack), { merge: true });
-      return "recorded" as const;
+      return { outcome: "recorded" as const };
     });
   } catch (err: any) {
     logger.warn(
       `[Petpooja Cancel] acknowledged write failed for order ${orderId}:`,
       err?.message || err
     );
-    return "write_error";
+    return { outcome: "write_error" };
   }
+}
+
+export async function recordPosCancelSuccessIfOwned(
+  orderId: string,
+  ack: PosCancelAck,
+  claimedAtMs: number,
+  sentRestId: string = ""
+): Promise<"recorded" | "manual_required" | "skipped" | "write_error"> {
+  return (await recordPosCancelSuccessIfOwnedDetailed(orderId, ack, claimedAtMs, sentRestId))
+    .outcome;
 }
 
 /**
@@ -1607,21 +1634,21 @@ export async function requestPetpoojaOrderCancel(
       // P1: write the result only if we STILL own the lease we claimed. The
       // vendor cancel is idempotent, so another instance taking over is safe;
       // clobbering its newer state with our late ack is not.
-      const recorded = await recordPosCancelSuccessIfOwned(
+      const recordedResult = await recordPosCancelSuccessIfOwnedDetailed(
         orderId,
         ack,
         claim.claimedAtMs,
         sentRestId
       );
+      const recorded = recordedResult.outcome;
       if (recorded === "manual_required") {
+        const detail =
+          recordedResult.reason ||
+          "Petpooja acknowledged the cancel without proving which ticket it closed. Cancel this ticket in the Petpooja dashboard by hand.";
         logger.warn(
-          `[Petpooja Cancel] Order ${orderId}: the POS ack cannot be bound to this ticket — staff must cancel it in Petpooja`
+          `[Petpooja Cancel] Order ${orderId}: ${detail}`
         );
-        await alertCancelUndelivered(
-          orderId,
-          branchId,
-          "Petpooja acknowledged the cancel without proving which ticket it closed. Cancel this ticket in the Petpooja dashboard by hand."
-        );
+        await alertCancelUndelivered(orderId, branchId, detail);
         return "manual_required";
       }
       if (recorded === "write_error") {

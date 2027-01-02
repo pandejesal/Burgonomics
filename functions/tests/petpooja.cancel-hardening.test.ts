@@ -875,6 +875,32 @@ describe("worker cursor paging and tick deadline budget", () => {
     expect(orderOf("ord_deadline_b").petpoojaCancelStatus).toBe("pending_retry");
     expect(warnText()).toMatch(/tick deadline reached/);
   });
+
+  it("propagates the specific identityProblem into logs and branch FCM alert on manual_required", async () => {
+    seedOrder("ord_echo_ref");
+    delete savedDocs["orders/ord_echo_ref"].petpoojaOrderId;
+    savedDocs["orders/ord_echo_ref"].petpoojaStatus = "accepted_unconfirmed";
+    fetchHandler = () =>
+      json({
+        success: "1",
+        message: "ok",
+        orderID: "ord_echo_ref",
+        clientorderID: "ord_echo_ref",
+        restID: "31z58ciw0h",
+      });
+
+    const outcome = await requestPetpoojaOrderCancel({ orderId: "ord_echo_ref" });
+    expect(outcome).toBe("manual_required");
+    expect(orderOf("ord_echo_ref").petpoojaCancelStatus).toBe("manual_required");
+    expect(orderOf("ord_echo_ref").petpoojaCancelSkippedReason).toMatch(
+      /echoes our client reference/
+    );
+    expect(warnText()).toMatch(/echoes our client reference/);
+    expect(
+      state.snapshots.some((s) => /echoes our client reference/.test(JSON.stringify(s)))
+    ).toBe(true);
+    expect(state.fcmCalls).toHaveLength(1);
+  });
 });
 
 // Keep the imported constant referenced for future budget assertions.

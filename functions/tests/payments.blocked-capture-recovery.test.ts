@@ -548,4 +548,112 @@ describe("blocked-capture & early dropped-draft capture recovery", () => {
     expect(h.docs.get("orders/ord_blk_054").status.code).toBe("CONFIRMED");
     expect(h.docs.get("orders/ord_blk_055").status.code).toBe("CONFIRMED");
   });
+
+  it("recovers blocked-capture via marker gateway id even with >5 intents, and advances cursor past permanent RECHECK_BINDING_UNAVAILABLE", async () => {
+    const seedExtraIntents = (orderId: string) => {
+      for (let i = 1; i <= 6; i += 1) {
+        h.docs.set(`payment_intents/intent_${orderId}_${i}`, {
+          orderId,
+          razorpayOrderId: `rzp_${orderId}_${i}`,
+          amountPaise: 30000,
+          customerId: CUSTOMER,
+          createdAtMs: Date.now() - i * 1000,
+        });
+      }
+    };
+
+    // Order 01 has >5 intents but its marker gateway order holds the captured payment.
+    seedOrder("ord_b1_01_marker", {
+      unpaidExpiryBlockedCapture: {
+        razorpayOrderId: "rzp_ord_b1_01_marker",
+        razorpayPaymentId: "pay_b1_01",
+        gatewayStatus: "captured",
+        source: "gateway_check",
+        detectedAtMs: 1000,
+      },
+    });
+    seedExtraIntents("ord_b1_01_marker");
+    h.gatewayOrders["rzp_ord_b1_01_marker"] = {
+      items: [{ id: "pay_b1_01", order_id: "rzp_ord_b1_01_marker", status: "captured", amount: 30000 }],
+    };
+
+    // Order 02 has >5 intents AND no captured payment on the marker -> emits deterministic
+    // binding snapshot and MUST advance cursor so Order 03 recovers in the same tick.
+    seedOrder("ord_b1_02_unrecoverable", {
+      unpaidExpiryBlockedCapture: {
+        razorpayOrderId: "rzp_ord_b1_02_unrecoverable",
+        razorpayPaymentId: null,
+        gatewayStatus: "captured",
+        source: "gateway_check",
+        detectedAtMs: 1000,
+      },
+    });
+    seedExtraIntents("ord_b1_02_unrecoverable");
+    h.gatewayOrders["rzp_ord_b1_02_unrecoverable"] = { items: [] };
+
+    const rzp3 = seedOrder("ord_b1_03_behind", {
+      unpaidExpiryBlockedCapture: {
+        razorpayOrderId: "rzp_ord_b1_03_behind",
+        razorpayPaymentId: "pay_b1_03",
+        gatewayStatus: "captured",
+        source: "gateway_check",
+        detectedAtMs: 1000,
+      },
+    });
+    h.gatewayOrders[rzp3] = {
+      items: [{ id: "pay_b1_03", order_id: rzp3, status: "captured", amount: 30000 }],
+    };
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.confirmed).toBe(2);
+    expect(stats.failed).toBe(1);
+    expect(h.docs.get("orders/ord_b1_01_marker").status.code).toBe("CONFIRMED");
+    expect(h.docs.get("orders/ord_b1_03_behind").status.code).toBe("CONFIRMED");
+    expect(
+      h.snapshots.some(
+        (s) => s.snapshotId === "err_blocked_capture_binding_ord_b1_02_unrecoverable"
+      )
+    ).toBe(true);
+  });
+
+  it("Lane B2 recovers failed-status started drafts, ignores updatedAt resets, and advances past >5-intent drafts", async () => {
+    const seedExtraIntents = (orderId: string) => {
+      for (let i = 1; i <= 6; i += 1) {
+        h.docs.set(`payment_intents/intent_${orderId}_${i}`, {
+          orderId,
+          razorpayOrderId: `rzp_${orderId}_${i}`,
+          amountPaise: 30000,
+          customerId: CUSTOMER,
+        });
+      }
+    };
+
+    // Order A: >5 intents in Lane B2 must not freeze the cursor.
+    seedOrder("ord_b2_01_many", {}, 5 * 60_000);
+    seedExtraIntents("ord_b2_01_many");
+
+    // Order B: paymentStatus=failed & updatedAt=now (created 10m ago) must still recover.
+    const rzpB = seedOrder(
+      "ord_b2_02_failed_updated",
+      {
+        paymentStatus: "failed",
+        payment: { method: "online", status: "failed", razorpayOrderId: "rzp_ord_b2_02_failed_updated" },
+        updatedAt: new Date().toISOString(),
+      },
+      10 * 60_000
+    );
+    h.gatewayOrders[rzpB] = {
+      items: [{ id: "pay_b2_02", order_id: rzpB, status: "captured", amount: 30000, currency: "INR" }],
+    };
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.confirmed).toBe(1);
+    expect(stats.pendingDraftsRecovered).toBe(1);
+    expect(h.docs.get("orders/ord_b2_02_failed_updated").status.code).toBe("CONFIRMED");
+    expect(
+      h.snapshots.some(
+        (s) => s.snapshotId === "err_pending_draft_binding_ord_b2_01_many"
+      )
+    ).toBe(true);
+  });
 });
