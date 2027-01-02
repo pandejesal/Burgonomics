@@ -42,6 +42,7 @@ import {
 import { posSyncQueueFields } from "../payments/posSyncQueue";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
+import { petpoojaCatalogMappingGap } from "../products/petpoojaMapping";
 
 /**
  * Counter-cash / pay-at-counter order creation (takeaway & dine-in only;
@@ -416,6 +417,7 @@ export async function createCashOrder(
       let resolvedStoreId: string | undefined;
       let branchId = input.branchId ?? null;
       let storeData: Record<string, any> | null = null;
+      let linkedRestId: string | null | undefined;
       if (input.storeId) {
         // A4: the same `stores` → `admin_stores` precedence the canonical
         // storefront resolver applies, so a linked fallback outlet works.
@@ -431,7 +433,11 @@ export async function createCashOrder(
         if (!storeData) {
           throw new CashOrderError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
         }
-        const { branchId: linked } = await resolveStoreOutletIds(input.storeId, storeData, tx);
+        const { branchId: linked, restId: resolvedRestId } = await resolveStoreOutletIds(
+          input.storeId,
+          storeData,
+          tx
+        );
         if (!linked) {
           throw new CashOrderError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
         }
@@ -439,6 +445,7 @@ export async function createCashOrder(
           throw new CashOrderError(409, "STORE_NOT_LINKED", "This outlet isn't linked to that branch.");
         }
         branchId = linked;
+        linkedRestId = resolvedRestId;
         // A4: gate from THIS doc, in this transaction, after the replay check.
         assertStorefrontOpenAndMatching(
           { ...storeData, id: input.storeId },
@@ -452,6 +459,12 @@ export async function createCashOrder(
         const outlet = await assertOutletOpenForOnlineOrders({ branchId: input.branchId }, tx);
         storeData = outlet.data;
         resolvedStoreId = outlet.storeId;
+        const { restId: resolvedRestId } = await resolveStoreOutletIds(
+          outlet.storeId,
+          storeData,
+          tx
+        );
+        linkedRestId = resolvedRestId;
       }
       if (!branchId) throw new CashOrderError(400, "BRANCH_REQUIRED", "branchId or storeId is required.");
 
@@ -509,6 +522,19 @@ export async function createCashOrder(
           product.priceAvailable === false
         ) {
           throw new CashOrderError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");
+        }
+        const mappingGap = petpoojaCatalogMappingGap({
+          productId: item.productId,
+          product,
+          branchId,
+          linkedRestId,
+        });
+        if (mappingGap) {
+          throw new CashOrderError(
+            409,
+            "ITEM_UNAVAILABLE",
+            "An item in your cart can't be sent to the kitchen right now. Please remove it and try again."
+          );
         }
         products.set(item.productId, {
           price: product.price,

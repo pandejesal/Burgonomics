@@ -567,6 +567,10 @@ export const MENU_SYNC_MAX_AGE_HOURS = 24;
 export function evaluateFirestoreReadiness(snapshot, options = {}) {
   const s = snapshot || {};
   const now = options.now instanceof Date && !Number.isNaN(options.now.getTime()) ? options.now : null;
+  // When PETPOOJA_MENU_PULL_ENABLED is off, the hourly pull cron is disabled
+  // by design (Petpooja pushes menu changes to /petpooja/menu-sync instead).
+  // A stale or absent pull log is then advisory, not a launch blocker.
+  const menuPullEnabled = options.menuPullEnabled !== false;
   const checks = [];
   const branch = s.branch;
   const store = s.store;
@@ -592,6 +596,29 @@ export function evaluateFirestoreReadiness(snapshot, options = {}) {
     branchProblems.length === 0
       ? makeCheck("firestore.branch", "HL Road data", "PASS", `active branch; phone + coordinates present (${branch.coordinates.lat}, ${branch.coordinates.lng})`)
       : makeCheck("firestore.branch", "HL Road data", "BLOCK", branchProblems.join("; ")),
+  );
+
+  // Counter cash (takeaway / dine-in) is enabled per branch; delivery stays
+  // prepaid-only in assertCashOnDeliveryAllowed regardless of this flag.
+  // Without enabled:true every non-zero cash order fails closed with
+  // 409 COD_UNAVAILABLE, so launch readiness must prove it is on.
+  const branchCod = branch?.cashOnDelivery;
+  const codEnabled = branchCod?.enabled === true;
+  const codCap = branchCod?.maxOrderValuePaise;
+  checks.push(
+    codEnabled
+      ? makeCheck(
+          "firestore.cash_on_delivery",
+          "HL Road data",
+          "PASS",
+          `cash on delivery enabled for counter orders${typeof codCap === "number" ? ` (cap Rs.${Math.floor(codCap / 100)})` : ""}; delivery remains prepaid-only`,
+        )
+      : makeCheck(
+          "firestore.cash_on_delivery",
+          "HL Road data",
+          "BLOCK",
+          "branches/hl-road.cashOnDelivery.enabled is not true - cash takeaway/dine-in orders are refused with 409 COD_UNAVAILABLE",
+        ),
   );
 
   const hours = branch?.operatingHours;
@@ -810,12 +837,13 @@ export function evaluateFirestoreReadiness(snapshot, options = {}) {
   // selector ignores other stores' and simulated rows).
   const { row: sync, ignored: ignoredSyncRows } = latestSyncLog(s.syncLogs);
   const syncProblems = [];
+  const syncWarnings = [];
   if (!sync) {
-    syncProblems.push(
+    const message =
       ignoredSyncRows > 0
         ? `no real hl-road petpooja_sync_logs row found (ignored ${ignoredSyncRows} row(s) from other stores or simulated)`
-        : "no petpooja_sync_logs row found for hl-road",
-    );
+        : "no petpooja_sync_logs row found for hl-road";
+    (menuPullEnabled ? syncProblems : syncWarnings).push(message);
   } else {
     const d = sync.data || {};
     if (d.status !== "COMPLETED") syncProblems.push(`latest sync status is ${String(d.status)}`);
@@ -825,26 +853,32 @@ export function evaluateFirestoreReadiness(snapshot, options = {}) {
     if (now) {
       const createdAt = Date.parse(d.createdAt ?? "");
       if (!Number.isFinite(createdAt)) {
-        syncProblems.push("latest sync createdAt is missing or unparseable, so freshness cannot be proven");
+        (menuPullEnabled ? syncProblems : syncWarnings).push(
+          "latest sync createdAt is missing or unparseable, so freshness cannot be proven",
+        );
       } else {
         const ageHours = (now.getTime() - createdAt) / (60 * 60 * 1000);
         if (ageHours > MENU_SYNC_MAX_AGE_HOURS) {
-          syncProblems.push(
-            `latest sync is ${Math.round(ageHours)}h old (max ${MENU_SYNC_MAX_AGE_HOURS}h): the hourly menu sync is not succeeding`,
+          (menuPullEnabled ? syncProblems : syncWarnings).push(
+            menuPullEnabled
+              ? `latest sync is ${Math.round(ageHours)}h old (max ${MENU_SYNC_MAX_AGE_HOURS}h): the hourly menu sync is not succeeding`
+              : `latest sync is ${Math.round(ageHours)}h old; PETPOOJA_MENU_PULL_ENABLED is off (push-only), so the hourly pull is not expected`,
           );
         }
       }
     }
   }
   checks.push(
-    syncProblems.length === 0
+    syncProblems.length === 0 && syncWarnings.length === 0
       ? makeCheck(
           "firestore.menu_sync",
           "HL Road data",
           "PASS",
           `latest sync ${sync.data.createdAt}: created ${sync.data.created ?? 0}, updated ${sync.data.updated ?? 0}, deleted ${sync.data.deleted ?? 0}, catalogueReady=true`,
         )
-      : makeCheck("firestore.menu_sync", "HL Road data", "BLOCK", syncProblems.join("; ")),
+      : syncProblems.length === 0
+        ? makeCheck("firestore.menu_sync", "HL Road data", "WARN", syncWarnings.join("; "))
+        : makeCheck("firestore.menu_sync", "HL Road data", "BLOCK", syncProblems.join("; ")),
   );
 
   // Vendor callback evidence (advisory)
@@ -1760,19 +1794,34 @@ async function main() {
   let liveError = null;
 
   if (live) {
+    let deployedSnapshot = null;
     try {
-      const snapshot = await readProductionSnapshot();
-      firestore = evaluateFirestoreReadiness(snapshot, { now: new Date() });
-    } catch (error) {
-      liveError = `Firestore readiness read failed: ${error?.message || String(error)}`;
-    }
-    try {
-      const snapshot = await readDeployedFunctionSnapshot();
-      deployedFunction = evaluateDeployedFunctionReadiness(snapshot);
+      deployedSnapshot = await readDeployedFunctionSnapshot();
+      deployedFunction = evaluateDeployedFunctionReadiness(deployedSnapshot);
     } catch (error) {
       liveError = liveError
         ? `${liveError}; deployed function check failed: ${error?.message || String(error)}`
         : `Deployed function check failed: ${error?.message || String(error)}`;
+    }
+    // The deployed runtime is the authority on whether the hourly pull cron is
+    // enabled; when it is off (push-only) stale pull logs are advisory only.
+    let menuPullEnabled = true;
+    if (deployedSnapshot && Array.isArray(deployedSnapshot.functions)) {
+      const apiFn = deployedSnapshot.functions.find(
+        (fn) => String(fn?.name || "").split("/").filter(Boolean).pop() === "api",
+      );
+      const env = apiFn?.environment || {};
+      if (Object.keys(env).length > 0) {
+        menuPullEnabled = env.PETPOOJA_MENU_PULL_ENABLED === "true";
+      }
+    }
+    try {
+      const snapshot = await readProductionSnapshot();
+      firestore = evaluateFirestoreReadiness(snapshot, { now: new Date(), menuPullEnabled });
+    } catch (error) {
+      liveError = liveError
+        ? `${liveError}; Firestore readiness read failed: ${error?.message || String(error)}`
+        : `Firestore readiness read failed: ${error?.message || String(error)}`;
     }
     try {
       const snapshot = await readEndpointSnapshot();

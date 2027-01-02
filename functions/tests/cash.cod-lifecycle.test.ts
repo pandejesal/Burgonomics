@@ -1011,6 +1011,58 @@ describe("cancellation follows F24 and owes no refund on cash", () => {
 });
 
 
+describe("Petpooja catalog mapping guard on cash orders", () => {
+  function linkStorefrontAndProduct(product: Record<string, any>) {
+    h.docs.set("stores/s1", {
+      partnerBranchId: "branch_a",
+      isOpen: true,
+      petpoojaRestId: "rest_live",
+    });
+    h.docs.set("products/p1", {
+      name: "Paneer Makhani Burger",
+      branchId: "branch_a",
+      price: 100,
+      inStock: true,
+      ...product,
+    });
+  }
+
+  it("rejects a legacy unmapped prd_* product at checkout with 409 ITEM_UNAVAILABLE", async () => {
+    linkStorefrontAndProduct({
+      id: "prd_branch_a_legacy",
+      restId: "rest_legacy",
+      petpoojaItemId: null,
+    });
+    await expect(createCashOrder(CUSTOMER, baseInput())).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ITEM_UNAVAILABLE",
+    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("rejects a mapped item whose restId belongs to a different storefront", async () => {
+    linkStorefrontAndProduct({
+      restId: "rest_other",
+      petpoojaItemId: "PP-1",
+    });
+    await expect(createCashOrder(CUSTOMER, baseInput())).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ITEM_UNAVAILABLE",
+    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("accepts a product with a verified petpoojaItemId and matching restId", async () => {
+    linkStorefrontAndProduct({
+      restId: "rest_live",
+      petpoojaItemId: "PP-1",
+    });
+    const receipt = await createCashOrder(CUSTOMER, baseInput());
+    expect(receipt).toMatchObject({ orderId: ORDER, status: { code: "PLACED" } });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(true);
+  });
+});
+
 describe("cycle 9c cash settlement stamp (real createCashOrder)", () => {
   it.each(["takeaway", "dinein"] as const)("%s cash order stamps the top level with the receipt values", async (orderType) => {
     let body = baseInput({ orderType });

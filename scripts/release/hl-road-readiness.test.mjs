@@ -130,6 +130,7 @@ function validFirestoreSnapshot() {
         { id: "3929", name: "SGST", rate: 2.5 },
       ],
       petpoojaItemCount: 2,
+      cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 },
     },
     store: {
       isOpen: true,
@@ -492,6 +493,29 @@ test("Firestore readiness passes the corrected HL Road snapshot", () => {
   assert.equal(byId["firestore.storefront_coordinates"].status, "PASS");
 });
 
+test("Firestore readiness blocks cash orders when HL Road cashOnDelivery is not enabled", () => {
+  const missing = validFirestoreSnapshot();
+  delete missing.branch.cashOnDelivery;
+  const missingCheck = evaluateFirestoreReadiness(missing).checks.find(
+    (c) => c.id === "firestore.cash_on_delivery",
+  );
+  assert.equal(missingCheck.status, "BLOCK");
+  assert.match(missingCheck.detail, /COD_UNAVAILABLE/);
+
+  const disabled = validFirestoreSnapshot();
+  disabled.branch.cashOnDelivery.enabled = false;
+  assert.equal(
+    evaluateFirestoreReadiness(disabled).checks.find((c) => c.id === "firestore.cash_on_delivery").status,
+    "BLOCK",
+  );
+
+  const enabled = evaluateFirestoreReadiness(validFirestoreSnapshot()).checks.find(
+    (c) => c.id === "firestore.cash_on_delivery",
+  );
+  assert.equal(enabled.status, "PASS");
+  assert.match(enabled.detail, /cap Rs\.5000/);
+});
+
 test("Firestore readiness blocks an inactive branch or a non-active status", () => {
   const branchCheck = (snapshot) => evaluateFirestoreReadiness(snapshot).checks.find((c) => c.id === "firestore.branch");
 
@@ -660,6 +684,39 @@ test("Firestore menu sync freshness is enforced only when now is injected", () =
   // Without an injected now the evaluator stays pure: no wall-clock read.
   assert.equal(syncCheck(evaluateFirestoreReadiness(snapshot)).status, "PASS");
   assert.equal(syncCheck(evaluateFirestoreReadiness(unparseable)).status, "PASS");
+});
+
+test("Firestore menu sync freshness is advisory in push-only mode", () => {
+  const snapshot = validFirestoreSnapshot();
+  const syncCheck = (result) => result.checks.find((c) => c.id === "firestore.menu_sync");
+
+  const stalePushOnly = evaluateFirestoreReadiness(snapshot, {
+    now: new Date("2026-12-23T10:00:00Z"),
+    menuPullEnabled: false,
+  });
+  assert.equal(syncCheck(stalePushOnly).status, "WARN");
+  assert.match(syncCheck(stalePushOnly).detail, /push-only/);
+
+  const unparseablePushOnly = validFirestoreSnapshot();
+  unparseablePushOnly.syncLogs[0].data.createdAt = "not-a-date";
+  assert.equal(
+    syncCheck(evaluateFirestoreReadiness(unparseablePushOnly, { now: new Date(), menuPullEnabled: false })).status,
+    "WARN",
+  );
+
+  // A failed/incomplete latest sync still blocks even when pull is off.
+  const failedPushOnly = validFirestoreSnapshot();
+  failedPushOnly.syncLogs[0].data.status = "FAILED";
+  assert.equal(
+    syncCheck(evaluateFirestoreReadiness(failedPushOnly, { now: new Date(), menuPullEnabled: false })).status,
+    "BLOCK",
+  );
+
+  // Default remains strict when the caller does not say pull is off.
+  assert.equal(
+    syncCheck(evaluateFirestoreReadiness(snapshot, { now: new Date("2026-12-23T10:00:00Z") })).status,
+    "BLOCK",
+  );
 });
 
 test("Firestore staff access joins admin roles to the same user profile read by uid", () => {

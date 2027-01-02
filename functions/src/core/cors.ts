@@ -42,6 +42,35 @@ export function devAllowedOrigins(nodeEnv: string | undefined): string[] {
     : ["http://localhost:8080", "http://localhost:5173", "http://localhost:3000"];
 }
 
+/**
+ * Exact HTTPS origins an operator explicitly trusts for a temporary window
+ * (e.g. a Firebase Hosting preview channel) via `APP_EXTRA_ALLOWED_ORIGINS`
+ * (comma-separated). Every entry must be a bare https origin — no scheme
+ * other than https, no wildcard, path, query, fragment, port above 65535 or
+ * userinfo — so a typo can never widen the policy to a suffix match.
+ */
+const EXTRA_ORIGIN_RE =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{2,5})?$/i;
+
+export function extraAllowedOrigins(
+  raw: string | undefined = process.env.APP_EXTRA_ALLOWED_ORIGINS
+): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => {
+      if (!entry || entry.length > 255 || !EXTRA_ORIGIN_RE.test(entry)) return false;
+      if (entry.includes("*")) return false;
+      const portMatch = /:(\d+)$/.exec(entry);
+      if (portMatch) {
+        const port = Number(portMatch[1]);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+      }
+      return true;
+    });
+}
+
 /** A missing Origin is a non-browser agent (mobile client, server call). */
 export function isCorsOriginAllowed(
   origin: string | undefined,
@@ -49,6 +78,7 @@ export function isCorsOriginAllowed(
 ): boolean {
   if (!origin) return true;
   if (APP_ALLOWED_ORIGINS.includes(origin)) return true;
+  if (extraAllowedOrigins().includes(origin)) return true;
   return devAllowedOrigins(nodeEnv).includes(origin);
 }
 

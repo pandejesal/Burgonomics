@@ -14,6 +14,8 @@ import {
   type StaffCaller,
 } from "../../core/middleware";
 import { isStorefrontOpen } from "../payments/outletStatus";
+import { resolvePackagingFeeSnapshot } from "../payments/branchPricing";
+import { FREE_DELIVERY_THRESHOLD_PAISE, GST_RATE } from "../payments/taxRates";
 import { resolveStoreOutletIds } from "./privateOutletIds";
 
 /**
@@ -175,6 +177,52 @@ export async function handleCheckoutConfig(req: Request, res: Response): Promise
     const payload: Record<string, unknown> = { branchId, acceptsOnline: isStorefrontOpen(storefront.data) === true };
     for (const field of CHECKOUT_FEE_FIELDS) {
       if (storefront.data[field] !== undefined) payload[field] = storefront.data[field];
+    }
+    // The branch document is the server's pricing authority. Stale legacy
+    // `pricing` display fields on the storefront doc must never contradict the
+    // fees the server actually charges (e.g. a removed ₹5/item packing charge
+    // or a static ₹40 delivery fee next to a dynamic Borzo quote).
+    const branchSnap = await db.collection("branches").doc(branchId).get();
+    if (branchSnap?.exists) {
+      const branch = (branchSnap.data() || {}) as Record<string, any>;
+      const storefrontPricing =
+        storefront.data.pricing &&
+        typeof storefront.data.pricing === "object" &&
+        !Array.isArray(storefront.data.pricing)
+          ? (storefront.data.pricing as Record<string, any>)
+          : {};
+      const packagingFee = resolvePackagingFeeSnapshot({
+        packaging: branch.packaging ?? null,
+        branchFee:
+          typeof branch.packagingFee === "number" && Number.isFinite(branch.packagingFee)
+            ? branch.packagingFee
+            : undefined,
+        orderType: "takeaway",
+      }).fee;
+      const taxes = Array.isArray(branch.petpoojaTaxes) ? branch.petpoojaTaxes : [];
+      const taxPercent = taxes.reduce((sum: number, row: any) => {
+        const rate = Number(row?.rate);
+        return Number.isFinite(rate) && rate > 0 ? sum + rate : sum;
+      }, 0);
+      const gstRate =
+        taxPercent > 0
+          ? taxPercent / 100
+          : typeof storefrontPricing.gstRate === "number" &&
+              Number.isFinite(storefrontPricing.gstRate)
+            ? storefrontPricing.gstRate
+            : GST_RATE;
+      const pricing: Record<string, number> = {
+        gstRate,
+        packingChargePerItem: packagingFee,
+        freeDeliveryThreshold: FREE_DELIVERY_THRESHOLD_PAISE / 100,
+      };
+      const minOrderAmount = Number(storefrontPricing.minOrderAmount);
+      if (Number.isFinite(minOrderAmount) && minOrderAmount >= 0) {
+        pricing.minOrderAmount = minOrderAmount;
+      }
+      payload.pricing = pricing;
+      // Courier delivery is quoted per order; there is no static flat fee.
+      delete payload.deliveryFee;
     }
     res.status(200).json(payload);
   } catch {

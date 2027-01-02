@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import {
   APP_ALLOWED_ORIGINS,
   corsOriginError,
+  extraAllowedOrigins,
   isCorsOriginAllowed,
 } from "../src/core/cors";
 
@@ -76,5 +77,56 @@ describe("CORS origin policy (OPS-01)", () => {
   it("keeps plain-http dev origins out of production and available elsewhere", () => {
     expect(isCorsOriginAllowed("http://localhost:5173", prod)).toBe(false);
     expect(isCorsOriginAllowed("http://localhost:5173", "development")).toBe(true);
+  });
+
+  describe("APP_EXTRA_ALLOWED_ORIGINS exact operator allowlist", () => {
+    const previous = process.env.APP_EXTRA_ALLOWED_ORIGINS;
+    afterEach(() => {
+      if (previous === undefined) delete process.env.APP_EXTRA_ALLOWED_ORIGINS;
+      else process.env.APP_EXTRA_ALLOWED_ORIGINS = previous;
+    });
+
+    it("allows exactly the configured https preview origin in production", () => {
+      process.env.APP_EXTRA_ALLOWED_ORIGINS =
+        "https://burgonomics--petpooja-test-5tu507q2.web.app";
+      expect(extraAllowedOrigins()).toEqual([
+        "https://burgonomics--petpooja-test-5tu507q2.web.app",
+      ]);
+      expect(isCorsOriginAllowed("https://burgonomics--petpooja-test-5tu507q2.web.app", prod)).toBe(
+        true
+      );
+      expect(
+        corsOriginError("https://burgonomics--petpooja-test-5tu507q2.web.app", prod)
+      ).toBeNull();
+      // Never turns into suffix or wildcard matching for another preview host.
+      expect(isCorsOriginAllowed("https://burgonomics--evil-123.web.app", prod)).toBe(false);
+    });
+
+    it("ignores wildcard, non-https, path-bearing and malformed entries", () => {
+      process.env.APP_EXTRA_ALLOWED_ORIGINS = [
+        "*",
+        "https://*.web.app",
+        "http://preview.web.app",
+        "https://preview.web.app/path",
+        "https://preview.web.app?x=1",
+        "https://user@preview.web.app",
+        "https://preview.web.app:99999",
+        "https://preview.web.app:443",
+      ].join(",");
+      expect(extraAllowedOrigins()).toEqual(["https://preview.web.app:443"]);
+      expect(isCorsOriginAllowed("https://preview.web.app", prod)).toBe(false);
+      expect(isCorsOriginAllowed("https://preview.web.app:443", prod)).toBe(true);
+      expect(isCorsOriginAllowed("https://evil.preview.web.app:443", prod)).toBe(false);
+    });
+
+    it("does nothing when the variable is unset or empty", () => {
+      delete process.env.APP_EXTRA_ALLOWED_ORIGINS;
+      expect(extraAllowedOrigins()).toEqual([]);
+      expect(isCorsOriginAllowed("https://burgonomics--petpooja-test-5tu507q2.web.app", prod)).toBe(
+        false
+      );
+      process.env.APP_EXTRA_ALLOWED_ORIGINS = "";
+      expect(extraAllowedOrigins()).toEqual([]);
+    });
   });
 });

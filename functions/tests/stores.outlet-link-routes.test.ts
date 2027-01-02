@@ -183,6 +183,34 @@ describe("anonymous checkout config", () => {
     expect(res.statusCode).toBe(404);
   });
 
+  it("serves branch-authoritative packaging and tax instead of stale storefront display fees", async () => {
+    harness.docs["branches/branch_c"] = {
+      name: "HL Road",
+      packaging: {
+        source: "petpooja",
+        applicableOn: "NONE",
+        charge: 0,
+        chargeType: "",
+        taxOnPacking: "0",
+        pcTaxIds: "",
+        understood: true,
+      },
+      petpoojaTaxes: [
+        { id: "543592", rate: 2.5, name: "CGST" },
+        { id: "543593", rate: 2.5, name: "SGST" },
+      ],
+    };
+    const res = reply();
+    await handleCheckoutConfig(request("store_c"), res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body.pricing).toMatchObject({
+      gstRate: 0.05,
+      packingChargePerItem: 0,
+      freeDeliveryThreshold: 300,
+    });
+    expect(res.body).not.toHaveProperty("deliveryFee");
+  });
+
   it("contract: carries storeStatusSource so the source-aware parser can tell a POS marker from a staff close", async () => {
     expect(CHECKOUT_FEE_FIELDS).toContain("storeStatusSource");
     expect(ADMIN_LIST_FIELDS).toContain("storeStatusSource");

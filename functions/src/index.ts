@@ -3105,10 +3105,10 @@ app.post(
 // transaction. Guest identities (Firebase anonymous auth) are refused 403 — an
 // unauthenticated request is already answered 401 by requireAuth.
 //
-// DELIBERATELY NOT ENROLLED in the App Check allowlist: the customer app posts
-// through the same bearer-only `httpClient` as the cancel path, so enrolling it
-// would 403 every rating the day APP_CHECK_ENFORCEMENT flips to true. Enrol it
-// in the commit that starts sending X-Firebase-AppCheck from the rating client.
+// ENROLLED in the App Check allowlist (see the route list near the top of this
+// file): the customer app posts ratings through `httpClient`, whose authSetup
+// attaches X-Firebase-AppCheck on allowed Functions origins. The earlier
+// bearer-only comment was stale and contradicted the shipped client.
 app.post(
   "/orders/rate",
   requireAuth,

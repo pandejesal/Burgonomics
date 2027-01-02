@@ -38,6 +38,7 @@ import { planShortCodeReservation } from "./shortCode";
 import { whatsappConsentFields } from "../notifications/whatsappConsent";
 import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { AgeGateError, assertCustomerAgeAllowed } from "../auth/ageGate";
+import { petpoojaCatalogMappingGap } from "../products/petpoojaMapping";
 
 /**
  * Server-owned online order draft. The client sends only catalogue selections
@@ -648,7 +649,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         }
       }
       if (!storeData) throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
-      const { branchId: linkedBranch } = await resolveStoreOutletIds(resolvedStoreId, storeData, tx);
+      const { branchId: linkedBranch, restId: linkedRestId } = await resolveStoreOutletIds(
+        resolvedStoreId,
+        storeData,
+        tx
+      );
       if (!linkedBranch) {
         throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to a branch.");
       }
@@ -693,6 +698,19 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
             typeof product.price !== "number" || !Number.isFinite(product.price) || product.price < 0 ||
             product.price > 100000 || typeof product.name !== "string" || !product.name.trim() || product.priceAvailable === false) {
           throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");
+        }
+        const mappingGap = petpoojaCatalogMappingGap({
+          productId: item.productId,
+          product,
+          branchId,
+          linkedRestId,
+        });
+        if (mappingGap) {
+          throw new OnlineDraftError(
+            409,
+            "ITEM_UNAVAILABLE",
+            "An item in your cart can't be sent to the kitchen right now. Please remove it and try again."
+          );
         }
         products.set(item.productId, { price: product.price, inStock: true, customizations: product.customizations });
         lines.push({

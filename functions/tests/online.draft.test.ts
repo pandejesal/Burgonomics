@@ -565,4 +565,49 @@ describe("server draft → real payment handler", () => {
     await expect(payment()).rejects.toMatchObject({ code: "ORDER_DRAFT_INVALID" });
     expect(h.gatewayCreate).not.toHaveBeenCalled();
   });
+
+  it("rejects an unmapped legacy product before creating an online draft on a POS-linked outlet", async () => {
+    h.docs.set("stores/s1", {
+      id: "s1", name: "Demo", partnerBranchId: "branch_a", isOpen: true,
+      petpoojaRestId: "rest_live",
+    });
+    h.docs.set("products/p1", {
+      id: "prd_branch_a_legacy", name: "Burger", branchId: "branch_a",
+      restId: "rest_legacy", price: 100, inStock: true, petpoojaItemId: null,
+    });
+    const response = await create();
+    expect(response.status).toHaveBeenCalledWith(409);
+    expect(response.json.mock.calls[0][0]).toMatchObject({ code: "ITEM_UNAVAILABLE" });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    expect(h.gatewayCreate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a product whose restId does not match the linked storefront", async () => {
+    h.docs.set("stores/s1", {
+      id: "s1", name: "Demo", partnerBranchId: "branch_a", isOpen: true,
+      petpoojaRestId: "rest_live",
+    });
+    h.docs.set("products/p1", {
+      name: "Burger", branchId: "branch_a", restId: "rest_other",
+      price: 100, inStock: true, petpoojaItemId: "PP-1",
+    });
+    const response = await create();
+    expect(response.status).toHaveBeenCalledWith(409);
+    expect(response.json.mock.calls[0][0]).toMatchObject({ code: "ITEM_UNAVAILABLE" });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("accepts a mapped product with matching restId on a POS-linked outlet", async () => {
+    h.docs.set("stores/s1", {
+      id: "s1", name: "Demo", partnerBranchId: "branch_a", isOpen: true,
+      petpoojaRestId: "rest_live", pickupEtaMinutes: 17, etaMinutes: 45,
+    });
+    h.docs.set("products/p1", {
+      name: "Burger", branchId: "branch_a", restId: "rest_live",
+      price: 100, inStock: true, petpoojaItemId: "PP-1",
+    });
+    const response = await create();
+    expect(response.status).toHaveBeenCalledWith(201);
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(true);
+  });
 });
