@@ -329,15 +329,23 @@ describe("Wave D3 dispatch.router terminal parity & claim fences", () => {
       borzoOrderId: "55002",
     };
 
+    fetchHandler = (url) => {
+      if (url.includes("/cancel-order")) {
+        return okJson({ is_successful: true, order: { status: "canceled" } });
+      }
+      return okJson({ message: "unexpected url" }, 500);
+    };
+
     const r1 = await dispatchCancel({ orderId: "ord_cleanup_str", staffName: "Staff" });
     const r2 = await dispatchCancel({ orderId: "ord_cleanup_us", staffName: "Staff" });
 
+    expect(fetchCalls.filter((u) => u.includes("/cancel-order"))).toHaveLength(2);
     expect(r1.success).toBe(true);
-    expect(r1.providerCancel).toBe("manual-required");
+    expect(r1.providerCancel).toBe("confirmed");
     expect(h.savedDocs["orders/ord_cleanup_str"].status).toBe("CANCELLED");
     expect(h.savedDocs["orders/ord_cleanup_str"].deliveryStatus).toBe("dispatched");
     expect(r2.success).toBe(true);
-    expect(r2.providerCancel).toBe("manual-required");
+    expect(r2.providerCancel).toBe("confirmed");
     expect(h.savedDocs["orders/ord_cleanup_us"].status).toEqual({ code: "CANCELED" });
   });
 
