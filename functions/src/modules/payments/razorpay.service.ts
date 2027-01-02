@@ -3200,6 +3200,565 @@ async function resolveCapturedGatewayOrderId(
   return "";
 }
 
+export interface RecoverCapturedGatewayPaymentArgs {
+  orderId: string;
+  razorpayOrderId?: string | null;
+  payment: Record<string, any>;
+  orderRef?: any;
+  source?: string;
+}
+
+export type RecoverCapturedGatewayPaymentResult =
+  | { kind: "confirmed"; paymentId: string; deliveryOtp?: string }
+  | { kind: "already_confirmed"; paymentId: string }
+  | { kind: "pending"; reason: string; paymentId?: string }
+  | { kind: "compensated_refunded"; paymentId: string }
+  | { kind: "compensated_refund_pending"; paymentId: string }
+  | { kind: "compensated_refund_failed"; paymentId: string }
+  | { kind: "compensated_refund_exhausted"; paymentId: string }
+  | { kind: "second_capture_queued"; paymentId: string }
+  | { kind: "terminal_late_capture"; paymentId: string; refunded: boolean }
+  | { kind: "refused_discrepancy"; reason: string; paymentId?: string }
+  | { kind: "not_recoverable"; reason: string; paymentId?: string };
+
+/**
+ * Guarded server-side capture recovery for a payment ALREADY confirmed captured
+ * on Razorpay when `verifyPayment` never completed and webhooks did not land
+ * (e.g. customer closed UPI app or `POST /payments/webhook` rejected/401'd).
+ *
+ * Reuses the exact amount/currency/order/intent/ownership invariants,
+ * transactional terminal-order check, second-capture protection,
+ * `guardCaptureFulfillment` availability/close gate, `finishVerifiedPayment`,
+ * coupon commit, ops stand-down, and Petpooja KOT push. Never trusts client
+ * totals and never confirms an unverified or already-refunded payment.
+ */
+export async function recoverCapturedGatewayPayment(
+  args: RecoverCapturedGatewayPaymentArgs
+): Promise<RecoverCapturedGatewayPaymentResult> {
+  assertLivePaymentsContext("recoverCapturedGatewayPayment");
+
+  const orderId = typeof args.orderId === "string" ? args.orderId.trim() : "";
+  const payment = args.payment;
+  const razorpayPaymentId =
+    typeof payment?.id === "string" ? payment.id.trim() : "";
+  if (!orderId || !isSafeDocId(orderId) || !razorpayPaymentId || !isSafeDocId(razorpayPaymentId)) {
+    return {
+      kind: "not_recoverable",
+      reason: "invalid_order_or_payment_id",
+      ...(razorpayPaymentId ? { paymentId: razorpayPaymentId } : {}),
+    };
+  }
+
+  const gatewayStatus = String(payment?.status ?? "").trim().toLowerCase();
+  if (gatewayStatus === "refunded") {
+    return {
+      kind: "not_recoverable",
+      reason: "payment_already_refunded",
+      paymentId: razorpayPaymentId,
+    };
+  }
+  if (gatewayStatus !== "captured") {
+    return {
+      kind: "not_recoverable",
+      reason: `unexpected_gateway_status_${gatewayStatus || "empty"}`,
+      paymentId: razorpayPaymentId,
+    };
+  }
+
+  const amountRefundedPaise = Number(payment?.amount_refunded);
+  const gatewayRefundStatus = String(payment?.refund_status ?? "").trim().toLowerCase();
+  if (
+    (Number.isFinite(amountRefundedPaise) && amountRefundedPaise > 0) ||
+    (gatewayRefundStatus !== "" &&
+      gatewayRefundStatus !== "null" &&
+      gatewayRefundStatus !== "none")
+  ) {
+    return {
+      kind: "not_recoverable",
+      reason: "payment_has_gateway_refund",
+      paymentId: razorpayPaymentId,
+    };
+  }
+
+  if (!db || typeof db.collection !== "function" || typeof (db as any).runTransaction !== "function") {
+    throw new Error("recoverCapturedGatewayPayment requires a transactional datastore");
+  }
+
+  const orderRef = args.orderRef || db.collection("orders").doc(orderId);
+  const paymentGatewayOrderId =
+    typeof payment?.order_id === "string" ? payment.order_id.trim() : "";
+  const argGatewayOrderId =
+    typeof args.razorpayOrderId === "string" ? args.razorpayOrderId.trim() : "";
+  const gatewayOrderId = paymentGatewayOrderId || argGatewayOrderId;
+
+  const clearBlockedMarkerIfSet = async (orderData?: Record<string, any> | null) => {
+    const marker = orderData?.unpaidExpiryBlockedCapture;
+    if (marker === undefined || marker === null) return;
+    try {
+      await orderRef.set({ unpaidExpiryBlockedCapture: null }, { merge: true });
+    } catch (err: any) {
+      console.warn(
+        `[CaptureRecovery] failed clearing blocked-capture marker on ${orderId}:`,
+        err?.message || err
+      );
+    }
+  };
+
+  const parkDiscrepancy = async (argsDis: {
+    reason: string;
+    expectedPaise: number | null;
+    actualPaise: number | null;
+    reconReason: string;
+    extra?: Record<string, any>;
+    orderData?: Record<string, any> | null;
+  }) => {
+    const docId = `dis_${slug(orderId)}_${slug(razorpayPaymentId)}`;
+    await db.collection("payment_discrepancies").doc(docId).set(
+      {
+        orderId,
+        razorpayOrderId: gatewayOrderId || null,
+        razorpayPaymentId,
+        expectedPaise: argsDis.expectedPaise,
+        actualPaise: argsDis.actualPaise,
+        gatewayStatus: payment?.status || null,
+        reason: argsDis.reason,
+        source: args.source || "gateway_capture_recovery",
+        status: "needs_review",
+        createdAt: FieldValue.serverTimestamp(),
+        ...(argsDis.extra || {}),
+      },
+      { merge: true }
+    );
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Recovered capture discrepancy for order ${orderId}: ${argsDis.reason} — parked for review, order NOT confirmed`,
+      orderId,
+      razorpayPaymentId,
+    }).catch(() => undefined);
+    await markOrderReconciliation(orderRef, {
+      state: "payment_review",
+      reason: argsDis.reconReason,
+      razorpayPaymentId,
+    });
+    await clearBlockedMarkerIfSet(argsDis.orderData);
+  };
+
+  const orderSnap = await orderRef.get();
+  if (!orderSnap?.exists) {
+    return {
+      kind: "not_recoverable",
+      reason: "order_not_found",
+      paymentId: razorpayPaymentId,
+    };
+  }
+  const orderData = ((orderSnap.data() || {}) as Record<string, any>) || {};
+
+  if (
+    !gatewayOrderId ||
+    (paymentGatewayOrderId && argGatewayOrderId && paymentGatewayOrderId !== argGatewayOrderId)
+  ) {
+    await parkDiscrepancy({
+      reason: "ORDER_MISMATCH",
+      expectedPaise: null,
+      actualPaise: Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : null,
+      reconReason: "confirm_order_mismatch",
+      extra: { gatewayOrderId: paymentGatewayOrderId || null },
+      orderData,
+    });
+    return { kind: "refused_discrepancy", reason: "ORDER_MISMATCH", paymentId: razorpayPaymentId };
+  }
+
+  const currency = String(payment?.currency ?? "").trim().toUpperCase();
+  if (currency && currency !== "INR") {
+    await parkDiscrepancy({
+      reason: "CURRENCY_MISMATCH",
+      expectedPaise: null,
+      actualPaise: Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : null,
+      reconReason: "confirm_currency_mismatch",
+      extra: { currency: payment?.currency },
+      orderData,
+    });
+    return { kind: "refused_discrepancy", reason: "CURRENCY_MISMATCH", paymentId: razorpayPaymentId };
+  }
+
+  const notedOrderId =
+    typeof payment?.notes?.orderId === "string" ? payment.notes.orderId.trim() : "";
+  if (notedOrderId && notedOrderId !== orderId) {
+    await parkDiscrepancy({
+      reason: "ORDER_NOTE_MISMATCH",
+      expectedPaise: null,
+      actualPaise: Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : null,
+      reconReason: "confirm_order_note_mismatch",
+      extra: { gatewayNotedOrderId: notedOrderId },
+      orderData,
+    });
+    return {
+      kind: "refused_discrepancy",
+      reason: "ORDER_NOTE_MISMATCH",
+      paymentId: razorpayPaymentId,
+    };
+  }
+
+  const intent = await loadPaymentIntent(gatewayOrderId);
+  if (intent) {
+    const intentOrderId = typeof intent.orderId === "string" ? intent.orderId.trim() : "";
+    if (!intentOrderId || intentOrderId !== orderId || intent.razorpayOrderId !== gatewayOrderId) {
+      await parkDiscrepancy({
+        reason: "ORDER_MISMATCH",
+        expectedPaise: Number.isFinite(Number(intent.amountPaise)) ? Number(intent.amountPaise) : null,
+        actualPaise: Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : null,
+        reconReason: "confirm_intent_order_mismatch",
+        extra: { intentOrderId: intentOrderId || null },
+        orderData,
+      });
+      return { kind: "refused_discrepancy", reason: "ORDER_MISMATCH", paymentId: razorpayPaymentId };
+    }
+    const intentOwner = typeof intent.customerId === "string" ? intent.customerId.trim() : "";
+    const orderOwner =
+      typeof orderData.customerId === "string" && orderData.customerId.trim()
+        ? orderData.customerId.trim()
+        : typeof orderData.userId === "string" && orderData.userId.trim()
+          ? orderData.userId.trim()
+          : "";
+    if (intentOwner && orderOwner && intentOwner !== orderOwner) {
+      await parkDiscrepancy({
+        reason: "OWNER_MISMATCH",
+        expectedPaise: Number.isFinite(Number(intent.amountPaise)) ? Number(intent.amountPaise) : null,
+        actualPaise: Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : null,
+        reconReason: "confirm_owner_mismatch",
+        orderData,
+      });
+      return { kind: "refused_discrepancy", reason: "OWNER_MISMATCH", paymentId: razorpayPaymentId };
+    }
+  }
+
+  const rawIntentPaise = Number(intent?.amountPaise);
+  const intentPaise =
+    Number.isSafeInteger(rawIntentPaise) && rawIntentPaise > 0 ? rawIntentPaise : null;
+  const storedTotal = Number(orderData?.pricing?.grandTotal ?? orderData?.totals?.grandTotal);
+  const storedPaise =
+    Number.isFinite(storedTotal) && storedTotal > 0 ? Math.round(storedTotal * 100) : null;
+  const expectedPaise = intentPaise ?? storedPaise;
+
+  const rawCapturedPaise = Number(payment?.amount);
+  const capturedPaise =
+    Number.isSafeInteger(rawCapturedPaise) && rawCapturedPaise > 0 ? rawCapturedPaise : null;
+  if (expectedPaise === null || capturedPaise === null) {
+    const reason = expectedPaise === null ? "AMOUNT_UNKNOWN" : "AMOUNT_UNSTATED";
+    await parkDiscrepancy({
+      reason,
+      expectedPaise,
+      actualPaise: capturedPaise,
+      reconReason: expectedPaise === null ? "confirm_amount_unknown" : "confirm_amount_unstated",
+      orderData,
+    });
+    return { kind: "refused_discrepancy", reason, paymentId: razorpayPaymentId };
+  }
+  if (capturedPaise !== expectedPaise) {
+    await parkDiscrepancy({
+      reason: "AMOUNT_MISMATCH",
+      expectedPaise,
+      actualPaise: capturedPaise,
+      reconReason: "confirm_amount_mismatch",
+      orderData,
+    });
+    return { kind: "refused_discrepancy", reason: "AMOUNT_MISMATCH", paymentId: razorpayPaymentId };
+  }
+
+  const gatewayCreatedRaw = Number(payment?.created_at);
+  const gatewayCreatedAtMs =
+    Number.isFinite(gatewayCreatedRaw) && gatewayCreatedRaw > 0
+      ? Math.round(gatewayCreatedRaw < 1e12 ? gatewayCreatedRaw * 1000 : gatewayCreatedRaw)
+      : undefined;
+
+  // Transactional pre-split terminal + second-capture read (mirrors verifyPayment).
+  const preSplitTruth = await (db as any).runTransaction(async (tx: any) => {
+    const snap = await tx.get(orderRef);
+    const fresh = (snap && snap.exists ? snap.data() : orderData) || {};
+    const code =
+      typeof (fresh as any)?.status === "string"
+        ? (fresh as any).status
+        : (fresh as any)?.status?.code;
+    return {
+      statusCode: String(code || "").toUpperCase(),
+      recordedPaymentId:
+        readRecordedPaymentField(fresh, "razorpayPaymentId") ||
+        readRecordedPaymentField(fresh, "capturedPaymentId"),
+      recordedRazorpayOrderId: readRecordedPaymentField(fresh, "razorpayOrderId"),
+      captureFulfillment: (fresh as any)?.captureFulfillment ?? null,
+      fresh,
+    };
+  });
+
+  const statusBeforeSplit = preSplitTruth.statusCode;
+  if (isCancelledOrderStatusCode(statusBeforeSplit) || statusBeforeSplit === "REFUNDED") {
+    let lateCaptureRefunded = false;
+    let lateCaptureRefundId: string | null = null;
+    let lateCaptureParkReason: string | null = null;
+    if (isCancelledOrderStatusCode(statusBeforeSplit)) {
+      const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
+      const outcome = await refundLateCaptureOnCancelledOrder({
+        orderId,
+        razorpayPaymentId,
+        razorpayOrderId: gatewayOrderId,
+        capturedAmountPaise: capturedPaise,
+        source: args.source || "gateway_capture_recovery",
+      });
+      lateCaptureRefunded = outcome.refunded === true;
+      lateCaptureRefundId = outcome.refunded ? outcome.refundId : null;
+      lateCaptureParkReason = outcome.parkReason ?? null;
+    }
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: lateCaptureRefunded ? "medium" : "high",
+      message: lateCaptureRefunded
+        ? `Recovered capture ${razorpayPaymentId} landed on ${statusBeforeSplit} order ${orderId} - automatically refunded, no confirmation`
+        : `Recovered capture ${razorpayPaymentId} landed on ${statusBeforeSplit} order ${orderId} - parked in unmatched_payments, no confirmation`,
+      orderId,
+      razorpayPaymentId,
+    }).catch(() => undefined);
+    await db.collection("unmatched_payments").doc(`ump_term_${razorpayPaymentId}`).set(
+      {
+        eventId: `recovery_${razorpayPaymentId}`,
+        event: args.source || "gateway_capture_recovery",
+        razorpayPaymentId,
+        razorpayOrderId: gatewayOrderId,
+        orderId,
+        amount: capturedPaise / 100,
+        currency: "INR",
+        claimedOrderId: orderId,
+        receivedAt: FieldValue.serverTimestamp(),
+        status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
+        reason:
+          lateCaptureParkReason ||
+          (statusBeforeSplit === "REFUNDED"
+            ? "capture_on_refunded_order"
+            : "capture_on_cancelled_order"),
+        ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
+        orderStatus: statusBeforeSplit,
+      },
+      { merge: true }
+    );
+    await settleTerminalCaptureCoupon(
+      orderId,
+      preSplitTruth.fresh || orderData,
+      lateCaptureRefunded || statusBeforeSplit === "REFUNDED"
+    );
+    await markOrderReconciliation(orderRef, {
+      state: "payment_review",
+      reason:
+        statusBeforeSplit === "REFUNDED"
+          ? "capture_on_refunded_order"
+          : "capture_on_cancelled_order",
+      razorpayPaymentId,
+    });
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return {
+      kind: "terminal_late_capture",
+      paymentId: razorpayPaymentId,
+      refunded: lateCaptureRefunded,
+    };
+  }
+
+  const firstCapturedPaymentId = preSplitTruth.recordedPaymentId;
+  const firstCapturedGatewayOrderId = preSplitTruth.recordedRazorpayOrderId;
+  const foreignPayment =
+    !!firstCapturedPaymentId && !!razorpayPaymentId && firstCapturedPaymentId !== razorpayPaymentId;
+  const foreignGatewayOrder =
+    !!firstCapturedGatewayOrderId &&
+    !!gatewayOrderId &&
+    firstCapturedGatewayOrderId !== gatewayOrderId;
+  const preGate = preSplitTruth.captureFulfillment;
+  const foreignCaptureOnCompensatedOrder =
+    !!preGate &&
+    typeof preGate === "object" &&
+    typeof preGate.state === "string" &&
+    isCompensationState(preGate.state) &&
+    typeof preGate.paymentId === "string" &&
+    preGate.paymentId.length > 0 &&
+    preGate.paymentId !== razorpayPaymentId;
+
+  if ((foreignPayment || foreignGatewayOrder) && !foreignCaptureOnCompensatedOrder) {
+    try {
+      await parkSecondCaptureMismatch({
+        orderId,
+        razorpayOrderId: gatewayOrderId,
+        razorpayPaymentId,
+        expectedPaise,
+        capturedAmountPaise: capturedPaise,
+        recordedPaymentId: firstCapturedPaymentId,
+        recordedRazorpayOrderId: firstCapturedGatewayOrderId,
+        orderStatus: statusBeforeSplit || null,
+      });
+    } catch {
+      // `parkSecondCaptureMismatch` throws 409 SECOND_CAPTURE_MISMATCH after parking.
+    }
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return {
+      kind: "refused_discrepancy",
+      reason: "SECOND_CAPTURE_MISMATCH",
+      paymentId: razorpayPaymentId,
+    };
+  }
+
+  const fulfillment = await guardCaptureFulfillment({
+    orderRef,
+    orderId,
+    razorpayPaymentId,
+    razorpayOrderId: gatewayOrderId,
+    orderData: preSplitTruth.fresh || orderData,
+    capturedAmountPaise: capturedPaise,
+  });
+
+  if (fulfillment.outcome === "pending") {
+    return {
+      kind: "pending",
+      reason: "capture_fulfillment_pending",
+      paymentId: razorpayPaymentId,
+    };
+  }
+  if (fulfillment.outcome === "already_compensated") {
+    if (fulfillment.provenance === "foreign_capture") {
+      if (fulfillment.foreignRefundState !== "claiming") {
+        await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+      }
+      return { kind: "second_capture_queued", paymentId: razorpayPaymentId };
+    }
+    await settleTerminalCaptureCoupon(
+      orderId,
+      preSplitTruth.fresh || orderData,
+      fulfillment.refundProven === true
+    );
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "compensated");
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    if (fulfillment.state === "refunded") {
+      return { kind: "compensated_refunded", paymentId: razorpayPaymentId };
+    }
+    if (fulfillment.state === "refund_pending") {
+      return { kind: "compensated_refund_pending", paymentId: razorpayPaymentId };
+    }
+    if (fulfillment.state === "refund_exhausted") {
+      return { kind: "compensated_refund_exhausted", paymentId: razorpayPaymentId };
+    }
+    return { kind: "compensated_refund_failed", paymentId: razorpayPaymentId };
+  }
+  if (fulfillment.outcome === "refunded") {
+    await settleTerminalCaptureCoupon(orderId, preSplitTruth.fresh || orderData, true);
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "compensated");
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return { kind: "compensated_refunded", paymentId: razorpayPaymentId };
+  }
+  if (fulfillment.outcome === "refund_pending") {
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return { kind: "compensated_refund_pending", paymentId: razorpayPaymentId };
+  }
+  if (fulfillment.outcome === "refund_failed") {
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return { kind: "compensated_refund_failed", paymentId: razorpayPaymentId };
+  }
+  if (fulfillment.outcome === "refund_exhausted") {
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return { kind: "compensated_refund_exhausted", paymentId: razorpayPaymentId };
+  }
+
+  let finished: any;
+  try {
+    finished = await finishVerifiedPayment({
+      orderRef,
+      orderData: preSplitTruth.fresh || orderData,
+      orderId,
+      razorpayOrderId: gatewayOrderId,
+      razorpayPaymentId,
+      transferResult: null,
+      capturedAmountPaise: capturedPaise,
+      gatewayCreatedAtMs,
+      captureProven: true,
+    });
+  } catch (err: any) {
+    if (err?.code === "CAPTURE_FULFILLMENT_PENDING") {
+      return {
+        kind: "pending",
+        reason: "capture_fulfillment_pending",
+        paymentId: razorpayPaymentId,
+      };
+    }
+    throw err;
+  }
+
+  if (
+    finished.success &&
+    !finished.conflict &&
+    (intent?.couponSlot || orderData?.couponIntentId) &&
+    (fulfillment.outcome === "fulfillable" || fulfillment.outcome === "already_confirmed")
+  ) {
+    try {
+      const outcome = await commitCouponForFulfilledCapture(orderId, gatewayOrderId);
+      if (outcome === "flagged") {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Coupon commit was flagged for recovered order ${orderId} (payment ${razorpayPaymentId}) — recorded in coupon_conflicts`,
+          orderId,
+          razorpayPaymentId,
+        }).catch(() => undefined);
+      }
+    } catch (err: any) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Coupon commit failed for recovered order ${orderId} (payment ${razorpayPaymentId}) after confirmation — delivery continues`,
+        orderId,
+        razorpayPaymentId,
+        errorStack: err?.stack,
+      }).catch(() => undefined);
+    }
+  }
+
+  if (finished.conflict) {
+    try {
+      await parkSecondCaptureMismatch({
+        orderId,
+        razorpayOrderId: gatewayOrderId,
+        razorpayPaymentId,
+        expectedPaise,
+        capturedAmountPaise: capturedPaise,
+        recordedPaymentId: finished.recordedPaymentId,
+        recordedRazorpayOrderId: finished.recordedRazorpayOrderId,
+        orderStatus: finished.orderStatus,
+      });
+    } catch {
+      // `parkSecondCaptureMismatch` throws 409 after parking.
+    }
+    await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+    return {
+      kind: "refused_discrepancy",
+      reason: "SECOND_CAPTURE_MISMATCH",
+      paymentId: razorpayPaymentId,
+    };
+  }
+
+  if (finished.success) {
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "confirmed");
+    await pushConfirmedOrderToPos(orderId);
+    return {
+      kind:
+        fulfillment.outcome === "already_confirmed" && !finished.deliveryOtp
+          ? "already_confirmed"
+          : "confirmed",
+      paymentId: razorpayPaymentId,
+      ...(finished.deliveryOtp ? { deliveryOtp: finished.deliveryOtp } : {}),
+    };
+  }
+
+  await clearBlockedMarkerIfSet(preSplitTruth.fresh || orderData);
+  return {
+    kind: "terminal_late_capture",
+    paymentId: razorpayPaymentId,
+    refunded: false,
+  };
+}
+
 /**
  * W7-R6-F2 (P3) — retire the `already confirmed` mirror of a recovered capture
  * from a FRESH TRANSACTIONAL READ.
@@ -4035,6 +4594,10 @@ async function finishVerifiedPayment(args: {
         // "payment not confirmed yet — do not pay again". `null` rather than a
         // field delete so every datastore/mock agrees the marker is gone.
         reconciliation: null,
+        ...(fresh?.unpaidExpiryBlockedCapture !== undefined &&
+        fresh?.unpaidExpiryBlockedCapture !== null
+          ? { unpaidExpiryBlockedCapture: null }
+          : {}),
         // KOT DURABILITY (webhook parity): queue the POS sync in THIS
         // transaction, from the fresh snapshot, exactly as the webhook
         // confirm does. The inline `pushConfirmedOrderToPos` fast path after
@@ -4147,6 +4710,20 @@ async function finishVerifiedPayment(args: {
         : {};
     if (Object.keys(awaitingRepairFields).length > 0) {
       tx.set(orderRef, awaitingRepairFields, { merge: true });
+    }
+
+    const staleBlockedMarker =
+      fresh?.unpaidExpiryBlockedCapture !== undefined &&
+      fresh?.unpaidExpiryBlockedCapture !== null;
+    if (staleBlockedMarker && !terminalCanceledOrRefunded && alreadyCompleted) {
+      tx.set(
+        orderRef,
+        {
+          unpaidExpiryBlockedCapture: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
 
     return {

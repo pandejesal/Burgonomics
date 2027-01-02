@@ -246,6 +246,13 @@ const BORZO_NOT_SERVICED_CODES = new Set([
   "address_not_found",
 ]);
 
+/** Account/funding refusals that retrying the same wallet cannot resolve. */
+export const BORZO_NON_RETRYABLE_ACCOUNT_CODES = new Set([
+  "insufficient_balance",
+  "insufficient_funds",
+  "unapproved_contract",
+]);
+
 /** Borzo codes live in `errors:[code,…]` / `parameter_errors:{field: code|code[]}`. */
 function collectBorzoCodes(codes: unknown, parameterCodes: unknown): string[] {
   const out: string[] = [];
@@ -417,11 +424,15 @@ export function classifyBorzoError(
       // again be the default for a 400 (that is exactly the old bug).
       "transient";
   const codeLabel = codes.length > 0 ? ` ${codes.join(", ")}` : "";
-  return new ProviderDispatchError(
+  const err = new ProviderDispatchError(
     provider,
     kind,
     `${provider} HTTP ${httpStatus}${codeLabel} (${kind})${detail ? `: ${detail}` : ""}`
   );
+  if (codes.some((code) => BORZO_NON_RETRYABLE_ACCOUNT_CODES.has(code))) {
+    (err as any).nonRetryableAccountFailure = true;
+  }
+  return err;
 }
 
 /** Borzo failure gate: HTTP error status OR a 200 body with `is_successful:false`. */

@@ -546,6 +546,18 @@ async function commitBookingWrite(
     if (terminal !== null) return { cancelled: false, closed: true };
     return { cancelled: false, closed: false };
   };
+  const buildWrite = (fresh: any): Record<string, any> =>
+    String(fresh?.status?.code || "").toUpperCase() === "RIDER_CANCELLED"
+      ? {
+          ...write,
+          status: {
+            code: "READY_FOR_PICKUP",
+            label: "Ready for pickup",
+            kind: "in_progress",
+            terminal: false,
+          },
+        }
+      : write;
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
       const freshSnap = await tx.get(orderDoc.ref);
@@ -554,7 +566,7 @@ async function commitBookingWrite(
       if (!fresh) return { cancelled: true, closed: true, missing: true as const };
       const state = decide(fresh);
       if (state.closed) return state;
-      tx.set(orderDoc.ref, write, { merge: true });
+      tx.set(orderDoc.ref, buildWrite(fresh), { merge: true });
       return { committed: true, cancelled: false, closed: false };
     });
     if (outcome?.committed === true) return { committed: true, cancelled: false, closed: false };
@@ -565,7 +577,7 @@ async function commitBookingWrite(
   if (!fresh) return { committed: false, cancelled: true, closed: true };
   const state = decide(fresh);
   if (state.closed) return { committed: false, ...state };
-  await orderDoc.ref.set(write, { merge: true });
+  await orderDoc.ref.set(buildWrite(fresh), { merge: true });
   return { committed: true, cancelled: false, closed: false };
 }
 
@@ -844,11 +856,13 @@ async function releaseClaimFailed(
   orderDoc: any,
   message: string,
   attempts: DispatchAttemptRecord[],
-  quoteSnapshot?: any
+  quoteSnapshot?: any,
+  options?: { needsRebook?: boolean }
 ): Promise<void> {
   // Snapshot ONCE: the released-binding record and the trigger-preservation
   // rule below must read the same pre-write state.
   const preOrder = (orderDoc.data?.() || {}) as any;
+  const allowAutoRebook = options?.needsRebook !== false;
   // A failed booking/rebook tears down whatever binding the order still
   // presents (the previous carrier-cancelled/staff-cancelled booking). It is
   // released into history in the SAME write — the order must stop claiming it.
@@ -865,13 +879,18 @@ async function releaseClaimFailed(
         dispatchAttempts: attempts,
         ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
         // Enables the /dispatch/rebook guard without flipping deliveryStatus.
-        needsRebook: true,
+        needsRebook: allowAutoRebook,
         // Auto-rebook trigger (mission §3): the scheduled worker retries a
         // failed dispatch up to AUTO_REBOOK_MAX_ATTEMPTS times. A carrier
         // cancel keeps its own trigger — releaseClaimFailed must not erase it.
-        ...(preOrder.rebookTrigger === "carrier_cancelled"
-          ? {}
-          : { rebookTrigger: "dispatch_failed" }),
+        // Non-retryable account/funding blocks (e.g. insufficient_balance)
+        // clear needsRebook + rebookTrigger so the worker stops hammering an
+        // empty wallet.
+        ...(!allowAutoRebook
+          ? { rebookTrigger: null }
+          : preOrder.rebookTrigger === "carrier_cancelled"
+            ? {}
+            : { rebookTrigger: "dispatch_failed" }),
         ...buildReleasedBindingWrite(preOrder, releaseReason),
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -1431,6 +1450,25 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     const excluded = new Set<string>(params.excludeProviders);
     walk = walk.filter((q) => !excluded.has(q.provider));
   }
+  if (ranked.length > 0 && walk.length === 0) {
+    // Retire any stale/cancelled binding into history just like releaseClaimFailed,
+    // clear needsRebook so auto-rebook stops looping on zero alternate providers,
+    // and keep code DISPATCH_FAILED for contract compatibility.
+    await releaseClaimIdle(orderDoc, {
+      dispatchStatus: "no_alternate_provider",
+      needsRebook: false,
+      rebookTrigger: null,
+      dispatchQuote: quoteSnapshot,
+      ...buildReleasedBindingWrite(order, releasedReasonFor(order)),
+    });
+    const noAltErr: any = new Error(
+      "No alternate delivery provider is available to rebook this order — assign an in-house rider or retry manually."
+    );
+    noAltErr.statusCode = 503;
+    noAltErr.code = "DISPATCH_FAILED";
+    noAltErr.nonRetryable = true;
+    throw noAltErr;
+  }
   const cheapest = ranked[0].provider;
 
   // DR7: a fare that drifted past the confirm threshold needs staff sign-off
@@ -1700,13 +1738,37 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     const detail = attempts
       .map((a) => `${a.provider}: ${a.outcome}${a.error ? ` (${a.error})` : ""}`)
       .join("; ");
-    await releaseClaimFailed(orderDoc, `All providers failed — ${detail}`, attempts, quoteSnapshot);
+    const nonRetryableAccountOnly =
+      attempts.length > 0 &&
+      attempts.every((a) =>
+        /\b(?:insufficient_balance|insufficient_funds|unapproved_contract)\b/i.test(
+          String(a.error || "")
+        )
+      );
+    const fundingBlocked =
+      nonRetryableAccountOnly &&
+      attempts.some((a) =>
+        /\b(?:insufficient_balance|insufficient_funds)\b/i.test(String(a.error || ""))
+      );
+    await releaseClaimFailed(
+      orderDoc,
+      `All providers failed — ${detail}`,
+      attempts,
+      quoteSnapshot,
+      nonRetryableAccountOnly ? { needsRebook: false } : undefined
+    );
+    const fundingProvider = fundingBlocked
+      ? String(attempts[0].provider || "Courier").replace(/^./, (c) => c.toUpperCase())
+      : "";
     const err: any = new Error(
-      "All delivery providers failed to accept this booking — retry, or assign an in-house rider."
+      fundingBlocked
+        ? `${fundingProvider} wallet balance is insufficient — top up the ${fundingProvider} wallet or assign an in-house rider.`
+        : "All delivery providers failed to accept this booking — retry, or assign an in-house rider."
     );
     err.statusCode = 502;
     err.code = "DISPATCH_FAILED";
     err.attempts = attempts;
+    if (nonRetryableAccountOnly) err.nonRetryable = true;
     throw err;
   }
 
@@ -1863,6 +1925,15 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       );
   } catch (mapErr: any) {
     console.warn("[Dispatch] order-map write failed (non-blocking):", mapErr?.message || mapErr);
+  }
+
+  if (booked.riderName && booked.riderPhone) {
+    try {
+      const { flushPetpoojaRiderStatusPush } = await import("../petpooja/riderStatusUpdate");
+      await flushPetpoojaRiderStatusPush(orderId).catch(() => undefined);
+    } catch {
+      // Best-effort post-commit push; never fail a confirmed booking.
+    }
   }
 
   // Failover = the first provider we tried to book did NOT succeed; a
@@ -2272,6 +2343,30 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
       // 202 = a staff book is in flight right now — not an attempt, no count.
       if (err?.statusCode === 202) {
         result.busy++;
+        continue;
+      }
+      if (err?.nonRetryable === true) {
+        result.failed++;
+        result.exhausted++;
+        await clearRebookFlag(doc, {
+          rebookTrigger: null,
+          autoRebookAttempts: attempts + 1,
+          autoRebookLastError: String(err?.message || err).slice(0, 300),
+          autoRebookExhaustedAt: FieldValue.serverTimestamp(),
+        });
+        try {
+          await captureErrorSnapshot({
+            source: "dispatch",
+            severity: "high",
+            message: `Auto-rebook stopped immediately for order ${doc.id} (non-retryable): ${String(
+              err?.message || err
+            ).slice(0, 200)}`,
+            orderId: doc.id,
+            branchId: order.branchId,
+          });
+        } catch {
+          // Best-effort alert snapshot.
+        }
         continue;
       }
       result.failed++;

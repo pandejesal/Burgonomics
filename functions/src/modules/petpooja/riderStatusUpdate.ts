@@ -109,7 +109,18 @@ export function petpoojaRiderStatusEligibility(order: any): PetpoojaRiderEligibi
     .toLowerCase()
     .replace(/[ -]/g, "_");
   const isDelivery = raw === "delivery";
-  const restaurantDelivery = isDelivery && String(order?.dispatchType || "") === "manual_branch_terminal";
+  // When `save_order` recorded the exact `enable_delivery` flag it sent to
+  // Petpooja (pre-dispatch prepaid deliveries send `0`), trust that fact even
+  // if the order later fell back to `manual_branch_terminal` — otherwise the
+  // POS delivery buttons stay locked with no rider updates. Legacy docs without
+  // `petpoojaEnableDelivery` keep the prior `dispatchType` inference.
+  const stampedEnableDelivery = order.petpoojaEnableDelivery;
+  const restaurantDelivery =
+    stampedEnableDelivery === 1
+      ? true
+      : stampedEnableDelivery === 0
+        ? false
+        : isDelivery && String(order?.dispatchType || "") === "manual_branch_terminal";
   if (!isDelivery || restaurantDelivery) {
     // enable_delivery was 1 (self-delivery POS flow) or order is takeaway/dine-in.
     return { eligible: false, reason: "not_third_party_courier_delivery" };

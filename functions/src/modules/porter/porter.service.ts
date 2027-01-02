@@ -2393,9 +2393,23 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
     // every non-cash lane and for an order already handed over, so this write
     // can neither invent a code nor reissue a consumed one.
     const mintedOtp = mintCashDeliveryOtp(d, orderDoc.ref.id);
+    // Re-arm an order stranded in `RIDER_CANCELLED` so delivery OTP lookup,
+    // verification, and Petpooja rider-status pushes accept the new rider.
+    const restoreFromRiderCancelled =
+      String(d?.status?.code || "").toUpperCase() === "RIDER_CANCELLED"
+        ? {
+            status: {
+              code: "READY_FOR_PICKUP",
+              label: "Ready for pickup",
+              kind: "in_progress",
+              terminal: false,
+            },
+          }
+        : {};
 
     tx.set(orderDoc.ref, {
       ...manualWrite,
+      ...restoreFromRiderCancelled,
       ...(mintedOtp
         ? { deliveryOtpHash: mintedOtp.deliveryOtpHash, deliveryOtpVersion: mintedOtp.deliveryOtpVersion }
         : {}),
@@ -2415,6 +2429,13 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
     // Fail closed: a future return shape must not silently report success
     // without the order having been flipped.
     throw new Error("manualBranchDispatch: unrecognised transaction outcome");
+  }
+
+  try {
+    const { flushPetpoojaRiderStatusPush } = await import("../petpooja/riderStatusUpdate");
+    await flushPetpoojaRiderStatusPush(orderId).catch(() => undefined);
+  } catch {
+    // Best-effort post-commit push; never fail the in-house assignment.
   }
 
   // Fresh assignment: only the resolved values are returned. The committed

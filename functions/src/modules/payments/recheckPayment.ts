@@ -44,6 +44,13 @@ export interface RecheckDraftPaymentParams {
   internalOrderId: string;
   nowMs?: number;
   getRazorpayClient?: () => any;
+  /**
+   * When true, if Razorpay reports a `captured` payment for an unconfirmed
+   * draft whose foreground verify/webhook never landed, run the guarded
+   * capture-confirmation/compensation path before returning `{ outcome: "paid" }`.
+   * Defaults to `false` to preserve read-only recheck callers/contracts.
+   */
+  confirmIfCaptured?: boolean;
 }
 
 export interface RecheckDraftPaymentResult {
@@ -103,7 +110,7 @@ function nonEmptyTrimmed(value: unknown): string {
  * distinct gateway order count exceeds MAX_GATEWAY_ORDER_IDS — a partial check
  * must never masquerade as proof of non-payment.
  */
-async function collectBoundGatewayOrderIds(
+export async function collectBoundGatewayOrderIds(
   firestoreDb: any,
   internalOrderId: string,
   order: Record<string, any>
@@ -197,7 +204,7 @@ async function collectBoundGatewayOrderIds(
   return { gatewayOrderIds, intentDocCount };
 }
 
-function withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+export function withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error("gateway call deadline exceeded"));
@@ -220,7 +227,7 @@ function withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
  * Accepts `{ items: [...] }` (SDK shape) or a bare array; anything else, or any
  * entry without a string `status`, throws (unknown, never an empty list).
  */
-async function fetchGatewayOrderPayments(
+export async function fetchGatewayOrderPayments(
   razorpay: any,
   razorpayOrderId: string,
   timeoutMs: number
@@ -399,6 +406,7 @@ export async function recheckDraftPayment(
   }
 
   const allPayments: any[] = [];
+  const gatewayOrderHintByPayment = new WeakMap<object, string>();
   if (binding.gatewayOrderIds.length > 0) {
     let razorpay: any = null;
     try {
@@ -422,7 +430,12 @@ export async function recheckDraftPayment(
         TOTAL_GATEWAY_BUDGET_MS - (Date.now() - startedWallMs);
       if (remainingMs <= 0) {
         if (hasCapturedOrRefunded(allPayments)) {
-          return { outcome: "paid", orderId: internalOrderId };
+          return await finalizePaidRecheck({
+            params,
+            order,
+            allPayments,
+            gatewayOrderHintByPayment,
+          });
         }
         throw recheckError(
           503,
@@ -446,7 +459,12 @@ export async function recheckDraftPayment(
         // NEVER triggers a Firestore write. Positive capture proof already
         // observed on another bound order still stands.
         if (hasCapturedOrRefunded(allPayments)) {
-          return { outcome: "paid", orderId: internalOrderId };
+          return await finalizePaidRecheck({
+            params,
+            order,
+            allPayments,
+            gatewayOrderHintByPayment,
+          });
         }
         throw recheckError(
           503,
@@ -454,14 +472,25 @@ export async function recheckDraftPayment(
           "We could not confirm your payment status with the bank yet. Please retry shortly."
         );
       }
+      for (const item of items) {
+        if (item && typeof item === "object") {
+          gatewayOrderHintByPayment.set(item, razorpayOrderId);
+        }
+      }
       allPayments.push(...items);
     }
   }
 
-  // 1) Money moved (captured, or captured-then-refunded): paid. Never write
-  //    `failed` over it; webhook / capture-recovery owns paid writes.
+  // 1) Money moved (captured, or captured-then-refunded): paid. Confirm & KOT
+  //    if opted in (HTTP route) so missed verify/webhook never strands a payer;
+  //    otherwise keep the non-writing paid response.
   if (hasCapturedOrRefunded(allPayments)) {
-    return { outcome: "paid", orderId: internalOrderId };
+    return await finalizePaidRecheck({
+      params,
+      order,
+      allPayments,
+      gatewayOrderHintByPayment,
+    });
   }
 
   // 2) Any non-terminal in-flight attempt (authorized, created) OR any
@@ -516,6 +545,69 @@ export async function recheckDraftPayment(
   });
 
   return outcome;
+}
+
+async function finalizePaidRecheck(args: {
+  params: RecheckDraftPaymentParams;
+  order: Record<string, any>;
+  allPayments: any[];
+  gatewayOrderHintByPayment: WeakMap<object, string>;
+}): Promise<RecheckDraftPaymentResult> {
+  const { params, order, allPayments, gatewayOrderHintByPayment } = args;
+  if (params.confirmIfCaptured === true) {
+    const recordedId = nonEmptyTrimmed(
+      order?.payment?.razorpayPaymentId ??
+        order?.["payment.razorpayPaymentId"] ??
+        order?.payment?.capturedPaymentId
+    );
+    const capturedPayments = allPayments
+      .filter(
+        (payment) =>
+          String(payment?.status ?? "").trim().toLowerCase() === "captured"
+      )
+      .sort((a, b) => {
+        const aPrimary = recordedId && nonEmptyTrimmed(a?.id) === recordedId ? 0 : 1;
+        const bPrimary = recordedId && nonEmptyTrimmed(b?.id) === recordedId ? 0 : 1;
+        if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+        return (Number(a?.created_at) || 0) - (Number(b?.created_at) || 0);
+      });
+    if (capturedPayments.length > 0) {
+      try {
+        const { recoverCapturedGatewayPayment } = await import("./razorpay.service");
+        for (const captured of capturedPayments) {
+          const hintOrderId =
+            nonEmptyTrimmed(captured?.order_id) ||
+            (captured && typeof captured === "object"
+              ? gatewayOrderHintByPayment.get(captured) || ""
+              : "");
+          await recoverCapturedGatewayPayment({
+            orderId: params.internalOrderId,
+            razorpayOrderId: hintOrderId || null,
+            payment: captured,
+            source: "recheck_payment",
+          });
+        }
+      } catch (err: any) {
+        console.warn(
+          `[RecheckPayment] captured-payment recovery failed for ${params.internalOrderId} — keeping paid outcome:`,
+          err?.message || err
+        );
+        try {
+          const { captureErrorSnapshot } = await import("../../core/errors");
+          await captureErrorSnapshot({
+            source: "payments",
+            severity: "high",
+            message: `recheckPayment saw a captured payment for order ${params.internalOrderId} but inline confirmation failed — capture recovery must finish it (${err?.message || err})`,
+            orderId: params.internalOrderId,
+            errorStack: err?.stack,
+          });
+        } catch {
+          // Best-effort snapshot only; customer still receives paid outcome.
+        }
+      }
+    }
+  }
+  return { outcome: "paid", orderId: params.internalOrderId };
 }
 
 function hasCapturedOrRefunded(payments: any[]): boolean {

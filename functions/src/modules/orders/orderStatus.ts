@@ -815,6 +815,15 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   if (statementFlag) logCashCompletionAfterStatement(statementFlag);
   if (counterUpiStatementFlag) logCounterUpiCompletionAfterStatement(counterUpiStatementFlag);
 
+  if (canonical === "delivered" || canonical === "out_for_delivery") {
+    try {
+      const { flushPetpoojaRiderStatusPush } = await import("../petpooja/riderStatusUpdate");
+      await flushPetpoojaRiderStatusPush(orderId).catch(() => undefined);
+    } catch {
+      // Best-effort post-commit push; never fail kitchen/admin status bump.
+    }
+  }
+
   // Return the meta we actually WROTE (fulfillment-specific), not the generic
   // delivery meta - the KDS response is a state artifact and dinein/takeaway
   // bumps must not claim DELIVERED/READY_FOR_PICKUP the doc does not carry.

@@ -1658,6 +1658,7 @@ app.post(
         db,
         customerId: req.user?.uid ?? "",
         internalOrderId: req.body.orderId,
+        confirmIfCaptured: true,
       });
       res.status(200).json({ outcome: result.outcome, orderId: result.orderId });
     } catch (err: any) {
@@ -5533,6 +5534,10 @@ export const recoverStuckCaptureFulfilmentsJob = onSchedule(
     console.log(
       `[Capture Recovery] scanned ${result!.scanned}, candidates ${result!.candidates}, ` +
         `refunded ${result!.refunded}, confirmed ${result!.confirmed}, ` +
+        `blockedRecovered ${result!.blockedCapturesRecovered ?? 0}, ` +
+        `pendingRecovered ${result!.pendingDraftsRecovered ?? 0}, ` +
+        `refundPolled ${result!.refundPolled ?? 0}, refundSettled ${result!.refundSettled ?? 0}, ` +
+        `refundFailedReleased ${result!.refundFailedReleased ?? 0}, ` +
         `retried ${result!.retried}, escalated ${result!.escalated}, ` +
         `escalationPending ${result!.escalationPending}, failed ${result!.failed}`
     );

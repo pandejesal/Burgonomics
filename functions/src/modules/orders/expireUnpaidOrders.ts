@@ -743,9 +743,9 @@ async function processExpirableDoc(
           );
           break;
         }
-        const blockingPayment = payments.find(
-          (payment) => payment?.status === "authorized" || payment?.status === "captured"
-        );
+        const blockingPayment =
+          payments.find((payment) => payment?.status === "captured") ||
+          payments.find((payment) => payment?.status === "authorized");
         if (blockingPayment) {
           authorizedOrCaptured = true;
           blockedCapture = {

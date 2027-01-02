@@ -4321,6 +4321,8 @@ export async function pushOrderToPetpooja(
     // reconcile a total, conjure a phone or invent pricing, so it would only
     // burn attempts and keep the kitchen blind.
     const payloadOrderInfo = payload?.orderinfo?.OrderInfo;
+    const sentEnableDelivery: 0 | 1 =
+      Number(payloadOrderInfo?.Order?.details?.enable_delivery) === 1 ? 1 : 0;
     const resolvedTotalPaise = Math.round(
       Number(payloadOrderInfo?.Order?.details?.total) * 100
     );
@@ -4564,6 +4566,7 @@ export async function pushOrderToPetpooja(
           petpoojaOrderId,
           petpoojaStatus: "synced",
           petpoojaSyncStatus: "synced",
+          petpoojaEnableDelivery: sentEnableDelivery,
           ...acceptanceGenerationFields(acceptanceBaseOrder),
           // KOT-IDEMPOTENCY: the client key and its result land in the SAME
           // write as the acceptance, so the two can never disagree.
@@ -4599,6 +4602,7 @@ export async function pushOrderToPetpooja(
           // state so an operator verifies the ticket at the POS.
           petpoojaStatus: "accepted_unconfirmed",
           petpoojaSyncStatus: "accepted_unconfirmed",
+          petpoojaEnableDelivery: sentEnableDelivery,
           // KOT Truth: An ID-less relay acceptance confirms the POS server accepted
           // the payload, NOT that a physical kitchen ticket was printed.
           // Do NOT manufacture kotPrinted or kotPrintedAt.

@@ -645,6 +645,15 @@ export async function pollActiveBorzoOrdersWorker(): Promise<BorzoPollResult> {
         logCashCompletionAfterStatement(txResult.statementFlag);
       }
 
+      if (!txResult.riderCancelOutcome) {
+        try {
+          const { flushPetpoojaRiderStatusPush } = await import("../petpooja/riderStatusUpdate");
+          await flushPetpoojaRiderStatusPush(doc.id).catch(() => undefined);
+        } catch {
+          // Best-effort post-commit push; never fail polling on rider-status flush.
+        }
+      }
+
       if (txResult.riderCancelOutcome) {
         await parkEventRow(`brz_poll_cancel_${doc.id}_${providerOrderId}`, {
           reason: "poll_provider_cancelled",

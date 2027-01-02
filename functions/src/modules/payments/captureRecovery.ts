@@ -61,6 +61,11 @@ export interface CaptureRecoveryStats {
   escalationPending: number;
   skipped: number;
   failed: number;
+  blockedCapturesRecovered?: number;
+  pendingDraftsRecovered?: number;
+  refundPolled?: number;
+  refundSettled?: number;
+  refundFailedReleased?: number;
 }
 
 /** States this job is allowed to take over once their lease has expired. */
@@ -2870,5 +2875,512 @@ export async function recoverStuckCaptureFulfilments(
     await persistScanCursorAfterProcessing(page, failedOrderIds);
   }
 
+  // Webhook-resilient recovery:
+  // 1) Orders already stamped `unpaidExpiryBlockedCapture.gatewayStatus == "captured"`
+  //    (when both foreground verifyPayment and Razorpay webhooks missed).
+  // 2) Young unconfirmed PLACED online drafts (`>= 2m` old, `paymentStarted` /
+  //    gateway-bound) so dropped UPI redirects confirm within 5 min instead of
+  //    waiting 30+ min for unpaid-expiry to stamp blockedCapture.
+  await recoverBlockedAndPendingOnlineCaptures(nowMs, stats, seen);
+
+  // 3) Poll `refund_pending` orders (and `duplicate_capture_refunds`) via
+  //    `razorpay.refunds.fetch` when `refund.processed`/`refund.failed` webhooks
+  //    do not arrive.
+  try {
+    const { pollPendingGatewayRefunds } = await import("./refundPoll");
+    const pollStats = await pollPendingGatewayRefunds(nowMs);
+    stats.refundPolled = (stats.refundPolled ?? 0) + pollStats.scanned;
+    stats.refundSettled = (stats.refundSettled ?? 0) + pollStats.settled;
+    stats.refundFailedReleased =
+      (stats.refundFailedReleased ?? 0) + pollStats.failedReleased;
+    stats.completed += pollStats.settled + pollStats.dupCapSettled;
+    stats.failed += pollStats.failed;
+  } catch (err: any) {
+    console.warn(
+      "[Capture Recovery] pending refund poll step failed (retried next tick):",
+      err?.message || err
+    );
+  }
+
   return stats;
+}
+
+const BLOCKED_CAPTURES_LANE = "blocked_captures";
+const PLACED_UNCONFIRMED_CAPTURES_LANE = "placed_unconfirmed_captures";
+const PLACED_RECOVERY_MAX_PAGES = 2;
+const PLACED_RECOVERY_MAX_PROBES = 20;
+const PLACED_CAPTURE_MIN_AGE_MS = 2 * 60_000;
+
+function extractEpochMs(value: any): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (value && typeof value.toMillis === "function") {
+    const ms = Number(value.toMillis());
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (value && typeof value.toDate === "function") {
+    const dt = value.toDate();
+    return dt instanceof Date && Number.isFinite(dt.getTime()) ? dt.getTime() : null;
+  }
+  const sec = Number(value?.seconds ?? value?._seconds);
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : null;
+}
+
+function hasAnyGatewayOrderOrPaymentId(order: Record<string, any>): boolean {
+  const values = [
+    order?.razorpayOrderId,
+    order?.razorpayPaymentId,
+    order?.payment?.razorpayOrderId,
+    order?.payment?.razorpayPaymentId,
+    order?.["payment.razorpayOrderId"],
+    order?.["payment.razorpayPaymentId"],
+    order?.paymentAttempt?.razorpayOrderId,
+    order?.paymentAttempt?.razorpayPaymentId,
+  ];
+  return values.some((v) => typeof v === "string" && v.trim() !== "");
+}
+
+function oldestAnchorAgeMs(order: Record<string, any>, nowMs: number): number | null {
+  const candidates = [
+    extractEpochMs(order?.paymentAttempt?.startedAt),
+    extractEpochMs(order?.onlineDraft?.createdAtMs),
+    extractEpochMs(order?.placedAt),
+    extractEpochMs(order?.createdAt),
+    extractEpochMs(order?.updatedAt),
+  ].filter((v): v is number => v !== null);
+  if (candidates.length === 0) return null;
+  const newestStart = Math.max(...candidates);
+  return nowMs - newestStart;
+}
+
+async function readSingleFieldScanPage(
+  lane: string,
+  field: string,
+  value: any,
+  startedAfterOverride?: string
+): Promise<ScannedPage | null> {
+  const lastId =
+    startedAfterOverride !== undefined
+      ? startedAfterOverride
+      : await readScanCursor(lane);
+  try {
+    let query: any = db.collection("orders").where(field, "==", value);
+    if (typeof query?.orderBy === "function") {
+      query = query.orderBy(FieldPath.documentId());
+      if (lastId && typeof query?.startAfter === "function") {
+        query = query.startAfter(lastId);
+      }
+    }
+    if (typeof query?.limit === "function") {
+      query = query.limit(CAPTURE_RECOVERY_SCAN_LIMIT);
+    }
+    const page = await query.get();
+    const found = Array.isArray(page?.docs) ? page.docs : [];
+    return {
+      lane,
+      docs: found,
+      startedAfter: lastId,
+      isLastPage: found.length < CAPTURE_RECOVERY_SCAN_LIMIT,
+    };
+  } catch (err: any) {
+    // Log without emitting a scan-fault snapshot so existing capture-gate
+    // scan-fault dedupe contracts stay exact; single-field queries require no
+    // composite index.
+    console.warn(
+      `[Capture Recovery] single-field scan failed for lane ${lane} — skipped this tick:`,
+      err?.message || err
+    );
+    return null;
+  }
+}
+
+async function recoverBlockedAndPendingOnlineCaptures(
+  nowMs: number,
+  stats: CaptureRecoveryStats,
+  seen: Set<string>
+): Promise<void> {
+  if (!db || typeof db.collection !== "function") return;
+
+  const recoverOrderPayments = async (args: {
+    doc: any;
+    order: Record<string, any>;
+    orderId: string;
+    markerGatewayOrderId?: string;
+    markerPaymentId?: string;
+    source: "blocked_capture_recovery" | "pending_draft_recovery";
+  }): Promise<"recovered" | "uncaptured" | "error"> => {
+    const { doc, order, orderId, markerGatewayOrderId, markerPaymentId, source } = args;
+    const { getRazorpayClient } = await import("./razorpayClient");
+    let razorpay: any = null;
+    try {
+      razorpay = getRazorpayClient();
+    } catch {
+      razorpay = null;
+    }
+    const canFetchByOrder = typeof razorpay?.orders?.fetchPayments === "function";
+    const canFetchByPayment = typeof razorpay?.payments?.fetch === "function";
+    if (!razorpay || (!canFetchByOrder && !canFetchByPayment)) {
+      return "uncaptured";
+    }
+
+    const {
+      collectBoundGatewayOrderIds,
+      fetchGatewayOrderPayments,
+      withDeadline,
+    } = await import("./recheckPayment");
+
+    const binding = await collectBoundGatewayOrderIds(db, orderId, order);
+    const candidateGatewayOrders = [
+      ...(markerGatewayOrderId ? [markerGatewayOrderId] : []),
+      ...binding.gatewayOrderIds,
+    ].filter((id, idx, arr) => !!id && arr.indexOf(id) === idx);
+
+    const allPayments: any[] = [];
+    const gatewayOrderHintByPayment = new WeakMap<object, string>();
+    let fetchError: any = null;
+
+    if (canFetchByOrder && candidateGatewayOrders.length > 0) {
+      for (const rzpOrderId of candidateGatewayOrders) {
+        try {
+          const items = await fetchGatewayOrderPayments(razorpay, rzpOrderId, 3_500);
+          for (const item of items) {
+            if (item && typeof item === "object") {
+              gatewayOrderHintByPayment.set(item, rzpOrderId);
+            }
+          }
+          allPayments.push(...items);
+        } catch (err: any) {
+          fetchError = err;
+        }
+      }
+    }
+
+    if (allPayments.length === 0 && markerPaymentId && canFetchByPayment) {
+      try {
+        const single = await withDeadline(
+          Promise.resolve(razorpay.payments.fetch(markerPaymentId)),
+          3_500
+        );
+        if (single && typeof single === "object" && typeof single.status === "string") {
+          if (typeof single.order_id === "string" && single.order_id.trim()) {
+            gatewayOrderHintByPayment.set(single, single.order_id.trim());
+          } else if (markerGatewayOrderId) {
+            gatewayOrderHintByPayment.set(single, markerGatewayOrderId);
+          }
+          allPayments.push(single);
+        }
+      } catch (err: any) {
+        fetchError = err;
+      }
+    }
+
+    const recordedId = capturedPaymentIdOf(order);
+    const capturedPayments = allPayments
+      .filter((p) => String(p?.status ?? "").trim().toLowerCase() === "captured")
+      .sort((a, b) => {
+        const aPrimary = recordedId && String(a?.id || "").trim() === recordedId ? 0 : 1;
+        const bPrimary = recordedId && String(b?.id || "").trim() === recordedId ? 0 : 1;
+        if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+        return (Number(a?.created_at) || 0) - (Number(b?.created_at) || 0);
+      });
+
+    if (capturedPayments.length === 0) {
+      if (fetchError) throw fetchError;
+      if (source === "blocked_capture_recovery") {
+        const refundedPayment = allPayments.find(
+          (p) => String(p?.status ?? "").trim().toLowerCase() === "refunded"
+        );
+        if (refundedPayment) {
+          const orderRef = doc.ref || db.collection("orders").doc(orderId);
+          const refundedPayId =
+            typeof refundedPayment.id === "string" ? refundedPayment.id.trim() : null;
+          const { hasServerConfirmedPayment } = await import("../orders/paymentGate");
+          if (!hasServerConfirmedPayment(order)) {
+            await orderRef
+              .set(
+                {
+                  unpaidExpiryBlockedCapture: null,
+                  reconciliation: {
+                    state: "payment_review",
+                    reason: "capture_refunded_at_gateway",
+                    ...(refundedPayId ? { razorpayPaymentId: refundedPayId } : {}),
+                  },
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              )
+              .catch(() => undefined);
+            await captureErrorSnapshot(
+              {
+                source: "payments",
+                severity: "medium",
+                message: `Blocked-capture order ${orderId} shows gateway status refunded (${refundedPayId || "unknown"}) without local confirmation — retired blocked-capture marker to payment_review`,
+                orderId,
+                ...(refundedPayId ? { razorpayPaymentId: refundedPayId } : {}),
+              },
+              { snapshotId: `err_blocked_capture_refunded_${orderId}` }
+            ).catch(() => undefined);
+          } else {
+            await orderRef
+              .set(
+                {
+                  unpaidExpiryBlockedCapture: null,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              )
+              .catch(() => undefined);
+          }
+        }
+        stats.skipped += 1;
+      }
+      return "uncaptured";
+    }
+
+    const svc: any = await import("./razorpay.service");
+    if (typeof svc?.recoverCapturedGatewayPayment !== "function") {
+      if (source === "blocked_capture_recovery") stats.skipped += 1;
+      return "uncaptured";
+    }
+
+    if (source === "pending_draft_recovery") {
+      stats.scanned += 1;
+    }
+    stats.candidates += 1;
+
+    let anyChanged = false;
+    for (const captured of capturedPayments) {
+      const hintOrderId =
+        (typeof captured?.order_id === "string" && captured.order_id.trim()) ||
+        (captured && typeof captured === "object"
+          ? gatewayOrderHintByPayment.get(captured) || ""
+          : "") ||
+        markerGatewayOrderId ||
+        "";
+
+      const result = await svc.recoverCapturedGatewayPayment({
+        orderId,
+        razorpayOrderId: hintOrderId || null,
+        payment: captured,
+        orderRef: doc.ref || db.collection("orders").doc(orderId),
+        source,
+      });
+
+      if (result.kind === "confirmed") {
+        stats.confirmed += 1;
+        stats.completed += 1;
+        anyChanged = true;
+      } else if (result.kind === "compensated_refunded") {
+        stats.refunded += 1;
+        stats.completed += 1;
+        anyChanged = true;
+      } else if (result.kind === "terminal_late_capture") {
+        if (result.refunded) {
+          stats.refunded += 1;
+          stats.completed += 1;
+        } else {
+          stats.skipped += 1;
+        }
+        anyChanged = true;
+      } else if (
+        result.kind === "not_recoverable" &&
+        result.reason === "payment_has_gateway_refund" &&
+        source === "blocked_capture_recovery"
+      ) {
+        const orderRef = doc.ref || db.collection("orders").doc(orderId);
+        await orderRef
+          .set(
+            {
+              unpaidExpiryBlockedCapture: null,
+              reconciliation: {
+                state: "payment_review",
+                reason: "capture_refunded_at_gateway",
+                ...(result.paymentId ? { razorpayPaymentId: result.paymentId } : {}),
+              },
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          )
+          .catch(() => undefined);
+        stats.skipped += 1;
+      } else if (result.kind !== "pending") {
+        stats.skipped += 1;
+        if (source === "blocked_capture_recovery" && result.kind !== "already_confirmed") {
+          anyChanged = true;
+        }
+      } else {
+        stats.skipped += 1;
+      }
+    }
+
+    if (anyChanged) {
+      if (source === "blocked_capture_recovery") {
+        stats.blockedCapturesRecovered = (stats.blockedCapturesRecovered ?? 0) + 1;
+      } else {
+        stats.pendingDraftsRecovered = (stats.pendingDraftsRecovered ?? 0) + 1;
+      }
+    }
+    return "recovered";
+  };
+
+  // Lane B1: recover orders flagged with `unpaidExpiryBlockedCapture.gatewayStatus == "captured"`.
+  const blockedPage = await readSingleFieldScanPage(
+    BLOCKED_CAPTURES_LANE,
+    "unpaidExpiryBlockedCapture.gatewayStatus",
+    "captured"
+  );
+  if (blockedPage) {
+    const blockedFailedIds = new Set<string>();
+    const { hasServerConfirmedPayment } = await import("../orders/paymentGate");
+    for (const doc of blockedPage.docs) {
+      const orderId = typeof doc?.id === "string" ? doc.id : "";
+      if (!orderId || seen.has(orderId)) continue;
+      seen.add(orderId);
+
+      const order = ((typeof doc.data === "function" ? doc.data() : doc) ||
+        {}) as Record<string, any>;
+      const marker = order?.unpaidExpiryBlockedCapture;
+      if (!marker || typeof marker !== "object" || marker.gatewayStatus !== "captured") {
+        continue;
+      }
+
+      stats.scanned += 1;
+      try {
+        if (
+          !isTerminalOrderStatus(order) &&
+          isOrderLifecycleConfirmedOrLater(order) &&
+          hasServerConfirmedPayment(order)
+        ) {
+          const orderRef = doc.ref || db.collection("orders").doc(orderId);
+          await orderRef.set(
+            {
+              unpaidExpiryBlockedCapture: null,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          stats.skipped += 1;
+          continue;
+        }
+
+        await recoverOrderPayments({
+          doc,
+          order,
+          orderId,
+          markerGatewayOrderId:
+            typeof marker.razorpayOrderId === "string"
+              ? marker.razorpayOrderId.trim()
+              : undefined,
+          markerPaymentId:
+            typeof marker.razorpayPaymentId === "string"
+              ? marker.razorpayPaymentId.trim()
+              : undefined,
+          source: "blocked_capture_recovery",
+        });
+      } catch (err: any) {
+        stats.failed += 1;
+        blockedFailedIds.add(orderId);
+        console.warn(
+          `[Capture Recovery] blocked-capture recovery failed for order ${orderId} — retried next tick:`,
+          err?.message || err
+        );
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "medium",
+          message: `Blocked-capture recovery failed for order ${orderId}; it will be retried next tick`,
+          orderId,
+          errorStack: err?.stack,
+        }).catch(() => undefined);
+        // Stop paging before the failed doc so the resume cursor stays at it
+        // and later docs are not processed out-of-order past a gateway outage.
+        break;
+      }
+    }
+    await persistScanCursorAfterProcessing(blockedPage, blockedFailedIds);
+  }
+
+  // Lane B2: fast recovery (< 30m) for live PLACED online drafts whose checkout
+  // started (`onlineDraft.paymentStarted` or gateway id on doc), when customer
+  // closed UPI app without foreground verify/recheck and webhooks failed.
+  const {
+    isOnlineCustomerOrder,
+    hasServerConfirmedPayment,
+    hasCapturedPayment,
+  } = await import("../orders/paymentGate");
+  let placedCursor = await readScanCursor(PLACED_UNCONFIRMED_CAPTURES_LANE);
+  let gatewayProbes = 0;
+
+  for (let pageIndex = 0; pageIndex < PLACED_RECOVERY_MAX_PAGES; pageIndex += 1) {
+    if (gatewayProbes >= PLACED_RECOVERY_MAX_PROBES) break;
+    const placedPage = await readSingleFieldScanPage(
+      PLACED_UNCONFIRMED_CAPTURES_LANE,
+      "status.code",
+      "PLACED",
+      placedCursor
+    );
+    if (!placedPage) break;
+
+    const placedFailedIds = new Set<string>();
+    let stoppedEarly = false;
+
+    for (const doc of placedPage.docs) {
+      const orderId = typeof doc?.id === "string" ? doc.id : "";
+      if (!orderId || seen.has(orderId)) continue;
+
+      const order = ((typeof doc.data === "function" ? doc.data() : doc) ||
+        {}) as Record<string, any>;
+
+      if (!isOnlineCustomerOrder(order)) continue;
+      if (hasServerConfirmedPayment(order) || hasCapturedPayment(order)) continue;
+      if (order?.captureFulfillmentState || gateOf(order)) continue;
+      if (order?.unpaidExpiryBlockedCapture?.gatewayStatus === "captured") continue;
+      if (order?.reconciliation || order?.["reconciliation.state"]) continue;
+
+      const topPaymentStatus = String(order?.paymentStatus ?? "").trim().toLowerCase();
+      const nestedPaymentStatus = String(order?.payment?.status ?? "pending")
+        .trim()
+        .toLowerCase();
+      if (topPaymentStatus !== "pending" || nestedPaymentStatus !== "pending") continue;
+
+      const paymentStarted =
+        order?.onlineDraft?.paymentStarted === true || hasAnyGatewayOrderOrPaymentId(order);
+      if (!paymentStarted) continue;
+
+      const ageMs = oldestAnchorAgeMs(order, nowMs);
+      if (ageMs === null || ageMs < PLACED_CAPTURE_MIN_AGE_MS) continue;
+
+      if (gatewayProbes >= PLACED_RECOVERY_MAX_PROBES) {
+        // Stop cursor before unprobed candidate so it is checked first next tick.
+        placedFailedIds.add(orderId);
+        stoppedEarly = true;
+        break;
+      }
+      gatewayProbes += 1;
+      seen.add(orderId);
+
+      try {
+        await recoverOrderPayments({
+          doc,
+          order,
+          orderId,
+          source: "pending_draft_recovery",
+        });
+      } catch (err: any) {
+        stats.failed += 1;
+        placedFailedIds.add(orderId);
+        console.warn(
+          `[Capture Recovery] pending-draft capture recovery failed for ${orderId}:`,
+          err?.message || err
+        );
+      }
+    }
+
+    await persistScanCursorAfterProcessing(placedPage, placedFailedIds);
+    if (stoppedEarly || placedPage.isLastPage) break;
+    placedCursor = String(placedPage.docs[placedPage.docs.length - 1]?.id ?? "");
+    if (!placedCursor) break;
+  }
 }

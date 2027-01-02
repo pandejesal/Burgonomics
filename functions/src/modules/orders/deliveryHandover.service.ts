@@ -275,5 +275,11 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     throw new DeliveryOtpError("DELIVERY_OTP_INVALID", "Invalid Delivery OTP. Please verify the code on the customer screen.", 400);
   }
   if (statementFlag) logCashCompletionAfterStatement(statementFlag);
+  try {
+    const { flushPetpoojaRiderStatusPush } = await import("../petpooja/riderStatusUpdate");
+    await flushPetpoojaRiderStatusPush(orderRef.id).catch(() => undefined);
+  } catch {
+    // Best-effort post-commit push; never fail verified customer handover.
+  }
   return { success: true, orderId: orderRef.id, deliveredAt: new Date().toISOString() };
 }

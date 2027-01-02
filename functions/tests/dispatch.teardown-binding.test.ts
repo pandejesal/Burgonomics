@@ -291,10 +291,10 @@ describe("teardown retires the active binding (router side)", () => {
     ).rejects.toMatchObject({ code: "DISPATCH_FAILED" });
 
     const doc = docOf("ord_teardown_failed");
-    expect(doc.dispatchStatus).toBe("dispatch_failed");
-    expect(doc.needsRebook).toBe(true);
-    // The carrier-cancel trigger survives (auto-rebook retry semantics).
-    expect(doc.rebookTrigger).toBe("carrier_cancelled");
+    expect(doc.dispatchStatus).toBe("no_alternate_provider");
+    expect(doc.needsRebook).toBe(false);
+    // No alternate provider exists, so auto-rebook stops looping immediately.
+    expect(doc.rebookTrigger).toBeNull();
     // Binding retired + recorded with the teardown cause.
     expect(doc.dispatchProvider).toBeNull();
     expect(doc.dispatchOrderId).toBeNull();
